@@ -116,15 +116,22 @@ export function createIconFetcher(deps:IconFetchDependencies={}) {
       }
     }catch(error){homeError=error;}
     for(const path of ['/favicon.ico','/favicon.svg']){const fallback=new URL(path,initial).href;if(!candidates.includes(fallback))candidates.push(fallback);}
-    let lastError:unknown;
+    const failures:unknown[]=[];
     for(const candidate of candidates){
       if(signal?.aborted)throw new AppIconError('fetch_interrupted');
-      if(now()>=end){lastError=new AppIconError('timeout');break;}
-      try{const response=await fetchUrl(candidate,end,signal);return await normalize(response.body,response.headers['content-type']);}catch(error){lastError=error;}
+      if(now()>=end){failures.push(new AppIconError('timeout'));break;}
+      try{const response=await fetchUrl(candidate,end,signal);return await normalize(response.body,response.headers['content-type']);}catch(error){failures.push(error);}
     }
-    // Preserve the useful edge diagnosis when every direct fallback also failed.
-    if(homeError instanceof AppIconError&&homeError.code==='cloudflare_challenge')throw homeError;
-    throw lastError||homeError||new AppIconError('no_icon_found');
+    if(signal?.aborted)throw new AppIconError('fetch_interrupted');
+    // Missing conventional favicon paths means discovery found no icon; there
+    // was no configured URL for the administrator to fix. Preserve meaningful
+    // challenge, transport and decoding diagnoses over a later fallback404.
+    const all=[homeError,...failures].filter(Boolean);
+    const challenge=all.find(error=>error instanceof AppIconError&&error.code==='cloudflare_challenge');
+    if(challenge)throw challenge;
+    const useful=(error:unknown)=>error && !(error instanceof AppIconError&&error.code==='http_not_found');
+    const meaningful=failures.find(useful)||(useful(homeError)?homeError:null);
+    throw meaningful||new AppIconError('no_icon_found',failures.length?404:undefined);
   };
 }
 function decodeAttribute(value:string):string{

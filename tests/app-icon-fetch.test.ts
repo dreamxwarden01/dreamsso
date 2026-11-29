@@ -69,3 +69,12 @@ test('HTML discovery is capped and handles adversarial repeated prefixes without
  assert.deepEqual(iconLinks('<!-- <link rel=icon href=/comment.png> --><script>"<link rel=icon href=/script.png>"</script><link rel=icon href=/real.png>'),['/real.png']);
  assert.deepEqual(iconLinks('😀'.repeat(16384)+'<link rel=icon href=/late.png>'),[]);
 });
+
+test('automatic all404 discovery reports no_icon_found while preserving challenge and other meaningful failures',async()=>{
+ const fixture=(home:IconResponse,ico:IconResponse,svg:IconResponse)=>createIconFetcher({lookup:async()=>answer,request:async url=>({...({'/':home,'/favicon.ico':ico,'/favicon.svg':svg} as Record<string,IconResponse>)[url.pathname],url:url.href}),normalize});
+ const missing=response('',404,{}),html=response('',200,{'content-type':'text/html'},Buffer.from('<html></html>'));
+ await assert.rejects(fixture(html,missing,missing)('https://app.example.com/',false),e=>e instanceof AppIconError&&e.code==='no_icon_found');
+ await assert.rejects(fixture(response('',403,{'cf-mitigated':'challenge'}),missing,missing)('https://app.example.com/',false),e=>e instanceof AppIconError&&e.code==='cloudflare_challenge');
+ await assert.rejects(fixture(html,response('',503,{}),missing)('https://app.example.com/',false),e=>e instanceof AppIconError&&e.code==='http_error'&&e.http_status===503);
+ const custom=createIconFetcher({lookup:async()=>answer,request:async url=>response(url.href,404,{}),normalize});await assert.rejects(custom('https://app.example.com/custom.png',true),e=>e instanceof AppIconError&&e.code==='http_not_found');
+});

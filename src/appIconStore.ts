@@ -135,7 +135,7 @@ export function createAppIconStore(database:()=>pg.Pool,fetchIcon=fetchAppIcon){
  }
  function kick():void{
   if(stopping)return;kicked=true;if(pump)return;
-  pump=(async()=>{await reconcileExpired(null,true);do{kicked=false;const results=await Promise.allSettled([worker(),worker(),worker()]);if(results.some(result=>result.status==='rejected'))console.warn('App icon refresh settlement unavailable.');}while(kicked&&!stopping);})()
+  pump=(async()=>{kicked=false;await reconcileExpired(null,true);do{kicked=false;const results=await Promise.allSettled([worker(),worker(),worker()]);if(results.some(result=>result.status==='rejected'))console.warn('App icon refresh settlement unavailable.');}while(kicked&&!stopping);})()
    .catch(()=>console.warn('App icon refresh settlement unavailable.'))
    .finally(()=>{pump=null;if(kicked&&!stopping)kick();});
  }

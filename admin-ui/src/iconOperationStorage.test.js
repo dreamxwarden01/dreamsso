@@ -32,3 +32,34 @@ test('dismissing an old or pending notice never loses a newer unconfirmed refres
  assert.equal(dismissCompletedIconOperation(store,'a','media',{requestId:newer,operation:{status:'complete'}}),true);
  assert.equal(readIconOperation(store,'a','media',1001),null);
 });
+
+test('accepted refresh followed by status401 or403 retains its UUID and resumes by GET only', async () => {
+ const {canForgetRejectedIconOperation}=await import('./iconOperationStorage.js');
+ const {observeIconRefresh}=await import('./clientIcons.js');
+ for(const status of [401,403]) {
+  const {store}=fixture();retainIconOperation(store,'a',null,id,1000);
+  const intent={requestId:id,clientId:null,dispatched:false,operation:null};let posts=0,gets=0;
+  const failure=Object.assign(new Error('auth'),{status,code:status===401?'unauthenticated':'step_up_required',uncertain:false});
+  const accepted={id,status:'running',results:[{client_id:'app',status:'running',error:null}]};
+  try {
+   await observeIconRefresh(intent,{submit:async()=>{posts++;return accepted;},wait:async()=>true,read:async()=>{gets++;throw failure;}});
+   assert.fail('status authentication failure expected');
+  } catch(error) {
+   if(canForgetRejectedIconOperation(intent,error,true))clearIconOperation(store,'a',null,id);
+  }
+  assert.equal(readIconOperation(store,'a',null,1001).requestId,id);
+  const restored=readIconOperation(store,'a',null,1001);
+  const complete=await observeIconRefresh(restored,{submit:async()=>{posts++;throw Error('must not submit');},read:async key=>{gets++;assert.equal(key,id);return {...accepted,status:'complete',results:[{client_id:'app',status:'ready',error:null}]};}});
+  assert.equal(complete.status,'complete');assert.equal(posts,1);assert.equal(gets,2);
+ }
+});
+
+test('a definitively rejected initial submission can clear only before any accepted operation', async () => {
+ const {canForgetRejectedIconOperation}=await import('./iconOperationStorage.js');
+ for(const status of [400,401,403,409,422]) {
+  assert.equal(canForgetRejectedIconOperation({operation:null},{status,uncertain:false},true),true);
+  assert.equal(canForgetRejectedIconOperation({operation:null},{status,uncertain:false},false),false);
+  assert.equal(canForgetRejectedIconOperation({operation:{id,status:'running'}},{status,uncertain:false},true),false);
+ }
+ assert.equal(canForgetRejectedIconOperation({operation:null},{status:503,uncertain:true},true),false);
+});

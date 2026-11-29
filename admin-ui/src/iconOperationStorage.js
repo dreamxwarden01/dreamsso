@@ -14,6 +14,10 @@ export function dismissCompletedIconOperation(storage, owner, clientId, intent) 
   if (!intent?.requestId || intent.operation?.status !== 'complete') return false;
   return clearIconOperation(storage, owner, clientId, intent.requestId);
 }
+export function canForgetRejectedIconOperation(intent, error, submitting) {
+  return error.status === 404 || Boolean(submitting && !intent.operation && !error.uncertain &&
+    [400, 401, 403, 409, 422].includes(error.status));
+}
 export function readIconOperation(storage, owner, clientId, now = Date.now()) {
   if (typeof owner !== 'string' || !owner) return null;
   const name = key(owner, clientId);

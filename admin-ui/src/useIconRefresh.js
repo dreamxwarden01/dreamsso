@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { refreshClientIcon, getClientIconOperation } from './api.js';
 import { observeIconRefresh } from './clientIcons.js';
-import { readIconOperation, retainIconOperation, clearIconOperation, dismissCompletedIconOperation } from './iconOperationStorage.js';
+import { readIconOperation, retainIconOperation, clearIconOperation, dismissCompletedIconOperation, canForgetRejectedIconOperation } from './iconOperationStorage.js';
 
 export default function useIconRefresh(owner, clientId, onComplete) {
+  clientId = clientId ?? null;
   const [operation, setOperation] = useState(null), [error, setError] = useState(null), [busy, setBusy] = useState(false), [restored, setRestored] = useState(false);
   const intent = useRef(null), active = useRef(null), mounted = useRef(true), completeCallback = useRef(onComplete);
   completeCallback.current = onComplete;
@@ -42,7 +43,7 @@ export default function useIconRefresh(owner, clientId, onComplete) {
       if (mounted.current && !signal.signal.aborted && result.status === 'complete') { forgetRetained(); completeCallback.current?.(result); }
     } catch (err) {
       if (mounted.current && !signal.signal.aborted) {
-        if (err.status === 404 || submitting && !err.uncertain && [400, 401, 403, 409, 422].includes(err.status)) { forgetRetained(); intent.current = null; }
+        if (canForgetRejectedIconOperation(own, err, submitting)) { forgetRetained(); intent.current = null; }
         if (!['unauthenticated', 'step_up_required'].includes(err.code)) setError(err);
       }
     } finally {
