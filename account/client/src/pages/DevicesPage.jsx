@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getSessions, terminateSession, terminateOtherSessions } from '../api.js';
 import Icon from '../components/Icon.jsx';
 import Modal from '../components/Modal.jsx';
 import { Ph } from '../components/Skeleton.jsx';
 import { fmtDate } from './SecurityPage.jsx';
 import { fmtLocation } from '../format.js';
+import AppIcon from '../components/apps/AppIcon';
 
 const DEVICE_ICON = { desktop: 'laptop', mobile: 'phone', tablet: 'tablet' };
 
@@ -15,16 +16,23 @@ export default function DevicesPage() {
   const [confirm, setConfirm] = useState(null); // { kind: 'one'|'others', sid? }
   const [busy, setBusy] = useState(false);
   const [actErr, setActErr] = useState(false);
+  const sequence = useRef(0), controller = useRef(null);
 
-  const load = () =>
-    getSessions()
-      .then((d) => setSessions(d.sessions))
+  const load = useCallback(() => {
+    controller.current?.abort(); controller.current = new AbortController();
+    const request = ++sequence.current;
+    return getSessions({ signal: controller.current.signal })
+      .then((d) => { if (request === sequence.current) { setSessions(d.sessions); setErr(false); } })
       .catch((e) => {
-        if (e.message !== 'unauthenticated') setErr(true);
+        if (request === sequence.current && e.message !== 'unauthenticated' && e.name !== 'AbortError') setErr(true);
       });
+  }, []);
   useEffect(() => {
     load();
-  }, []);
+    const focus = () => { if (document.visibilityState !== 'hidden') load(); };
+    window.addEventListener('focus', focus); document.addEventListener('visibilitychange', focus);
+    return () => { sequence.current++; controller.current?.abort(); window.removeEventListener('focus', focus); document.removeEventListener('visibilitychange', focus); };
+  }, [load]);
 
   const current = sessions?.find((s) => s.sid === selected) ?? null;
   const otherCount = (sessions ?? []).filter((s) => !s.is_current).length;
@@ -81,9 +89,7 @@ export default function DevicesPage() {
               <div className="appgrid">
                 {current.apps.map((a) => (
                   <div className="appitem" key={a.client_id}>
-                    <span className="dev-ico">
-                      <Icon name="appwindow" size={18} />
-                    </span>
+                    <AppIcon name={a.name} asset={a.icon_asset} size={28} />
                     <span className="appname">{a.name}</span>
                   </div>
                 ))}

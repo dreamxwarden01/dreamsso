@@ -3,6 +3,9 @@ import BrandMark from './BrandMark.jsx';
 // Inline stroke icons (tabler-style) — bundled, so no icon-font CDN and the
 // strict `script-src/style-src 'self'` CSP stays clean.
 const PATHS = {
+  close: <path d="M6 6l12 12M18 6L6 18" />,
+  search: <><circle cx="11" cy="11" r="6.5" /><path d="m20 20-4.2-4.2" /></>,
+  grid: <><rect x="4" y="4" width="6.5" height="6.5" rx="1.8" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.8" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.8" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.8" /></>,
   user: (
     <>
       <circle cx="12" cy="8" r="4" />

@@ -88,7 +88,7 @@ async function renewAccessToken(s: SessionData): Promise<RenewalResult> {
 }
 
 // Attach the session or 401. The SPA treats 401 as "bounce to /auth/login".
-async function requireSession(req: AuthedRequest, res: Response, next: NextFunction) {
+export async function requireSession(req: AuthedRequest, res: Response, next: NextFunction) {
   const sid = req.cookies[SESSION_COOKIE];
   let sess: SessionData | null;
   try { sess = await getSession(sid); }

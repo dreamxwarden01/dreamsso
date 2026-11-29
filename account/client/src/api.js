@@ -67,6 +67,8 @@ async function req(path, opts = {}) {
 }
 
 export const getMe = () => req('/api/me');
+export const getApps = (options = {}) => req('/api/apps', options);
+export const dismissAppsWelcome = () => req('/api/apps/welcome', { method: 'PUT', body: JSON.stringify({ dismissed: true }) });
 export const updateProfile = (patch) => req('/api/profile', { method: 'PATCH', body: JSON.stringify(patch) });
 
 // Security pane
@@ -115,7 +117,7 @@ export const getOrgLogs = ({ cursor, includeCleared, limit } = {}) => {
 export const clearOrgLogs = (ids) => req('/api/org/logs/clear', { method: 'POST', body: JSON.stringify({ ids }) });
 
 // Devices pane
-export const getSessions = () => req('/api/sessions');
+export const getSessions = (options = {}) => req('/api/sessions', options);
 export const terminateSession = (sid) =>
   req('/api/sessions/' + encodeURIComponent(sid), { method: 'DELETE' });
 export const terminateOtherSessions = () =>

@@ -9,6 +9,9 @@ import { ClientErrorContext, ErrorInput, ErrorGroup, OutcomePanel, SaveButton, u
 import { feedbackTechnical, keyFieldFeedback } from '../saveFeedback.js';
 import { SkelInput, Ph } from '../Skel.jsx';
 import ClientDelivery from '../ClientDelivery.jsx';
+import ClientIcon from '../ClientIcon.jsx';
+import ClientIconControls from '../ClientIconControls.jsx';
+import { validateAppUrl } from '../clientIcons.js';
 import { normalizeClientErrors, activeClientErrors, hasBlockingClientErrors, clientErrorsForDisplay,
   clearEditedServerErrors, changedClientFields, missingClientFields, removeRedirectErrors, clientErrorLabel } from '../clientFormErrors.js';
 // The SHARED normalization module — the same file the admin API runs server-side.
@@ -46,12 +49,14 @@ const emptyForm = {
   client_id: '', name: '', hostname: '', redirect_paths: [''], events_path: '',
   key_mode: 'uri', jwks_path: '', jwks_text: '',
   allowed_scopes: [...SCOPES], is_first_party: true, entry_policy: 'opt_in',
+  launch_uri: '', description: '', app_icon_url: '',
 };
 
 // What "dirty" compares (the submittable surface of the form).
 const surface = (f) => JSON.stringify([
   f.client_id, f.name, f.hostname, f.redirect_paths, f.events_path,
   f.key_mode, f.jwks_path, f.jwks_text, f.allowed_scopes, f.is_first_party, f.entry_policy,
+  f.launch_uri, f.description, f.app_icon_url,
 ]);
 
 function clientFormFromRow(c) {
@@ -70,6 +75,7 @@ function clientFormFromRow(c) {
     allowed_scopes: c.allowed_scopes,
     is_first_party: c.is_first_party,
     entry_policy: c.entry_policy,
+    launch_uri: c.launch_uri ?? '', description: c.description ?? '', app_icon_url: c.app_icon_url ?? '',
   };
 }
 
@@ -147,6 +153,7 @@ function ClientEditForm({ id, subject }) {
   const [serverErrs, setServerErrs] = useState({});
   const [busy, setBusy] = useState(false); // lifecycle actions only
   const [deliveryBusy, setDeliveryBusy] = useState(false);
+  const [iconBusy, setIconBusy] = useState(false);
   const feedback = useSaveFeedback();
   const scrollReserve = useScrollReserve();
   const [outcomeErrors, setOutcomeErrors] = useState({});
@@ -300,6 +307,7 @@ function ClientEditForm({ id, subject }) {
       });
       if (f.events_path) setErr('events_path', normalizePath(f.events_path, r.value).error);
       if (f.jwks_path) setErr('jwks_path', normalizePath(f.jwks_path, r.value).error);
+      if (f.launch_uri) setErr('launch_uri', validateAppUrl(f.launch_uri, 'launch', r.value).error);
     }
   };
   const blurPath = (key, i) => {
@@ -319,6 +327,10 @@ function ClientEditForm({ id, subject }) {
     } catch {
       setErr('jwks', 'Must be a JWKS JSON object with a non-empty "keys" array');
     }
+  };
+  const blurAppUrl = (key, kind) => {
+    const result = validateAppUrl(f[key], kind, f.hostname);
+    set({ [key]: result.value }); setErr(key, result.error);
   };
 
   const fillStandard = () => {
@@ -343,7 +355,7 @@ function ClientEditForm({ id, subject }) {
   const missing = missingClientFields(f, { isNew, externalJwksUri, hasInlineJwks: row?.has_inline_jwks });
   const requiredOk = Boolean(f) && missing.length === 0;
   const dirty = f && surface(f) !== snap;
-  const canSave = !busy && !deliveryBusy && feedback.state === 'idle' && !hasErrors && requiredOk && draftOmitted.length === 0 && !draftSettled && (isNew || dirty);
+  const canSave = !busy && !deliveryBusy && !iconBusy && feedback.state === 'idle' && !hasErrors && requiredOk && draftOmitted.length === 0 && !draftSettled && (isNew || dirty);
   const panelErrors = { ...outcomeErrors, ...activeClientErrors(errs, f?.key_mode) };
   const errorItems = Object.entries(panelErrors).filter(([, message]) => message);
   const errorMarks = Object.fromEntries(errorItems.flatMap(([key, message], index) =>
@@ -355,7 +367,7 @@ function ClientEditForm({ id, subject }) {
     if (key === 'client_id') return isNew;
     const path = /^redirect_paths\.(\d+)$/.exec(key);
     if (path) return Number(path[1]) < (f?.redirect_paths.length || 0);
-    return ['name', 'hostname', 'redirect_paths', 'events_path', 'allowed_scopes', 'is_first_party', 'entry_policy'].includes(key);
+    return ['name', 'hostname', 'redirect_paths', 'events_path', 'allowed_scopes', 'is_first_party', 'entry_policy', 'launch_uri', 'description', 'app_icon_url'].includes(key);
   };
   const focusField = (key) => {
     const input = [...document.querySelectorAll('[data-error-key]')].find((node) => node.dataset.errorKey === key);
@@ -372,6 +384,7 @@ function ClientEditForm({ id, subject }) {
       allowed_scopes: f.allowed_scopes,
       is_first_party: f.is_first_party,
       entry_policy: f.entry_policy,
+      launch_uri: f.launch_uri.trim() || null, description: f.description.trim() || null, app_icon_url: f.app_icon_url.trim() || null,
     };
     // The selected radio is the MODE applied on save: fetch = jwks_uri active
     // (the server snapshots the fetched keys into jwks for the paste view);
@@ -488,7 +501,7 @@ function ClientEditForm({ id, subject }) {
   };
 
   const lifecycle = async (action) => {
-    if (busy || deliveryBusy || feedback.state !== 'idle') return;
+    if (busy || deliveryBusy || iconBusy || feedback.state !== 'idle') return;
     const operation = beginMutation();
     setOutcomeKind('action');
     setBusy(true);
@@ -587,7 +600,8 @@ function ClientEditForm({ id, subject }) {
         <Icon name="chevron" size={15} className="back-chev" />
         Clients
       </button>
-      <h1>
+      <h1 className="app-client-heading">
+        {!isNew && row && <ClientIcon client={row} />}
         {isNew ? 'Register client' : row?.name}{' '}
         {!isNew && row?.is_system && <span className="pill pill-mut">System</span>}{' '}
         {!isNew &&
@@ -647,6 +661,34 @@ function ClientEditForm({ id, subject }) {
               Fill standard paths
             </button>
           </div>
+
+          <section className="app-appearance" aria-labelledby="app-appearance-title">
+            <h2 id="app-appearance-title">App appearance</h2>
+            <p className="hint">How this app appears in Account.</p>
+            <Field label="Homepage URL" note="optional">
+              <ErrorInput className="input" type="url" errorKey="launch_uri" value={f.launch_uri}
+                placeholder={f.hostname ? `https://${f.hostname}/` : 'https://app.example/'}
+                onChange={e => { set({ launch_uri: e.target.value }); setErr('launch_uri', null); }} onBlur={() => blurAppUrl('launch_uri', 'launch')} />
+              <span className="hint">Where users go when they open this app. Leave blank to keep it out of Your apps.</span>
+            </Field>
+            <Field label="Description" note="optional">
+              <ErrorInput className="input" errorKey="description" value={f.description}
+                placeholder="A short description of this app"
+                onChange={e => { set({ description: e.target.value }); setErr('description', Array.from(e.target.value.trim()).length > 240 ? 'Keep the description to 240 characters or fewer.' : null); }} />
+            </Field>
+            <Field label="App icon URL" note="optional">
+              <ErrorInput className="input" type="url" errorKey="app_icon_url" value={f.app_icon_url}
+                placeholder="https://app.example/icon.png"
+                onChange={e => { set({ app_icon_url: e.target.value }); setErr('app_icon_url', null); }} onBlur={() => blurAppUrl('app_icon_url', 'icon')} />
+              <span className="hint">Leave blank to find the app's favicon. Save changes, then refresh the icon.</span>
+            </Field>
+            {!isNew && row ? <ClientIconControls key={row.client_id} client={row} owner={subject}
+              sourceDirty={f.app_icon_url !== baseForm.current.app_icon_url || !baseForm.current.app_icon_url &&
+                (f.hostname !== baseForm.current.hostname || f.launch_uri !== baseForm.current.launch_uri)}
+              locked={busy || saveLocked || deliveryBusy || Boolean(modal) || feedback.state !== 'idle'}
+              onBusyChange={setIconBusy} onClientChange={current => { ++loadSequence.current; setRow(current); }} />
+              : <p className="hint">Register this client before refreshing its icon.</p>}
+          </section>
 
           <ErrorGroup errorKey="redirect_paths">
           <Field label="Redirect paths" note="the app's callback endpoint — exact match" error={displayErrs.redirect_paths}>
@@ -860,7 +902,7 @@ function ClientEditForm({ id, subject }) {
       </ClientErrorContext.Provider>
 
       {!isNew && row && <ClientDelivery client={row} owner={subject} dirty={Boolean(dirty)}
-        locked={formLocked || Boolean(dirty) || Boolean(modal) || feedback.state !== 'idle'} onBusyChange={setDeliveryBusy} />}
+        locked={formLocked || iconBusy || Boolean(dirty) || Boolean(modal) || feedback.state !== 'idle'} onBusyChange={setDeliveryBusy} />}
 
       {!isNew && row?.is_system && (
         <div className="card pad">
@@ -881,18 +923,18 @@ function ClientEditForm({ id, subject }) {
             </p>
             <span style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
               {row?.disabled_at ? (
-                <button className="btn" onClick={() => setModal('enable')} disabled={busy || deliveryBusy || feedback.state !== 'idle'}>
+                <button className="btn" onClick={() => setModal('enable')} disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
                   Enable
                 </button>
               ) : (
-                <button className="btn btn-danger" onClick={() => setModal('disable')} disabled={busy || deliveryBusy || feedback.state !== 'idle'}>
+                <button className="btn btn-danger" onClick={() => setModal('disable')} disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
                   Disable
                 </button>
               )}
               <button
                 className="btn btn-danger"
                 onClick={() => { setDeleteConfirm(''); setModal('delete'); }}
-                disabled={busy || deliveryBusy || feedback.state !== 'idle' || !row?.disabled_at}
+                disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle' || !row?.disabled_at}
                 title={row?.disabled_at ? undefined : 'Disable first'}
               >
                 Delete…

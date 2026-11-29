@@ -84,6 +84,9 @@ async function fixture() {
     jose: { SignJWT: class { constructor() { unused(); } } }, '../s2sFetch.js': { s2sFetch: unused }, '../mtls.js': {},
     '../views.js': { renderErrorPage: unused },
     '../clientNormalize.js': { normalizeHostname: unused, normalizePath: unused, normalizeSlug: unused, normalizeName: unused, composeUrl: unused, decomposeUrl: unused },
+    '../appDisplay.js': { normalizeAppDisplay: unused, ICON_ASSET_RE: /^[0-9a-f]{64}\.webp$/ },
+    '../appIconStore.js': { appIcons: { refresh: unused, remove: unused, operation: unused },
+      AppIconOperationError: class extends Error {}, invalidateIconFetch: unused, sameIconSource: unused },
     '../settings.js': { getSetting: async (key: string) => { assert.equal(key, 'stepup_admin_required');return state.stepupRequired ? 'true' : 'false'; },
       setSetting: unused, setSecretSetting: unused, hasSetting: unused },
     '../events.js': { enqueueEvents: unused, kickDrain: () => { calls.kicks++; } },
@@ -120,6 +123,22 @@ test('admin session and permission guards prevent all delivery reads and recover
     assert.equal((await f.request('POST', base + '/recover', { request_id: requestId }, csrf)).status, expected);
   }
   assert.deepEqual(f.calls.reads, []);assert.deepEqual(f.calls.recoveries, []);assert.equal(f.calls.transactions, 0);assert.equal(f.calls.kicks, 0);
+});
+
+test('icon reads require admin permission and icon mutations retain fresh step-up and CSRF gates', async () => {
+  const f = await fixture();
+  const reads = ['/admin/api/client-icons/operations/' + requestId, '/admin/api/client-icons/assets/' + 'a'.repeat(64) + '.webp'];
+  const mutations = ['/admin/api/client-icons/refresh', '/admin/api/clients/' + client + '/icon/refresh', '/admin/api/clients/' + client + '/icon/remove'];
+  for (const [authenticated, permitted, expected] of [[false, true, 401], [true, false, 403]] as const) {
+    f.state.authenticated = authenticated; f.state.permitted = permitted;
+    for (const route of reads) assert.equal((await f.request('GET', route)).status, expected);
+    for (const route of mutations) assert.equal((await f.request('POST', route, { request_id: requestId }, csrf)).status, expected);
+  }
+  f.state.authenticated = true; f.state.permitted = true; f.state.fresh = false;
+  for (const route of mutations) assert.deepEqual((await f.request('POST', route, { request_id: requestId }, csrf)).body, { error: 'step_up_required' });
+  f.state.fresh = true;
+  for (const route of mutations) assert.equal((await f.request('POST', route, { request_id: requestId }, 'incorrect')).status, 403);
+  assert.equal(f.calls.transactions, 0); // Every icon dependency also throws if any gate lets a request through.
 });
 
 test('metadata GET preserves existing stale-stepup read policy; recovery requires fresh stepup and CSRF', async () => {

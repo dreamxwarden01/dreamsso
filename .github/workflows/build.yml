@@ -41,6 +41,10 @@ jobs:
       - run: npm run test:invitations
       - run: npm run test:auth-security
       - run: npm run test:admin
+      - run: npm run test:apps
+      - run: npm run test:apps:db
+        env:
+          DREAMSSO_TEST_DOCKER_CONTEXT: default
       - run: npm run test:shutdown
       - run: npm run test:auth-ui
       - run: npm run test:jwks

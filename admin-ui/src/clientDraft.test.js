@@ -306,3 +306,16 @@ test('returned pending old-request auth rejection retains its operation for CAS 
     } finally { off(); }
   }
 });
+
+
+test('app display fields recover safely; URL query secrets are omitted and homepage depends on hostname', () => {
+  const f = fixture();
+  const base = { ...populated, launch_uri: '', app_icon_url: '', description: '' };
+  f.write({ route: 'client:app', base, form: { ...base, launch_uri: 'https://app.example/home', app_icon_url: 'https://cdn.example/icon.png', description: 'Learning resources' } });
+  const draft = f.read({ route: 'client:app' });
+  assert.equal(restoreClientDraft(draft, base).form.description, 'Learning resources');
+  const changed = restoreClientDraft(draft, { ...base, hostname: 'new.example' });
+  assert.ok(changed.conflicts.includes('launch_uri')); assert.equal(changed.form.app_icon_url, 'https://cdn.example/icon.png');
+  f.write({ base, form: { ...base, app_icon_url: 'https://cdn.example/icon?key=private-value' } });
+  assert.ok(f.read().omitted.includes('app_icon_url')); assert.doesNotMatch(f.data.get(DRAFT_KEY), /private-value/);
+});

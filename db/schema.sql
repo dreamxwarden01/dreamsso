@@ -24,6 +24,7 @@ BEGIN NEW.updated_at = now(); RETURN NEW; END $$;
 
 CREATE TABLE identities (
     sub                 uuid PRIMARY KEY,                 -- app-supplied UUIDv7; also the OIDC `sub`
+    apps_welcome_dismissed boolean NOT NULL DEFAULT false,
     username            citext NOT NULL,
     display_name        text   NOT NULL,
     email               citext,
@@ -77,9 +78,24 @@ CREATE INDEX idx_totp_user ON totp_credentials (user_sub);
 -- Relying parties (OAuth/OIDC clients) & token signing
 -- ---------------------------------------------------------------------------
 
+CREATE TABLE app_icon_assets (
+    asset_key text PRIMARY KEY CHECK(asset_key ~ '^[0-9a-f]{64}\.webp$'),
+    content bytea NOT NULL CHECK(octet_length(content)>0 AND octet_length(content)<=262144),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE oauth_clients (
     client_id                  text PRIMARY KEY,            -- e.g. 'videosite'
     name                       text NOT NULL,
+    launch_uri                 text,
+    description                text,
+    app_icon_url               text,
+    icon_asset                 text REFERENCES app_icon_assets(asset_key),
+    icon_generation            uuid NOT NULL DEFAULT gen_random_uuid(),
+    icon_status                text NOT NULL DEFAULT 'idle' CHECK(icon_status IN('idle','refreshing','ready','failed')),
+    icon_error                 jsonb,
+    icon_updated_at            timestamptz,
+    icon_last_attempt_at       timestamptz,
     is_first_party             boolean NOT NULL DEFAULT true,
     entry_policy               text NOT NULL DEFAULT 'opt_in'
                                  CHECK (entry_policy IN ('opt_in','baseline')),
@@ -591,3 +607,26 @@ CREATE TABLE IF NOT EXISTS invitation_mail_requests (
     job_id uuid NOT NULL REFERENCES invitation_mail_jobs(id),
     PRIMARY KEY(actor_key,request_id)
 );
+
+CREATE TABLE app_icon_operations (
+  request_id uuid PRIMARY KEY,
+  actor_sub uuid NOT NULL REFERENCES identities(sub) ON DELETE CASCADE,
+  kind text NOT NULL CHECK(kind IN('single','all','remove')),
+  target_client text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE app_icon_jobs (
+  operation_id uuid NOT NULL REFERENCES app_icon_operations(request_id) ON DELETE CASCADE,
+  client_id text NOT NULL,
+  client_name text NOT NULL,
+  generation uuid NOT NULL,
+  source_url text,
+  source_custom boolean NOT NULL,
+  state text NOT NULL DEFAULT 'queued' CHECK(state IN('queued','running','ready','failed','superseded')),
+  error jsonb,
+  started_at timestamptz,
+  finished_at timestamptz,
+  PRIMARY KEY(operation_id,client_id)
+);
+CREATE INDEX app_icon_jobs_pending ON app_icon_jobs(operation_id,client_id) WHERE state='queued';
+CREATE INDEX app_icon_jobs_client ON app_icon_jobs(client_id,generation);

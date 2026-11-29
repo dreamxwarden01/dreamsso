@@ -11,6 +11,7 @@ import StepUpModal from '../components/StepUpModal.jsx';
 import { toast } from '../components/Toast.jsx';
 import { initials } from '../components/Avatar.jsx';
 import AvatarModal from '../components/AvatarModal.jsx';
+import AppDiscovery from '../components/apps/AppDiscovery';
 
 const EMAIL_OK = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) && v.length <= 254;
 const USERNAME_OK = (v) => /^[A-Za-z0-9_-]{3,20}$/.test(v);
@@ -463,8 +464,10 @@ export default function ProfilePage() {
 
   return (
     <>
-      <h1>Profile</h1>
+      <h1 tabIndex={-1}>Profile</h1>
       <p className="sub">Your identity across DreamSSO apps.</p>
+
+      <AppDiscovery welcome />
 
       <div className="card pad profile-head">
         <div className="avwrap">
@@ -530,6 +533,7 @@ export default function ProfilePage() {
           Manage in Security
         </NavLink>
       </div>
+      <AppDiscovery />
       {avatarOpen && (
         <AvatarModal
           hasPicture={!!p.picture}

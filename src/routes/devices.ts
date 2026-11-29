@@ -45,13 +45,13 @@ devicesRouter.get('/account/sessions', scoped, requirePerm('profile.security.ses
 
   // Resolve client_id -> display name once for all sessions (avoid N+1).
   const allClients = [...new Set(rows.flatMap((r) => r.clients))];
-  const nameMap = new Map<string, string>();
+  const nameMap = new Map<string, {name:string;icon_asset:string|null}>();
   if (allClients.length) {
-    const { rows: cs } = await pool.query<{ client_id: string; name: string }>(
-      `SELECT client_id, name FROM oauth_clients WHERE client_id = ANY($1)`,
+    const { rows: cs } = await pool.query<{ client_id: string; name: string; icon_asset:string|null }>(
+      `SELECT client_id, name, icon_asset FROM oauth_clients WHERE client_id = ANY($1)`,
       [allClients],
     );
-    for (const c of cs) nameMap.set(c.client_id, c.name);
+    for (const c of cs) nameMap.set(c.client_id, {name:c.name,icon_asset:c.icon_asset});
   }
 
   const sessions = rows.map((r) => {
@@ -71,7 +71,7 @@ devicesRouter.get('/account/sessions', scoped, requirePerm('profile.security.ses
       // user "accessed" (still kept in clients[] for back-channel logout).
       apps: r.clients
         .filter((id) => id !== config.accountClientId)
-        .map((id) => ({ client_id: id, name: nameMap.get(id) ?? id })),
+        .map((id) => ({ client_id: id, name: nameMap.get(id)?.name ?? id, icon_asset:nameMap.get(id)?.icon_asset ?? null })),
     };
   });
   res.json({ sessions });

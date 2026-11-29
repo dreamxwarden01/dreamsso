@@ -1,5 +1,6 @@
 // Admin API errors retain machine codes; views decide how to present them.
 import { deliverySummary, recoverySummary } from './clientDelivery.js';
+import { iconOperation, iconAssetPath } from './clientIcons.js';
 let csrf = null;
 const authBounceListeners = new Set();
 export function beforeAuthBounce(listener) {
@@ -107,7 +108,7 @@ async function req(path, opts = {}) {
       throw apiError(code, status, isObject(data) ? data : null, mutating && status >= 500);
     }
     if ((status !== 204 && (!json || !isObject(data))) ||
-        (expectedStatus && status !== expectedStatus) || (validate && !validate(data))) {
+        (expectedStatus && !(Array.isArray(expectedStatus) ? expectedStatus.includes(status) : status === expectedStatus)) || (validate && !validate(data))) {
       throw apiError('invalid_response', status, null, mutating);
     }
     return data;
@@ -145,6 +146,18 @@ export const updateClient = (id, body) =>
 export const disableClient = (id) => req(`/clients/${encodeURIComponent(id)}/disable`, { method: 'POST' });
 export const enableClient = (id) => req(`/clients/${encodeURIComponent(id)}/enable`, { method: 'POST' });
 export const deleteClient = (id) => req('/clients/' + encodeURIComponent(id), { method: 'DELETE' });
+export const refreshClientIcon = (id, requestId) => req(id
+  ? `/clients/${encodeURIComponent(id)}/icon/refresh` : '/client-icons/refresh', {
+  method: 'POST', body: JSON.stringify({ request_id: requestId }), timeoutMs: 15_000,
+  expectedStatus: [200, 202], validate: d => Boolean(iconOperation(d?.operation)),
+}).then(d => d.operation);
+export const getClientIconOperation = id => req(`/client-icons/operations/${encodeURIComponent(id)}`, {
+  timeoutMs: 15_000, expectedStatus: 200, validate: d => Boolean(iconOperation(d?.operation)),
+}).then(d => d.operation);
+export const removeClientIcon = (id, requestId) => req(`/clients/${encodeURIComponent(id)}/icon/remove`, {
+  method: 'POST', body: JSON.stringify({ request_id: requestId }), timeoutMs: 15_000, expectedStatus: 200,
+  validate: d => isObject(d?.client) && d.client.client_id === id && (d.client.icon_asset === null || Boolean(iconAssetPath(d.client.icon_asset))),
+}).then(d => d.client);
 export const getClientDelivery = (id) => req(`/clients/${encodeURIComponent(id)}/delivery`, {
   timeoutMs: 15_000, expectedStatus: 200, validate: (d) => Boolean(deliverySummary(d.delivery)),
 }).then((d) => ({ delivery: deliverySummary(d.delivery) }));

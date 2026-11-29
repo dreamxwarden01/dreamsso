@@ -40,14 +40,14 @@ export function clearEditedServerErrors(errors, patch) {
   return Object.fromEntries(Object.entries(errors).filter(([key]) => {
     if (edited.has(key)) return false;
     if (edited.has('redirect_paths') && key.startsWith('redirect_paths.')) return false;
-    if (edited.has('hostname') && (key.startsWith('redirect_paths') || key === 'events_path' || key === 'jwks_path')) return false;
+    if (edited.has('hostname') && (key.startsWith('redirect_paths') || key === 'events_path' || key === 'jwks_path' || key === 'launch_uri')) return false;
     if (edited.has('key_mode') && (key === 'jwks' || key === 'jwks_path')) return false;
     return true;
   }));
 }
 
 const fields = new Set(['client_id', 'name', 'hostname', 'redirect_paths', 'events_path',
-  'jwks_path', 'jwks', 'allowed_scopes', 'is_first_party', 'entry_policy']);
+  'jwks_path', 'jwks', 'allowed_scopes', 'is_first_party', 'entry_policy', 'launch_uri', 'description', 'app_icon_url']);
 
 // Only local errors on active, editable fields block submission. Server errors
 // remain retryable: an external condition may have changed since the last save.
@@ -73,6 +73,6 @@ export function clientErrorLabel(key) {
   const labels = { client_id: 'Client ID', name: 'Display name', hostname: 'Hostname',
     redirect_paths: 'Redirect paths', events_path: 'Back-channel events path',
     jwks_path: 'JWKS URL', jwks: 'Public JWKS', allowed_scopes: 'Allowed scopes',
-    is_first_party: 'First-party', entry_policy: 'Entry policy' };
+    is_first_party: 'First-party', entry_policy: 'Entry policy', launch_uri: 'Homepage URL', description: 'Description', app_icon_url: 'App icon URL' };
   return Object.hasOwn(labels, key) ? labels[key] : key;
 }

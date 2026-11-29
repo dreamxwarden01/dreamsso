@@ -1,6 +1,6 @@
 import { brandRouter, BRAND_HEAD } from './branding.js';
 import {ServiceLifecycle,installShutdownSignals,safeLifecycleError} from './lifecycle.js';
-import {closeS2SFetch,destroyS2SFetch} from './s2sFetch.js';
+import {closeS2SFetch,destroyS2SFetch,s2sFetch} from './s2sFetch.js';
 import {stopClientKeyWorkers,killClientKeyWorkers} from './client-key-state.js';
 import express from 'express';
 import cookieParser from 'cookie-parser';
@@ -12,7 +12,8 @@ import { config } from './config.js';
 import { redis } from './redis.js';
 import {rotateClientKey,clientKeyStatus,publicClientJwks} from './oidc.js';
 import { authRouter } from './routes/auth.js';
-import { apiRouter } from './routes/api.js';
+import { apiRouter, requireSession } from './routes/api.js';
+import { createAccountAppsRouter } from './routes/apps.js';
 import { backchannelRouter } from './routes/backchannel.js';
 import { resetRouter } from './routes/reset.js';
 import {createAccountJwksRouter} from './routes/jwks.js';
@@ -108,6 +109,7 @@ app.get('/healthz', async (_req, res) => {
 
 app.use(authRouter);
 app.use(apiRouter);
+app.use(createAccountAppsRouter({ requireSession, ssoFetch: s2sFetch, getConfig: () => config }));
 app.use(resetRouter); // public: no session required (the /forgot + /reset pages)
 app.use(registerRouter); // public: /register/start + /register/complete
 app.use(backchannelRouter); // before the SPA fallback (POST, no /api or /auth prefix)

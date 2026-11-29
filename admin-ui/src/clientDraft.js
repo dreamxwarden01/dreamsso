@@ -5,7 +5,7 @@ export const DRAFT_KEY = 'sso:rp-draft:v1';
 export const DRAFT_TTL = 2 * 60 * 60_000;
 export const DRAFT_MAX = 64 * 1024;
 const fields = ['client_id', 'name', 'hostname', 'redirect_paths', 'events_path', 'key_mode',
-  'jwks_path', 'jwks_text', 'allowed_scopes', 'is_first_party', 'entry_policy'];
+  'jwks_path', 'jwks_text', 'allowed_scopes', 'is_first_party', 'entry_policy', 'launch_uri', 'description', 'app_icon_url'];
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const object = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const oversized = (raw) => raw.length > DRAFT_MAX || new TextEncoder().encode(raw).length > DRAFT_MAX;
@@ -51,7 +51,7 @@ function sanitize(form) {
   for (const key of fields) {
     const v = form?.[key];
     if (key === 'jwks_text') { const j = typeof v === 'string' ? publicJwks(v) : null; if (j !== null) result[key] = j; }
-    else if (key === 'hostname' || key.endsWith('_path')) { if (safeUrlPart(v, key === 'hostname')) result[key] = v; }
+    else if (key === 'hostname' || key.endsWith('_path') || key === 'launch_uri' || key === 'app_icon_url') { if (safeUrlPart(v, key === 'hostname')) result[key] = v; }
     else if (key === 'redirect_paths') { if (Array.isArray(v) && v.length <= 50 && v.every((p) => safeUrlPart(p))) result[key] = v; }
     else if (key === 'allowed_scopes') { if (Array.isArray(v) && v.length <= 3 && v.every((s) => ['openid', 'profile', 'email'].includes(s))) result[key] = v; }
     else if (key === 'is_first_party') { if (typeof v === 'boolean') result[key] = v; }
@@ -120,7 +120,7 @@ export function restoreClientDraft(draft, current, { isNew = false, disabled = f
   const currentSafe = sanitize(current);
   for (const [key, value] of Object.entries(draft.changes)) {
     const dependencies = key.startsWith('jwks') || key === 'key_mode' ? ['hostname', 'key_mode', 'jwks_path', 'jwks_text']
-      : ['redirect_paths', 'events_path'].includes(key) ? ['hostname', key] : [key];
+      : ['redirect_paths', 'events_path', 'launch_uri'].includes(key) ? ['hostname', key] : [key];
     if (!isNew && dependencies.some((dep) => !Object.hasOwn(draft.base, dep) || !Object.hasOwn(currentSafe, dep))) omitted.push(key);
     else if (!isNew && dependencies.some((dep) => !same(draft.base[dep], currentSafe[dep]))) conflicts.push(key);
     else { form[key] = value; restored.push(key); }
@@ -131,7 +131,8 @@ export function restoreClientDraft(draft, current, { isNew = false, disabled = f
 // Keep edits made after the submitted snapshot, while adopting canonical values
 // for untouched fields (including fetched public-key snapshots).
 export function rebaseClientDraftForm(current, submitted, canonical) {
-  return Object.fromEntries(fields.map((key) => [key, same(current[key], submitted[key]) ? canonical[key] : current[key]]));
+  return Object.fromEntries(fields.filter(key => Object.hasOwn(current, key) || Object.hasOwn(canonical, key))
+    .map((key) => [key, same(current[key], submitted[key]) ? canonical[key] : current[key]]));
 }
 
 export function clientDraftAuthUncertain(uncertain, bounce, mutationPath, priorUnknown = false) {

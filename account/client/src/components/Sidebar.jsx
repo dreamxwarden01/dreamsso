@@ -2,6 +2,7 @@ import { NavLink, useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSite } from '../context/SiteContext.jsx';
 import Icon from './Icon.jsx';
+import { AppsTrigger } from './apps/AppLauncher';
 
 // Drill-in rail (approved design): the personal nav and the org nav share the
 // SAME rail area; entering /organization/* slides to the org pane, whose top
@@ -33,7 +34,7 @@ export default function Sidebar() {
   return (
     <nav className="side side-drill">
       <div className={'side-track' + (inOrg ? ' org' : '')}>
-        <div className="side-pane">
+        <div className="side-pane" inert={inOrg}>
           {PERSONAL.map((it) => (
             <NavLink key={it.to} to={it.to} end={it.end}
               className={({ isActive }) => 'nav' + (isActive ? ' active' : '')}>
@@ -57,7 +58,7 @@ export default function Sidebar() {
             </a>
           )}
         </div>
-        <div className="side-pane">
+        <div className="side-pane" inert={!inOrg}>
           <Link to="/" className="nav nav-back">
             <Icon name="arrow-left" size={16} />
             Organization
@@ -71,6 +72,7 @@ export default function Sidebar() {
           ))}
         </div>
       </div>
+      <div className="ap-side-footer"><AppsTrigger /></div>
     </nav>
   );
 }

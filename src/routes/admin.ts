@@ -26,6 +26,8 @@ import { getSetting, setSetting, setSecretSetting, hasSetting } from '../setting
 import { enqueueEvents, kickDrain } from '../events.js';
 import { withRoleTransaction } from '../rbac/roleChanges.js';
 import { readClientDelivery, recoverClientDelivery, setClientEnabled, reconcileChangedEndpoint, ClientDeliveryError } from '../events/clientDelivery.js';
+import { normalizeAppDisplay, ICON_ASSET_RE } from '../appDisplay.js';
+import { appIcons, AppIconOperationError, invalidateIconFetch, sameIconSource } from '../appIconStore.js';
 import { sendEmail } from '../email.js';
 import { renderTestEmail } from '../emailTemplates.js';
 
@@ -232,6 +234,9 @@ const isUrl = (v: unknown): boolean => {
 };
 
 interface ClientInput {
+  launch_uri: string | null;
+  description: string | null;
+  app_icon_url: string | null;
   name: string;
   hostname: string;
   redirect_paths: string[];
@@ -297,11 +302,22 @@ function validateClientInput(body: Record<string, unknown>): { errors: Record<st
   if (body.entry_policy !== 'opt_in' && body.entry_policy !== 'baseline') errors.entry_policy = 'opt_in or baseline';
   v.entry_policy = body.entry_policy as 'opt_in' | 'baseline';
 
+  const display = normalizeAppDisplay(v.hostname, body);
+  Object.assign(errors, display.errors);
+  v.launch_uri=display.launch_uri;v.description=display.description;v.app_icon_url=display.app_icon_url;
   return { errors, value: v };
 }
 
 
 interface ClientRow {
+  launch_uri: string | null;
+  description: string | null;
+  app_icon_url: string | null;
+  icon_asset: string | null;
+  icon_status: string;
+  icon_error: unknown;
+  icon_updated_at: string | null;
+  icon_last_attempt_at: string | null;
   client_id: string;
   name: string;
   is_first_party: boolean;
@@ -336,7 +352,8 @@ function decomposeRow(row: ClientRow) {
 // registered key instead of an empty paste box.
 const CLIENT_COLS = `client_id, name, is_first_party, entry_policy, redirect_uris,
   events_uri, jwks_uri, jwks, (jwks IS NOT NULL) AS has_inline_jwks,
-  allowed_scopes, is_system, disabled_at, created_at, updated_at`;
+  allowed_scopes, is_system, disabled_at, created_at, updated_at,
+  launch_uri, description, app_icon_url, icon_asset, icon_status, icon_error, icon_updated_at, icon_last_attempt_at`;
 
 adminRouter.get('/admin/api/clients', async (_req: AdminRequest, res: Response) => {
   const { rows } = await pool.query<ClientRow>(`SELECT ${CLIENT_COLS} FROM oauth_clients ORDER BY created_at`);
@@ -364,13 +381,13 @@ adminRouter.post('/admin/api/clients', requireCsrf, async (req: AdminRequest, re
     const { rows } = await pool.query<ClientRow>(
       `INSERT INTO oauth_clients
          (client_id, name, is_first_party, entry_policy, redirect_uris,
-          events_uri, jwks_uri, jwks, allowed_scopes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+          events_uri, jwks_uri, jwks, allowed_scopes, launch_uri, description, app_icon_url)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
        RETURNING ${CLIENT_COLS}`,
       [slug.value, value.name, value.is_first_party, value.entry_policy,
        value.redirect_paths.map((p) => composeUrl(value.hostname, p)),
        value.events_path ? composeUrl(value.hostname, value.events_path) : null,
-       value.jwks_uri, value.jwks, value.allowed_scopes],
+       value.jwks_uri, value.jwks, value.allowed_scopes, value.launch_uri, value.description, value.app_icon_url],
     );
     res.status(201).json({ client: decomposeRow(rows[0]) });
   } catch (err) {
@@ -403,6 +420,9 @@ adminRouter.patch('/admin/api/clients/:id', requireCsrf, async (req: AdminReques
     allowed_scopes: current.allowed_scopes,
     is_first_party: current.is_first_party,
     entry_policy: current.entry_policy,
+    launch_uri: current.launch_uri,
+    description: current.description,
+    app_icon_url: current.app_icon_url,
     ...body,
   };
   const { errors, value } = validateClientInput(merged);
@@ -419,18 +439,49 @@ adminRouter.patch('/admin/api/clients/:id', requireCsrf, async (req: AdminReques
   try {
     await withRoleTransaction(async db => {
       const id = String(req.params.id);
-      const { rows: [previous] } = await db.query('SELECT events_uri FROM oauth_clients WHERE client_id=$1 FOR NO KEY UPDATE', [id]);
+      const { rows: [previous] } = await db.query('SELECT client_id,name,events_uri,app_icon_url,launch_uri,redirect_uris FROM oauth_clients WHERE client_id=$1 FOR NO KEY UPDATE', [id]);
       if (!previous) throw new ClientDeliveryError(404, 'not_found');
       const endpoint = value.events_path ? composeUrl(value.hostname, value.events_path) : null;
       await db.query(`UPDATE oauth_clients SET name=$2,is_first_party=$3,entry_policy=$4,redirect_uris=$5,
-        events_uri=$6,jwks_uri=$7,jwks=$8,allowed_scopes=$9 WHERE client_id=$1`,
+        events_uri=$6,jwks_uri=$7,jwks=$8,allowed_scopes=$9,launch_uri=$10,description=$11,app_icon_url=$12 WHERE client_id=$1`,
         [id, value.name, value.is_first_party, value.entry_policy,
           value.redirect_paths.map(path => composeUrl(value.hostname, path)), endpoint,
-          value.jwks_uri, value.jwks, value.allowed_scopes]);
+          value.jwks_uri, value.jwks, value.allowed_scopes, value.launch_uri, value.description, value.app_icon_url]);
+      if(!sameIconSource(previous,{client_id:id,name:value.name,app_icon_url:value.app_icon_url,launch_uri:value.launch_uri,redirect_uris:value.redirect_paths.map(path=>composeUrl(value.hostname,path))}))await invalidateIconFetch(db,id);
       if (previous.events_uri !== endpoint) await reconcileChangedEndpoint(db, id);
     });
     kickDrain();res.status(204).end();
   } catch (error) { deliveryFailure(res, error); }
+});
+
+// Explicit icon actions only. Reading clients, sessions or operation status
+// never initiates an outbound fetch. A request UUID also reconciles lost202s.
+function iconOperationFailure(res:Response,error:unknown){
+  if(error instanceof AppIconOperationError)return res.status(error.status).json({error:error.code});
+  console.warn('App icon operation unavailable.');return res.status(503).json({error:'icon_operation_unavailable'});
+}
+adminRouter.post('/admin/api/clients/:id/icon/refresh',requireCsrf,async(req:AdminRequest,res:Response)=>{
+  try{const operation=await appIcons.refresh('single',req.adminSession!.userSub,String(req.body?.request_id||''),String(req.params.id));res.status(operation.status==='complete'?200:202).json({operation});}
+  catch(error){iconOperationFailure(res,error);}
+});
+adminRouter.post('/admin/api/client-icons/refresh',requireCsrf,async(req:AdminRequest,res:Response)=>{
+  try{const operation=await appIcons.refresh('all',req.adminSession!.userSub,String(req.body?.request_id||''));res.status(operation.status==='complete'?200:202).json({operation});}
+  catch(error){iconOperationFailure(res,error);}
+});
+adminRouter.get('/admin/api/client-icons/operations/:id',async(req:AdminRequest,res:Response)=>{
+  try{res.json({operation:await appIcons.operation(String(req.params.id))});}catch(error){iconOperationFailure(res,error);}
+});
+adminRouter.post('/admin/api/clients/:id/icon/remove',requireCsrf,async(req:AdminRequest,res:Response)=>{
+  try{await appIcons.remove(req.adminSession!.userSub,String(req.body?.request_id||''),String(req.params.id));
+    const {rows:[client]}=await pool.query<ClientRow>(`SELECT ${CLIENT_COLS} FROM oauth_clients WHERE client_id=$1`,[req.params.id]);
+    if(!client)return res.status(404).json({error:'client_not_found'});res.json({client:decomposeRow(client)});
+  }catch(error){iconOperationFailure(res,error);}
+});
+adminRouter.get('/admin/api/client-icons/assets/:asset',async(req:AdminRequest,res:Response)=>{
+ const key=String(req.params.asset);if(!ICON_ASSET_RE.test(key))return res.status(404).end();
+ try{const {rows:[asset]}=await pool.query('SELECT content FROM app_icon_assets WHERE asset_key=$1',[key]);
+  if(!asset)return res.status(404).end();res.set({'Cache-Control':'private, max-age=31536000, immutable','X-Content-Type-Options':'nosniff'}).type('image/webp').send(asset.content);
+ }catch{res.status(503).end();}
 });
 
 // POST /admin/api/clients/:id/request-role-sync — the manual refresh: ask the

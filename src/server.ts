@@ -15,6 +15,8 @@ import { clientKeySet } from './clientKeys.js';
 import { createAccessStateRouter, type RegisteredClient } from './backchannel/accessState.js';
 import { readAccessStates, readAccessStateSnapshot } from './backchannel/accessStateStore.js';
 import { accountRouter } from './routes/account.js';
+import { appDirectoryRouter } from './routes/appDirectory.js';
+import { appIcons } from './appIconStore.js';
 import { avatarRouter } from './routes/avatar.js';
 import { securityRouter } from './routes/security.js';
 import { devicesRouter } from './routes/devices.js';
@@ -46,8 +48,8 @@ import crypto from 'node:crypto';
 import { render404Page } from './views.js';
 
 const lifecycle=new ServiceLifecycle({
- quiesce:()=>{stopEventPump();stopInvitationMail();},
- drain:async()=>{await Promise.all([settleEventPump(),settleInvitationMail()]);},
+ quiesce:()=>{stopEventPump();stopInvitationMail();appIcons.stop();},
+ drain:async()=>{await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);},
  close:async()=>{const results=await Promise.allSettled([closeS2SFetch(),pool.end(),redis.quit()]);if(results.some(result=>result.status==='rejected'))throw Error('Client cleanup failed.');},
  force:()=>{redis.disconnect();destroyS2SFetch();},
  exit:code=>process.exit(code),report:code=>console.warn('DreamSSO lifecycle: '+code),
@@ -111,6 +113,7 @@ app.use(wellKnownRouter);
 app.use(authorizeRouter);
 app.use(tokenRouter);
 app.use(accountRouter);
+app.use(appDirectoryRouter);
 app.use(avatarRouter);
 app.use(securityRouter);
 app.use(devicesRouter);
@@ -187,6 +190,7 @@ async function main() {
   // The unconfigured installer branch above still starts without a database.
   await runMigrations({ strict: true });
   await assertEmailChangeSchema();
+  await appIcons.initialize();
   if(lifecycle.stopping)return;
   // Apply current creator/role eligibility to legacy invitations before serving requests.
   await withRoleTransaction(async()=>{});

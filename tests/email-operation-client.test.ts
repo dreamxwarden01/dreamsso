@@ -55,7 +55,9 @@ function clientFixture(component = 'ChangeModal', options: any = {}) {
     '../context/AuthContext.jsx': { useAuth: () => ({ can: () => true, user: { profile: {} }, reload: async () => {} }) },
     '../api.js': api, '../components/Icon.jsx': { default: 'icon' }, '../components/Modal.jsx': { default: 'modal' },
     '../components/StepUpModal.jsx': { default: 'step-up' }, '../components/Toast.jsx': { toast: { success: (msg: string) => notices.push({ kind: 'success', msg }), error: (msg: string) => notices.push({ kind: 'error', msg }) } },
-    '../components/Avatar.jsx': { initials: () => 'AB' }, '../components/AvatarModal.jsx': { default: 'avatar-modal' }, '../components/AuthCard.jsx': { default: 'auth-card' } };
+    '../components/Avatar.jsx': { initials: () => 'AB' }, '../components/AvatarModal.jsx': { default: 'avatar-modal' }, '../components/AuthCard.jsx': { default: 'auth-card' },
+    // App navigation is an inert leaf here; this fixture exercises identity operations.
+    '../components/apps/AppDiscovery': { default: 'app-discovery' } };
   // JSX default imports use ES-module identity just as the bundled components.
   for (const value of Object.values(dependencies) as any[]) if (value.default) value.__esModule = true;
   let sourceFile = 'account/client/src/pages/ProfilePage.jsx', extra = '\nexport { ChangeModal, EmailRow };';

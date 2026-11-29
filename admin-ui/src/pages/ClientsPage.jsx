@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useOutletContext } from 'react-router-dom';
 import { apiErrorMessage, listClients } from '../api.js';
 import Icon from '../Icon.jsx';
 import { SkelListRow } from '../Skel.jsx';
+import ClientIcon from '../ClientIcon.jsx';
+import ClientIconsRefresh from '../ClientIconsRefresh.jsx';
 
 export default function ClientsPage() {
   const nav = useNavigate();
+  const { subject } = useOutletContext();
   const [clients, setClients] = useState(null);
   const [err, setErr] = useState(null);
   const sequence = useRef(0);
@@ -26,12 +29,15 @@ export default function ClientsPage() {
 
   return (
     <>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div className="app-clients-toolbar">
         <h1>Clients</h1>
+        <div>
+        <ClientIconsRefresh clients={clients} owner={subject} onComplete={load} />
         <button className="btn btn-primary" onClick={() => nav('/clients/new')}>
           <Icon name="plus" size={14} />
           Register client
         </button>
+        </div>
       </div>
       <p className="sub">Applications that sign in through DreamSSO.</p>
       {err && <div role="alert">
@@ -49,9 +55,7 @@ export default function ClientsPage() {
           {clients.map((c) => (
             <button key={c.client_id} className="row row-link" onClick={() => nav('/clients/' + encodeURIComponent(c.client_id))}>
               <span className="lhs">
-                <span className="tile" style={c.disabled_at ? { color: 'var(--faint)' } : undefined}>
-                  <Icon name="appwindow" size={17} />
-                </span>
+                <ClientIcon client={c} />
                 <span style={{ minWidth: 0 }}>
                   <p className="row-title" style={c.disabled_at ? { color: 'var(--mut)' } : undefined}>{c.name}</p>
                   <p className="k mono">

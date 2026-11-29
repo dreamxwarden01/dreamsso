@@ -171,3 +171,56 @@ test('malformed delivery reads fail visibly; malformed recovery success is uncer
   t.mock.method(globalThis, 'fetch', async () => json({ delivery: { ...delivery(), counts: {} } }));
   await assert.rejects(getClientDelivery('app'), (e) => e.code === 'invalid_response' && !e.uncertain);
 });
+
+test('icon refresh, status and removal keep request identity and validate receipts', async t => {
+  const { refreshClientIcon, getClientIconOperation, removeClientIcon } = await import('./api.js');
+  const id = '00000000-0000-4000-8000-000000000001', calls = [];
+  fixture(t, async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith('/remove')) return json({ client: { client_id: 'app/name', icon_asset: null } });
+    return json({ operation: { id, status: 'complete', results: [{ client_id: 'app/name', status: 'ready', error: null }] } }, options.method === 'POST' ? 202 : 200);
+  });
+  assert.equal((await refreshClientIcon('app/name', id)).id, id);
+  assert.equal(calls[0].url, '/admin/api/clients/app%2Fname/icon/refresh');
+  assert.deepEqual(JSON.parse(calls[0].options.body), { request_id: id });
+  assert.equal((await getClientIconOperation(id)).status, 'complete');
+  assert.equal((await removeClientIcon('app/name', id)).icon_asset, null);
+  assert.equal(calls[2].options.headers.accept, 'application/json');
+});
+
+test('icon operations reject malformed success and never substitute an unrelated removal receipt', async t => {
+  const { refreshClientIcon, removeClientIcon } = await import('./api.js');
+  fixture(t, async () => json({ operation: { id: 'wrong', status: 'complete', results: [{ client_id: 'app', status: 'queued' }] } }, 202));
+  await assert.rejects(refreshClientIcon('app', 'request'), e => e.code === 'invalid_response' && e.uncertain);
+  fixture(t, async () => json({ client: { client_id: 'other', icon_asset: null } }));
+  await assert.rejects(removeClientIcon('app', 'request'), e => e.code === 'invalid_response' && e.uncertain);
+});
+
+test('completed refresh200 and remove replay carrying a newer icon are valid current results', async t => {
+  const { refreshClientIcon, removeClientIcon } = await import('./api.js');
+  const id='00000000-0000-4000-8000-000000000001', asset='a'.repeat(64)+'.webp';
+  fixture(t, async url => url.endsWith('/refresh') ? json({operation:{id,status:'complete',results:[{client_id:'app',status:'ready',error:null}]}})
+    : json({client:{client_id:'app',icon_asset:asset}}));
+  assert.equal((await refreshClientIcon('app',id)).status,'complete');
+  assert.equal((await removeClientIcon('app',id)).icon_asset,asset);
+});
+
+test('uncertain removal retries keep one intent; Cancel then Refresh then a new Remove uses a new intent', async t => {
+  const { removeClientIcon } = await import('./api.js');
+  const { iconRemovalIntent } = await import('./clientIcons.js');
+  let sequence=0, lose=true, currentAsset='a'.repeat(64)+'.webp'; const applied=new Set(), calls=[];
+  const uuid=()=>`00000000-0000-4000-8000-${String(++sequence).padStart(12,'0')}`;
+  fixture(t, async (_url, options) => {
+    const requestId=JSON.parse(options.body).request_id; calls.push(requestId);
+    if (!applied.has(requestId)) {applied.add(requestId);currentAsset=null;}
+    if(lose){lose=false;throw new TypeError('lost committed removal');}
+    return json({client:{client_id:'app',icon_asset:currentAsset}});
+  });
+  let intent=iconRemovalIntent(null,{newConfirmation:true,uuid});
+  await assert.rejects(removeClientIcon('app',intent),e=>e.uncertain);
+  assert.equal(iconRemovalIntent(intent,{uuid}),intent); // Retry inside this confirmation keeps its receipt.
+  currentAsset='b'.repeat(64)+'.webp'; // A later explicit refresh installed new artwork after Cancel.
+  const next=iconRemovalIntent(intent,{newConfirmation:true,uuid}); assert.notEqual(next,intent);
+  assert.equal((await removeClientIcon('app',next)).icon_asset,null);
+  assert.deepEqual(calls,[intent,next]); assert.equal(applied.size,2);
+});

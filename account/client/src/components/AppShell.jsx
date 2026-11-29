@@ -6,9 +6,18 @@ import Sidebar from './Sidebar.jsx';
 import Icon from './Icon.jsx';
 import ProfileMenu from './ProfileMenu.jsx';
 import { avatarUrl } from '../api.js';
+import { AppDirectoryProvider, useAppDirectory } from './apps/AppDirectoryContext';
+import AppLauncher, { AppsTrigger } from './apps/AppLauncher';
+import './apps/apps.css';
 
 export default function AppShell() {
+  const { user } = useAuth();
+  return <AppDirectoryProvider key={user.profile.sub}><ShellContents /></AppDirectoryProvider>;
+}
+
+function ShellContents() {
   const { user, logout } = useAuth();
+  const { shellRef } = useAppDirectory();
   const { siteName } = useSite();
   const p = user.profile;
   // Tab title follows the SSO's site_name setting; skip while unknown.
@@ -16,13 +25,14 @@ export default function AppShell() {
     if (siteName) document.title = `${siteName} account`;
   }, [siteName]);
   return (
-    <div className="app">
+    <><div className="app app-with-apps" ref={shellRef}>
       <header className="topbar">
         <div className="brand">
           <Icon name="shield-lock" size={20} />
           <span>{siteName || ''} account</span>
         </div>
         <div className="topbar-user">
+          <AppsTrigger mobile />
           <ProfileMenu
             name={p.display_name || p.username}
             email={p.email}
@@ -40,6 +50,6 @@ export default function AppShell() {
           </div>
         </main>
       </div>
-    </div>
+    </div><AppLauncher /></>
   );
 }

@@ -23,6 +23,7 @@ import ResetPage from './pages/ResetPage.jsx';
 import RegisterStartPage from './pages/RegisterStartPage.jsx';
 import RegisterCompletePage from './pages/RegisterCompletePage.jsx';
 import VerifyEmailPage from './pages/VerifyEmailPage.jsx';
+import AppsPage from './components/apps/AppsPage';
 
 function Gate({ children }) {
   const { loading, user } = useAuth();
@@ -62,6 +63,7 @@ export default function App() {
             <Route path="security/authenticator" element={<AuthenticatorPage />} />
             <Route path="security/passkeys" element={<PasskeysPage />} />
             <Route path="devices" element={<DevicesPage />} />
+            <Route path="apps" element={<AppsPage />} />
             <Route path="organization" element={<OrgGate />}>
               <Route index element={<OrgDashboardPage />} />
               <Route path="users" element={<OrgUsersPage />} />
