@@ -24,39 +24,41 @@ function OpenLauncher({ open, onExited, currentRoute, openedRoute }) {
   const directory = useAppDirectory(), navigate = useNavigate();
   const dialog = useRef(null), search = useRef(null), close = useRef(null), previousFocus = useRef(null);
   const [query, setQuery] = useState(''), [position, setPosition] = useState(() => launcherPosition(directory.triggerRef.current));
-  const [visible, setVisible] = useState(false);
-  const entered = useRef(false), openRef = useRef(open), motion = useRef(0);
+  const positionRef = useRef(position), openRef = useRef(open), motion = useRef(0);
   openRef.current = open;
   const big = directory.apps.length > APP_SEARCH_THRESHOLD, apps = big ? filterApps(directory.apps, query) : directory.apps;
   const latest = useRef(directory); latest.current = directory;
   useLayoutEffect(() => {
     const generation = ++motion.current;
+    if (open) return;
     const reduced = window.matchMedia('(prefers-reduced-motion:reduce)').matches;
-    let firstFrame, secondFrame, timeout;
-    if (open) {
-      if (reduced || entered.current) { entered.current = true; setVisible(true); }
-      else firstFrame = requestAnimationFrame(() => {
-        secondFrame = requestAnimationFrame(() => {
-          if (motion.current !== generation || !openRef.current) return;
-          entered.current = true; setVisible(true);
-        });
-      });
-    } else {
-      setVisible(false);
-      if (reduced || !entered.current || !latest.current.restoreRef.current) onExited();
-      else timeout = setTimeout(() => {
-        if (motion.current === generation && !openRef.current) onExited();
-      }, 230); // Transition-end is primary; this also handles interrupted transitions.
+    if (reduced || !latest.current.restoreRef.current || Number(getComputedStyle(dialog.current).opacity) <= .001) {
+      onExited(); return;
     }
-    return () => { motion.current++; cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); clearTimeout(timeout); };
+    const timeout = setTimeout(() => {
+      if (motion.current === generation && !openRef.current) onExited();
+    }, 210); // Transition-end is primary; this also handles interrupted transitions.
+    return () => { motion.current++; clearTimeout(timeout); };
   }, [open, onExited]);
   useLayoutEffect(() => {
     const background = directory.shellRef.current, wasInert = background?.inert, overflow = document.documentElement.style.overflow;
     if (background) background.inert = true;
     document.documentElement.style.overflow = 'hidden';
-    const initial = big ? search.current : dialog.current.querySelector('[data-app-id]') || dialog.current.querySelector('.ap-state button') || close.current;
-    initial?.focus();
-    const resized = () => setPosition(launcherPosition(latest.current.triggerRef.current));
+    const initial = big && !positionRef.current.mobile ? search.current : dialog.current.querySelector('[data-app-id]') || dialog.current.querySelector('.ap-state button') || close.current;
+    initial?.focus({ preventScroll: true });
+    let resizeFrame;
+    const resized = () => {
+      if (resizeFrame !== undefined) return;
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = undefined;
+        const next = launcherPosition(latest.current.triggerRef.current), previous = positionRef.current;
+        // Mobile keyboard/browser chrome can emit many resize events without
+        // changing this fixed popup's geometry. Do not rerender for those.
+        if (previous.mobile === next.mobile && Object.keys(previous.style).length === Object.keys(next.style).length
+          && Object.keys(next.style).every(key => previous.style[key] === next.style[key])) return;
+        positionRef.current = next; setPosition(next);
+      });
+    };
     const keys = event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); latest.current.close(); return; }
       if (event.key !== 'Tab') return;
@@ -69,6 +71,7 @@ function OpenLauncher({ open, onExited, currentRoute, openedRoute }) {
     document.addEventListener('keydown', keys, true);
     return () => {
       window.removeEventListener('resize', resized); window.visualViewport?.removeEventListener('resize', resized);
+      cancelAnimationFrame(resizeFrame);
       document.removeEventListener('keydown', keys, true);
       if (background) background.inert = wasInert;
       document.documentElement.style.overflow = overflow;
@@ -83,7 +86,7 @@ function OpenLauncher({ open, onExited, currentRoute, openedRoute }) {
   useLayoutEffect(() => {
     const old = previousFocus.current;
     if (old && (!old.isConnected || !old.getClientRects().length) && (document.activeElement === document.body || document.activeElement === old)) {
-      (big ? search.current : dialog.current.querySelector('[data-app-id]') || close.current)?.focus();
+      (big && !positionRef.current.mobile ? search.current : dialog.current.querySelector('[data-app-id]') || close.current)?.focus({ preventScroll: true });
     }
   }, [directory.apps, directory.status, big]);
   function itemKeys(event) {
@@ -98,10 +101,10 @@ function OpenLauncher({ open, onExited, currentRoute, openedRoute }) {
     }
   }
   return createPortal(<>
-    <div className={`ap-backdrop${position.mobile ? ' ap-backdrop-mobile' : ''}`} data-visible={visible} onClick={() => directory.close()} />
+    <div className="ap-backdrop" onClick={() => directory.close()} />
     <section id="ap-launcher" className={`ap-launcher${position.mobile ? ' ap-launcher-mobile' : ''}`} style={position.style}
       inert={!open}
-      data-visible={visible} onTransitionEnd={event => {
+      data-visible={open} onTransitionEnd={event => {
         if (event.target === event.currentTarget && event.propertyName === 'opacity' && !openRef.current
           && Number(getComputedStyle(event.currentTarget).opacity) <= .001) onExited();
       }}
@@ -144,6 +147,6 @@ export default function AppLauncher() {
     else if (open) setPresentRoute(pathname);
   }, [open, pathname, presentRoute]);
   // Navigation cleans up the modal immediately, before the next page takes focus.
-  // Ordinary closes retain it until both the panel and backdrop have faded out.
+  // Ordinary closes retain the hit area and focus guard until the panel fades out.
   return presentRoute === pathname ? <OpenLauncher open={open} onExited={onExited} currentRoute={currentRoute} openedRoute={presentRoute} /> : null;
 }
