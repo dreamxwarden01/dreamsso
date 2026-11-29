@@ -52,15 +52,18 @@
 .ap-loading-lines { display: flex; flex-direction: column; gap: 6px; flex: 1; }
 .ap-loading-lines > span { height: 10px; width: 64%; }
 .ap-loading-lines > span:last-child { width: 42%; height: 8px; }
+.ap-loading-list { width: 260px; max-width: 100%; }
 .ap-loading-list .ap-loading-item { border: 0; }
-.ap-backdrop { position: fixed; inset: 0; z-index: 90; background: transparent; }
-.ap-backdrop-mobile { background: rgba(17,24,39,.35); }
-.ap-launcher { position: fixed; z-index: 91; background: #fff; border: 1px solid var(--bd); border-radius: 12px; box-shadow: 0 12px 32px rgba(0,0,0,.14); display: flex; flex-direction: column; overflow: hidden; transform-origin: bottom left; animation: ap-launcher-in .16s ease-in-out; }
-.ap-launcher-mobile { left: 8px; right: 8px; top: 64px; max-height: calc(100vh - 80px); max-height: calc(100dvh - 80px); transform-origin: top right; }
-@keyframes ap-launcher-in { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+.ap-backdrop { position: fixed; inset: 0; z-index: 90; background: transparent; opacity: 0; transition: opacity .18s ease; }
+.ap-backdrop-mobile { background: rgba(17,24,39,.12); }
+.ap-backdrop[data-visible="true"] { opacity: 1; }
+.ap-launcher { position: fixed; z-index: 91; width: max-content; max-width: min(340px, calc(100vw - 16px)); background: #fff; border: 1px solid var(--bd); border-radius: 12px; box-shadow: 0 12px 32px rgba(0,0,0,.14); display: flex; flex-direction: column; overflow: hidden; transform-origin: bottom left; opacity: 0; transform: translateY(6px) scale(.98); transition: opacity .18s ease, transform .18s cubic-bezier(.2,.8,.2,1); }
+.ap-launcher-mobile { right: 8px; top: 64px; max-height: calc(100vh - 80px); max-height: calc(100dvh - 80px); transform-origin: top right; transform: translateY(-6px) scale(.98); }
+.ap-launcher[data-visible="true"] { opacity: 1; transform: none; }
 .ap-launcher-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 8px 8px 16px; flex-shrink: 0; }
 .ap-launcher-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.ap-launcher-search { padding: 0 12px 10px; flex-shrink: 0; }
+/* Keep the search field steady while filtering a larger app collection. */
+.ap-launcher-search { width: 338px; max-width: 100%; padding: 0 12px 10px; flex-shrink: 0; }
 .ap-search-wrap { position: relative; }
 .ap-search-wrap > svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--faint); pointer-events: none; }
 .ap-search-wrap .input { width: 100%; min-width: 0; padding-left: 34px; }
@@ -98,4 +101,4 @@
   .app-with-apps .av-lg { width: 64px; height: 64px; font-size: 22px; }
   .app-with-apps .profile-head > div:last-child { min-width: 0; overflow-wrap: anywhere; }
 }
-@media (prefers-reduced-motion:reduce) { .ap-launcher { animation: none; } .app-with-apps .side-track { transition: none; } }
+@media (prefers-reduced-motion:reduce) { .ap-launcher, .ap-backdrop { transition: none; } .app-with-apps .side-track { transition: none; } }

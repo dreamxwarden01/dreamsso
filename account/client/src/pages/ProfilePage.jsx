@@ -533,7 +533,6 @@ export default function ProfilePage() {
           Manage in Security
         </NavLink>
       </div>
-      <AppDiscovery />
       {avatarOpen && (
         <AvatarModal
           hasPicture={!!p.picture}

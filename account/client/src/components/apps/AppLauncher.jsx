@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import Icon from '../Icon';
 import { useAppDirectory } from './AppDirectoryContext';
 import { filterApps } from './appDirectory';
@@ -8,20 +8,48 @@ import { APP_SEARCH_THRESHOLD, AppLink, AppsEmpty, AppsSkeleton, RefreshError } 
 
 const focusable = root => [...root.querySelectorAll('button,input,a[href],[tabindex="0"]')].filter(el => !el.disabled && el.getClientRects().length);
 function launcherPosition(trigger) {
-  if (window.matchMedia('(max-width:720px)').matches) return { mobile: true, style: {} };
-  const bounds = trigger?.getBoundingClientRect(), top = bounds?.top ?? window.innerHeight - 50;
+  const mobile = window.matchMedia('(max-width:720px)').matches;
+  if (mobile) return { mobile: true, style: {} };
+  // The original trigger can become hidden when crossing the mobile breakpoint.
+  const current = document.querySelector('[data-apps-trigger="rail"]');
+  const anchor = current?.getClientRects().length ? current : trigger;
+  const bounds = anchor?.getBoundingClientRect(), top = bounds?.top ?? window.innerHeight - 50;
   const available = top - 72, width = Math.min(340, window.innerWidth - 16);
-  const style = { left: Math.max(8, Math.min(bounds?.left || 12, window.innerWidth - width - 8)), width };
+  const style = { left: Math.max(8, Math.min(bounds?.left || 12, window.innerWidth - width - 8)) };
   return { mobile: false, style: available >= 220
     ? { ...style, bottom: window.innerHeight - top + 8, maxHeight: Math.min(560, available) }
     : { ...style, top: 64, maxHeight: Math.max(80, window.innerHeight - 72) } };
 }
-function OpenLauncher() {
+function OpenLauncher({ open, onExited, currentRoute, openedRoute }) {
   const directory = useAppDirectory(), navigate = useNavigate();
   const dialog = useRef(null), search = useRef(null), close = useRef(null), previousFocus = useRef(null);
   const [query, setQuery] = useState(''), [position, setPosition] = useState(() => launcherPosition(directory.triggerRef.current));
+  const [visible, setVisible] = useState(false);
+  const entered = useRef(false), openRef = useRef(open), motion = useRef(0);
+  openRef.current = open;
   const big = directory.apps.length > APP_SEARCH_THRESHOLD, apps = big ? filterApps(directory.apps, query) : directory.apps;
   const latest = useRef(directory); latest.current = directory;
+  useLayoutEffect(() => {
+    const generation = ++motion.current;
+    const reduced = window.matchMedia('(prefers-reduced-motion:reduce)').matches;
+    let firstFrame, secondFrame, timeout;
+    if (open) {
+      if (reduced || entered.current) { entered.current = true; setVisible(true); }
+      else firstFrame = requestAnimationFrame(() => {
+        secondFrame = requestAnimationFrame(() => {
+          if (motion.current !== generation || !openRef.current) return;
+          entered.current = true; setVisible(true);
+        });
+      });
+    } else {
+      setVisible(false);
+      if (reduced || !entered.current || !latest.current.restoreRef.current) onExited();
+      else timeout = setTimeout(() => {
+        if (motion.current === generation && !openRef.current) onExited();
+      }, 230); // Transition-end is primary; this also handles interrupted transitions.
+    }
+    return () => { motion.current++; cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); clearTimeout(timeout); };
+  }, [open, onExited]);
   useLayoutEffect(() => {
     const background = directory.shellRef.current, wasInert = background?.inert, overflow = document.documentElement.style.overflow;
     if (background) background.inert = true;
@@ -44,10 +72,10 @@ function OpenLauncher() {
       document.removeEventListener('keydown', keys, true);
       if (background) background.inert = wasInert;
       document.documentElement.style.overflow = overflow;
-      if (latest.current.restoreRef.current) {
+      if (currentRoute.current === openedRoute && latest.current.restoreRef.current && background?.isConnected) {
         const old = latest.current.triggerRef.current;
         const target = old?.isConnected && old.getClientRects().length ? old
-          : document.querySelector(window.matchMedia('(max-width:720px)').matches ? '[data-apps-trigger="mobile"]' : '[data-apps-trigger="rail"]');
+          : background.querySelector(window.matchMedia('(max-width:720px)').matches ? '[data-apps-trigger="mobile"]' : '[data-apps-trigger="rail"]');
         target?.focus({ preventScroll: true });
       }
     };
@@ -70,8 +98,13 @@ function OpenLauncher() {
     }
   }
   return createPortal(<>
-    <div className={`ap-backdrop${position.mobile ? ' ap-backdrop-mobile' : ''}`} onClick={() => directory.close()} />
+    <div className={`ap-backdrop${position.mobile ? ' ap-backdrop-mobile' : ''}`} data-visible={visible} onClick={() => directory.close()} />
     <section id="ap-launcher" className={`ap-launcher${position.mobile ? ' ap-launcher-mobile' : ''}`} style={position.style}
+      inert={!open}
+      data-visible={visible} onTransitionEnd={event => {
+        if (event.target === event.currentTarget && event.propertyName === 'opacity' && !openRef.current
+          && Number(getComputedStyle(event.currentTarget).opacity) <= .001) onExited();
+      }}
       role="dialog" aria-modal="true" aria-labelledby="ap-launcher-title" ref={dialog} onKeyDown={itemKeys}
       onFocusCapture={event => { previousFocus.current = event.target; }}>
       <header className="ap-launcher-head"><h2 id="ap-launcher-title">Your apps</h2><button type="button" className="ap-icon-button" aria-label="Close" ref={close} onClick={() => directory.close()}><Icon name="close" size={18} /></button></header>
@@ -101,5 +134,16 @@ export function AppsTrigger({ mobile = false }) {
   </button>;
 }
 export default function AppLauncher() {
-  return useAppDirectory().open ? <OpenLauncher /> : null;
+  const { open } = useAppDirectory(), { pathname } = useLocation();
+  const [presentRoute, setPresentRoute] = useState(null);
+  const openRef = useRef(open), currentRoute = useRef(pathname);
+  openRef.current = open; currentRoute.current = pathname;
+  const onExited = useCallback(() => { if (!openRef.current) setPresentRoute(null); }, []);
+  useLayoutEffect(() => {
+    if (presentRoute !== null && presentRoute !== pathname) setPresentRoute(null);
+    else if (open) setPresentRoute(pathname);
+  }, [open, pathname, presentRoute]);
+  // Navigation cleans up the modal immediately, before the next page takes focus.
+  // Ordinary closes retain it until both the panel and backdrop have faded out.
+  return presentRoute === pathname ? <OpenLauncher open={open} onExited={onExited} currentRoute={currentRoute} openedRoute={presentRoute} /> : null;
 }

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useLocation } from 'react-router-dom';
 import { getApps, dismissAppsWelcome } from '../../api.js';
 import { createAppDirectoryStore } from './appDirectory';
@@ -21,7 +21,7 @@ export function AppDirectoryProvider({ children }) {
       queueMicrotask(() => { if (mounts.current === mount) store.stop(); });
     };
   }, [store]);
-  useEffect(() => { restoreRef.current = false; setOpen(false); }, [location.pathname]);
+  useLayoutEffect(() => { restoreRef.current = false; setOpen(false); }, [location.pathname]);
   const show = trigger => { triggerRef.current = trigger; restoreRef.current = true; setOpen(true); store.refresh(); };
   const close = (restore = true) => { restoreRef.current = restore; setOpen(false); };
   return <Directory.Provider value={{ ...state, refresh: store.refresh, dismiss: store.dismiss,
