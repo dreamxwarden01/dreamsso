@@ -38,6 +38,7 @@ import { startEventPump,stopEventPump,settleEventPump } from './events.js';
 import { sweepInvitations } from './registration.js';
 import { sweepEmailChanges, assertEmailChangeSchema } from './emailChange.js';
 import { drainInvitationMail, stopInvitationMail, settleInvitationMail } from './invitationMail.js';
+import { settleMailReservationCleanup } from './mailReservationCleanup.js';
 import { withRoleTransaction } from './rbac/roleChanges.js';
 import { pool } from './db.js';
 import { redis } from './redis.js';
@@ -49,7 +50,7 @@ import { render404Page } from './views.js';
 
 const lifecycle=new ServiceLifecycle({
  quiesce:()=>{stopEventPump();stopInvitationMail();appIcons.stop();},
- drain:async()=>{await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);},
+ drain:async()=>{await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);await settleMailReservationCleanup();},
  close:async()=>{const results=await Promise.allSettled([closeS2SFetch(),pool.end(),redis.quit()]);if(results.some(result=>result.status==='rejected'))throw Error('Client cleanup failed.');},
  force:()=>{redis.disconnect();destroyS2SFetch();},
  exit:code=>process.exit(code),report:code=>console.warn('DreamSSO lifecycle: '+code),

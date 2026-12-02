@@ -34,6 +34,13 @@ against.
 - **Session-bound access tokens.** Account resources and `/userinfo` check the current identity,
   client and original SSO session on every request. Logout invalidates that session's bearer
   access; inactive accounts and disabled clients are denied even before token expiry.
+- **Suspension ends unfinished sign-ins.** Login transactions, MFA, passkey challenges and
+  one-time registration/reset sign-in tickets retain their original server-issued flow marker.
+  Account lifecycle changes invalidate older markers; restoring an account requires a new
+  sign-in. Session creation checks this boundary under the same identity lock used by
+  suspension, and sends its cookie only after a confirmed commit. Previously ended sessions
+  are not restored. Session and email-code records are also bound to the account lifecycle,
+  so surviving records cannot become valid again when an account is reactivated.
 - **The account portal is a thin BFF** — a Redis session cache plus an HTTP proxy to the SSO. It holds
   no database and no key-encryption key; its only persistent state is a few local files.
 - **Step-up MFA** (TOTP / passkey) is tiered and enforced server-side per surface; sensitive
@@ -69,6 +76,45 @@ Database tests use the `orbstack` Docker context by default. Set
 `DREAMSSO_TEST_DOCKER_CONTEXT` to select another context. The runner creates its
 own database and credentials and removes the container afterward. Feature scripts
 under `scripts/` may require a separately configured test instance.
+
+Existing rate policies remain fixed in code: registration/email verification share five sends
+per recipient window, public password reset allows three, email OTP allows twenty per user,
+and Account step-up shares five attempts per 120 seconds. Mail windows start at their first
+admission rather than at midnight. Redis counters preserve their deadlines and admit/refund
+atomically; a refund is tied to its original reservation and never removes the cooldown.
+An unknown delivery result retains its charge. Committed invitation jobs and provider failures
+after OTP issuance retain their existing charging behavior.
+
+Login MFA and reset proofs reserve their five comparison slots before verification. A bounded
+set of in-flight claims lets the last valid comparison finish and permits only one successful
+completion. A weaker step-up proof cannot clear a stronger attempt, and an old completion
+cannot clear a newer window. Redis command retries are idempotent while the reservation is
+outstanding; raw command replay after release/expiry is not an application retry contract.
+
+Mail compensation after a confirmed SQL rollback is best-effort and tracked through orderly
+shutdown, including late Redis replies. Unknown commits, hard process loss and unavailable
+cleanup retain charges conservatively; this is not a durable cross-store mail ledger. Internal
+reservation receipts must never be returned in browser responses. Do not run old counter
+writers alongside this version during deployment. Central configuration, additional actor/IP
+policies, audit history and manual relief remain separate work.
+
+Migration `009-login-flow-generation.sql` adds the login-flow ordering sequence and identity
+cutoff. Existing active sessions remain valid, but pre-upgrade unfinished login transactions,
+reset links and sign-in tickets must restart because they have no flow marker. Apply the
+migration with the new SSO version; do not keep old session-issuing processes serving alongside
+it. The flow sequence and identity cutoff are authentication state, not rate-limit counters.
+If migrations use a different PostgreSQL role, grant the runtime role the required sequence
+`USAGE` before reopening traffic. Preserve `CACHE 1` and `NO CYCLE` on the flow sequence.
+
+After restoring PostgreSQL, promoting a replica, or recovering lost asynchronously committed
+state, restore authentication stores as one
+security boundary before reopening traffic. Retire outstanding Redis login transactions,
+reset proofs/challenges/tickets and registration handoff receipts; these are the `txn:*`,
+`pwreset:tok:*`, `pwreset:user:*`, `pwreset:pk:*`, `pwreset:ticket:*` and `reg:handoff:*` families.
+Invalidate restored master sessions and retain or reconstruct the required RP logout intents.
+Retire stored email one-time codes as part of the same authentication recovery.
+Reseed the login-flow sequence above every restored identity cutoff and stored session marker,
+without lowering an already higher sequence. Mail-rate counters are outside this recovery scope.
 
 ## Invitations and sign-up
 

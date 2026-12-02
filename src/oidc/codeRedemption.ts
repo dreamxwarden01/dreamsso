@@ -46,14 +46,15 @@ export async function redeemAuthorizationCode(input: CodeRedemptionInput, deps: 
     await db.query("SET LOCAL lock_timeout='5s'");
     await db.query("SET LOCAL statement_timeout='15s'");
     await db.query("SET LOCAL idle_in_transaction_session_timeout='10s'");
-    const identity = await db.query("SELECT sub FROM identities WHERE sub=$1 AND status='active' AND deleted_at IS NULL FOR SHARE", [ac.userSub]);
+    const identity = await db.query("SELECT sub,login_generation::text FROM identities WHERE sub=$1 AND status='active' AND deleted_at IS NULL FOR SHARE", [ac.userSub]);
     if (!identity.rows.length) throw new CodeRedemptionError(403, 'access_denied');
     const { rows: [session] } = await db.query<{ persistent: boolean; created_at: string; idle_valid: boolean; absolute_valid: boolean }>(
       `SELECT persistent,floor(EXTRACT(EPOCH FROM created_at))::text AS created_at,
         last_seen>clock_timestamp()-($3::double precision*interval '1 hour') AS idle_valid,
         created_at>clock_timestamp()-((CASE WHEN persistent THEN $4 ELSE $5 END)::double precision*interval '1 hour') AS absolute_valid
-       FROM sessions WHERE sid=$1 AND user_sub=$2 FOR UPDATE`,
-      [ac.sid, ac.userSub, prepared.windows.idleHours, prepared.windows.maxHours, prepared.windows.transientMaxHours]);
+       FROM sessions WHERE sid=$1 AND user_sub=$2
+        AND (login_flow_generation>$6::bigint OR (login_flow_generation IS NULL AND $6::bigint=0)) FOR UPDATE`,
+      [ac.sid, ac.userSub, prepared.windows.idleHours, prepared.windows.maxHours, prepared.windows.transientMaxHours, identity.rows[0].login_generation]);
     if (!session || !session.idle_valid || !session.absolute_valid) throw new CodeRedemptionError(400, 'invalid_grant', 'session unavailable');
     // A registration change since /authorize cannot widen the consumed grant.
     const { rows: [client] } = await db.query<{ allowed_scopes: string[] }>(

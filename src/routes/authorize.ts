@@ -8,14 +8,16 @@ import { createSession, loadSession, stampStepup, persistSession, methodFromAmr,
 import { findByUsernameOrEmail, verifyPassword } from '../oidc/identities.js';
 import { countAuthenticators, verifyLoginTotp } from '../mfa.js';
 import { countPasskeys, loginAuthOptions, verifyLoginAssertion } from '../webauthn.js';
-import { issueEmailOtp, verifyEmailOtp, maskEmail, otpValidityMinutes } from '../emailOtp.js';
+import { issueEmailOtp, verifyEmailOtp, maskEmail, otpValidityMinutes, EmailOtpUnavailableError, EmailOtpRecipientUnavailableError } from '../emailOtp.js';
 import { sendEmail } from '../email.js';
 import { renderOtpEmail } from '../emailTemplates.js';
-import { renderLoginPage, renderPasskeyLoginPage, renderChallengePage, renderKmsiPage, renderErrorPage, renderStepupEnrollPage, AUTH_BG_SVG, FAVICON_SVG, type ChallengeMethod } from '../views.js';
+import { renderLoginPage, renderPasskeyLoginPage, renderChallengePage, renderKmsiPage, renderErrorPage, renderLoginInterruptedPage, renderStepupEnrollPage, AUTH_BG_SVG, FAVICON_SVG, type ChallengeMethod } from '../views.js';
 import { CHALLENGE_HTML } from '../challengePage.js';
 import { config } from '../config.js';
 import { getSetting } from '../settings.js';
 import { appAccessAllowed } from '../rbac/appRoles.js';
+import { assertLoginFlow, LoginFlowInvalidatedError } from '../oidc/loginFlow.js';
+import { reserveProofAttempt, failProofAttempt, claimProofAttemptSuccess, type ProofAttemptClaim } from '../proofAttempts.js';
 
 export const authorizeRouter = Router();
 
@@ -46,6 +48,46 @@ async function errorPage(res: Response, status: number, title: string, message: 
 const txnExpired = (res: Response) =>
   errorPage(res, 400, 'Session expired', 'This sign-in attempt expired. Go back to the app and try signing in again.', 'txn_expired');
 
+// Do not return a failed login to an RP with a fresh authorization code. The
+// terminal page uses only a configured first-party restart URL, never request data.
+async function interruptedLogin(res: Response, txnId: string, cause: LoginFlowInvalidatedError, consume = true): Promise<void> {
+  if (consume) await consumeTxn(txnId);
+  const portal = (await getSetting('account_portal_url', config.accountPortalUrl))!;
+  const nonce = htmlPage(res);
+  res.status(403).send(renderLoginInterruptedPage(nonce, {
+    reason: cause.code === 'account_unavailable' ? 'account_unavailable' : 'login_invalidated',
+    siteName: await siteName(), restartUrl: portal.replace(/\/$/, '') + '/auth/login',
+  }));
+}
+
+// Early checks keep stale MFA/KMSI pages and sends from continuing. The final
+// session INSERT repeats the check while holding the identity lock. Existing
+// session ceremonies additionally require the same live browser-bound SID.
+async function currentLoginPhase(req: Request, res: Response, txnId: string, txn: LoginTxn,
+  verifiedSubject?: string): Promise<boolean> {
+  const subject = verifiedSubject ?? txn.mfa?.sub ?? txn.kmsi?.sub;
+  if (!subject) return true;
+  try {
+    await assertLoginFlow(pool, subject, txn.loginFlowGeneration, { lock: false });
+    const expectedSid = txn.kmsi?.sid ?? txn.mfa?.stepupSid ?? txn.mfa?.stepupReturn?.sid;
+    if (expectedSid) {
+      const session = await loadSession(req);
+      if (!session || session.sid !== expectedSid || session.userSub !== subject) {
+        // A scanner/prefetch or another browser may know the transaction URL
+        // without its cookie. Deny that request without destroying the owner's
+        // still-valid transaction, including on GET and before CSRF validation.
+        await interruptedLogin(res, txnId, new LoginFlowInvalidatedError('login_flow_expired'), false);
+        return false;
+      }
+    }
+    return true;
+  } catch (error) {
+    if (!(error instanceof LoginFlowInvalidatedError)) throw error;
+    await interruptedLogin(res, txnId, error);
+    return false;
+  }
+}
+
 // CSRF for the login-card POSTs: the synchronizer token (csrf) is the primary
 // defense; Origin / Sec-Fetch-Site are belt-and-suspenders. Origin can
 // legitimately be "null" (Referrer-Policy: no-referrer, or a Safari quirk) —
@@ -74,10 +116,17 @@ async function finishLogin(
   acr: string,
   userLabel: string,
 ): Promise<void> {
-  const { sid } = await createSession(res, {
-    userSub: sub, amr, acr, ip: req.ip, userAgent: qstr(req.headers['user-agent']),
-    ...clientGeo(req), // Cloudflare edge headers; absent locally -> Unknown
-  });
+  let sid: string;
+  try {
+    ({ sid } = await createSession(res, {
+      userSub: sub, loginFlowGeneration: txn.loginFlowGeneration, amr, acr,
+      ip: req.ip, userAgent: qstr(req.headers['user-agent']),
+      ...clientGeo(req), // Cloudflare edge headers; absent locally -> Unknown
+    }));
+  } catch (error) {
+    if (!(error instanceof LoginFlowInvalidatedError)) throw error;
+    return interruptedLogin(res, txnId, error);
+  }
   txn.kmsi = { sid, sub, userLabel, amr, acr, authTime: Math.floor(Date.now() / 1000) };
   await updateTxn(txnId, txn);
   return renderKmsi(res, txnId, txn);
@@ -111,7 +160,7 @@ async function renderChallenge(
   res: Response,
   txnId: string,
   txn: LoginTxn,
-  o: { error?: string; method?: string; resendIn?: number } = {},
+  o: { error?: string; method?: string; resendIn?: number; status?: number } = {},
 ): Promise<void> {
   const mfa = txn.mfa!;
   const method = (o.method && mfa.methods.includes(o.method) ? o.method : mfa.methods[0]) as ChallengeMethod;
@@ -132,7 +181,7 @@ async function renderChallenge(
     cancelUrl = u.toString();
   }
   const nonce = htmlPage(res, txn.redirectUri);
-  res.status(o.error ? 401 : 200).send(
+  res.status(o.status ?? (o.error ? 401 : 200)).send(
     renderChallengePage({
       txn: txnId, csrf: txn.csrf, nonce, userLabel: mfa.userLabel,
       method, methods: mfa.methods, maskedEmail: mfa.maskedEmail, emailSent: mfa.emailSent,
@@ -371,6 +420,7 @@ authorizeRouter.get('/login', async (req: Request, res: Response) => {
   const txnId = qstr(req.query.txn);
   const txn = await getTxn(txnId);
   if (!txn) return txnExpired(res);
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
   // Refresh-safe: a txn past authentication re-renders its current phase — the
   // KMSI question or the challenge — never the password form.
   if (txn.kmsi) return renderKmsi(res, txnId, txn);
@@ -391,6 +441,7 @@ authorizeRouter.post('/login', async (req: Request, res: Response) => {
   const { txn: txnId, csrf, username, password } = req.body ?? {};
   const txn = await getTxn(qstr(txnId));
   if (!txn) return txnExpired(res);
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
   if (txn.kmsi) return renderKmsi(res, qstr(txnId), txn); // already authenticated
   if (txn.mfa) return renderChallenge(res, qstr(txnId), txn); // already past the password phase
   if (!csrfOk(req, txn, csrf)) {
@@ -411,9 +462,12 @@ authorizeRouter.post('/login', async (req: Request, res: Response) => {
   };
 
   const identity = await findByUsernameOrEmail(qstr(username).trim());
-  if (!identity || identity.status !== 'active' || !(await verifyPassword(identity, qstr(password)))) {
+  if (!identity || !(await verifyPassword(identity, qstr(password)))) {
     return reRender('Invalid username or password.'); // enumeration-safe
   }
+  // Only a proven password may reveal that the account cannot currently sign
+  // in. Unknown identities and wrong passwords keep the same generic response.
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn, identity.sub))) return;
 
   // Password verified. Challenge ONLY when the account MFA toggle is on —
   // owning factors alone never challenges. Methods = what the user owns, ordered
@@ -453,11 +507,14 @@ authorizeRouter.post('/login/stay', async (req: Request, res: Response) => {
   const { txn: txnId, csrf, choice } = req.body ?? {};
   const txn = await getTxn(qstr(txnId));
   if (!txn || !txn.kmsi) return txnExpired(res);
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
   if (!csrfOk(req, txn, csrf)) {
     return res.status(403).type('text/plain').send('Bad request.');
   }
   if (qstr(choice) === 'yes') {
-    await persistSession(req, res, txn.kmsi.sid); // no-op if the cookie doesn't match the sid
+    if (!(await persistSession(req, res, txn.kmsi.sid))) {
+      return interruptedLogin(res, qstr(txnId), new LoginFlowInvalidatedError('login_flow_expired'), false);
+    }
   }
   const k = txn.kmsi;
   if (txn.localNext) {
@@ -501,6 +558,7 @@ authorizeRouter.get('/login/passkey', async (req: Request, res: Response) => {
   const txnId = qstr(req.query.txn);
   const txn = await getTxn(txnId);
   if (!txn) return txnExpired(res);
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
   if (txn.kmsi) return renderKmsi(res, txnId, txn);
   if (txn.mfa) return renderChallenge(res, txnId, txn);
   const passkeyOptions = await loginPasskeyOptions(txnId, txn);
@@ -517,6 +575,7 @@ authorizeRouter.post('/login/passkey', async (req: Request, res: Response) => {
   const { txn: txnId, csrf, credential } = req.body ?? {};
   const txn = await getTxn(qstr(txnId));
   if (!txn) return txnExpired(res);
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
   if (txn.kmsi) return renderKmsi(res, qstr(txnId), txn);
   if (txn.mfa) return renderChallenge(res, qstr(txnId), txn);
   if (!csrfOk(req, txn, csrf)) {
@@ -555,7 +614,10 @@ authorizeRouter.post('/login/passkey', async (req: Request, res: Response) => {
     `SELECT status, display_name, username FROM identities WHERE sub = $1 AND deleted_at IS NULL`,
     [v.sub],
   );
-  if (!id || id.status !== 'active') return failBack('account_unavailable');
+  if (!id || id.status !== 'active') {
+    return interruptedLogin(res, qstr(txnId), new LoginFlowInvalidatedError('account_unavailable'));
+  }
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn, v.sub))) return;
 
   // Passkey = full auth, no MFA step — straight to KMSI with the display name.
   return finishLogin(req, res, qstr(txnId), txn, v.sub, ['passkey'], 'urn:dreamsso:2fa',
@@ -569,161 +631,221 @@ authorizeRouter.post('/login/challenge/send-email', async (req: Request, res: Re
   const { txn: txnId, csrf } = req.body ?? {};
   const txn = await getTxn(qstr(txnId));
   if (!txn || !txn.mfa) return txnExpired(res);
-  if (!csrfOk(req, txn, csrf) || !txn.mfa.methods.includes('email')) {
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
+  if (!csrfOk(req, txn, csrf) || !txn.mfa.methods.includes('email')
+    || txn.mfa.stepupSid || txn.mfa.stepupReturn) {
     return res.status(403).type('text/plain').send('Bad request.');
   }
 
-  const issued = await issueEmailOtp(txn.mfa.sub, 'login');
+  let issued: Awaited<ReturnType<typeof issueEmailOtp>>;
+  let issuedAt: number;
+  try {
+    issued = await issueEmailOtp(txn.mfa.sub, 'login', { loginFlowGeneration: txn.loginFlowGeneration });
+    issuedAt = performance.now();
+  } catch (error) {
+    if (error instanceof EmailOtpRecipientUnavailableError) {
+      return renderChallenge(res, qstr(txnId), txn, {
+        method: 'email', error: 'No email address is available for this account. Contact your administrator.',
+      });
+    }
+    if (error instanceof EmailOtpUnavailableError) {
+      return renderChallenge(res, qstr(txnId), txn, {
+        method: 'email', error: 'Couldn’t send a code — try again.',
+      });
+    }
+    if (!(error instanceof LoginFlowInvalidatedError)) throw error;
+    return interruptedLogin(res, qstr(txnId), error);
+  }
   if (!issued.ok) {
+    res.setHeader('Retry-After', String(issued.retryAfter));
     if (issued.reason === 'daily_limit') {
-      return renderChallenge(res, qstr(txnId), txn, { method: 'email', error: 'Daily code limit reached — try again later.' });
+      return renderChallenge(res, qstr(txnId), txn, { method: 'email', status: 429, resendIn: issued.retryAfter, error: 'Daily code limit reached — try again later.' });
     }
     return renderChallenge(res, qstr(txnId), txn, {
-      method: 'email', resendIn: issued.retryAfter,
+      method: 'email', status: 429, resendIn: issued.retryAfter,
       error: `Please wait ${issued.retryAfter}s before requesting another code.`,
     });
   }
 
-  const { rows: [id] } = await pool.query(`SELECT email FROM identities WHERE sub = $1`, [txn.mfa.sub]);
-  const sent = id?.email
-    ? await sendEmail({
-        to: id.email,
-        ...renderOtpEmail({ siteName: (await siteName())!, code: issued.code, minutes: otpValidityMinutes }),
-      })
-    : ({ ok: false, reason: 'no_email' } as const);
+  txn.mfa.maskedEmail = maskEmail(issued.recipient);
+  const sent = await sendEmail({
+    to: issued.recipient,
+    ...renderOtpEmail({ siteName: (await siteName())!, code: issued.code, minutes: otpValidityMinutes }),
+  });
   if (!sent.ok) {
     return renderChallenge(res, qstr(txnId), txn, { method: 'email', error: `Couldn't send the code — try again. [${sent.reason}]` });
   }
   txn.mfa.emailSent = true;
   await updateTxn(qstr(txnId), txn);
-  return renderChallenge(res, qstr(txnId), txn, { method: 'email', resendIn: 60 });
+  // Subtract elapsed time without comparing application and database clocks.
+  return renderChallenge(res, qstr(txnId), txn, { method: 'email',
+    resendIn: Math.max(0, Math.ceil(issued.nextBackoff - (performance.now() - issuedAt) / 1000)) });
 });
 
 // POST /login/challenge — verify the second factor and complete the login.
 // Attempts are capped per txn; hitting the cap burns the txn (start over).
-const MAX_CHALLENGE_ATTEMPTS = 5;
-
 authorizeRouter.post('/login/challenge', async (req: Request, res: Response) => {
   const { txn: txnId, csrf, method, code, credential } = req.body ?? {};
-  const txn = await getTxn(qstr(txnId));
+  let txn = await getTxn(qstr(txnId));
   if (!txn) return txnExpired(res);
+  if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
   if (txn.kmsi) return renderKmsi(res, qstr(txnId), txn);
   if (!txn.mfa) return txnExpired(res);
-  if (!csrfOk(req, txn, csrf) || !txn.mfa.methods.includes(qstr(method))) {
+  // Existing-session elevation is strong-factor-only even if a malformed or
+  // future transaction accidentally lists email among its allowed methods.
+  if (!csrfOk(req, txn, csrf) || !txn.mfa.methods.includes(qstr(method))
+    || qstr(method) === 'email' && (txn.mfa.stepupSid || txn.mfa.stepupReturn)) {
     return res.status(403).type('text/plain').send('Bad request.');
   }
-  const mfa = txn.mfa;
-
-  // Shared strong-factor failure path: count txn attempts, burn at the cap.
-  const strongFail = async (m: string, msg: string) => {
-    mfa.attempts += 1;
-    if (mfa.attempts >= MAX_CHALLENGE_ATTEMPTS) {
-      await consumeTxn(qstr(txnId));
+  const tooMany = async () => {
       // A step-up (RP) txn must return to the app, not dead-end on the SSO — the RP
       // shows its "didn't complete" card. A non-access_denied error distinguishes
       // the cap from a user cancel (which the RP treats silently).
-      if (mfa.stepupReturn) {
-        const u = new URL(txn.redirectUri);
+      if (txn!.mfa?.stepupReturn) {
+        const u = new URL(txn!.redirectUri);
         u.searchParams.set('error', 'login_required');
         u.searchParams.set('error_description', 'too_many_attempts');
-        if (txn.state) u.searchParams.set('state', txn.state);
+        if (txn!.state) u.searchParams.set('state', txn!.state);
         return res.redirect(u.toString());
       }
       return errorPage(res, 403, 'Too many attempts',
         'Too many failed attempts. Go back to the app and start signing in again.', 'too_many_attempts');
-    }
-    await updateTxn(qstr(txnId), txn);
-    return renderChallenge(res, qstr(txnId), txn, { method: m, error: msg });
   };
+  const pending = () => errorPage(res, 409, 'Verification in progress',
+    'Another verification is already in progress. Wait for it to finish, or return to the app and sign in again.', 'verification_pending');
+  let claim: ProofAttemptClaim | undefined;
+  let claimSettled = false;
+  if (qstr(method) !== 'email') {
+    const reserved = await reserveProofAttempt<LoginTxn>({ key: `txn:${qstr(txnId)}`, location: 'mfa',
+      binding: { sub: txn.mfa.sub, loginFlowGeneration: txn.loginFlowGeneration, csrf: txn.csrf } });
+    if (!reserved.ok) {
+      if (reserved.reason === 'pending' || reserved.reason === 'completed') return pending();
+      return reserved.reason === 'exhausted' ? tooMany() : txnExpired(res);
+    }
+    claim = reserved.claim;
+    txn = reserved.record;
+  }
+  try {
+    const mfa = txn.mfa!;
 
-  // Step-up mode: the challenge belongs to an EXISTING session (the /admin door).
-  // Success stamps its sudo window and returns to the local path — no new session,
-  // no code. Normal login-challenge mode falls through to finishLogin.
-  const succeed = async (amr: string[], acr: string) => {
-    if (mfa.stepupReturn) {
-      // OIDC step-up (an RP): mint a code for the EXISTING session carrying just
-      // the fresh factor's amr (strip the implicit 'pwd' — no password was typed),
-      // then return it to the RP. No new session, no KMSI, no SSO-session stamp —
-      // the RP owns its own sudo window.
-      // Re-check app access at completion — the txn lived up to 10 min and access
-      // may have been revoked mid-flight (matches silent-reuse + login-stay).
-      if (!(await appAccessAllowed(txn.clientId, mfa.sub))) {
+    // Slots are reserved before comparisons. A failed attempt cannot burn an
+    // already winning proof, and the last slot waits for other in-flight claims.
+    const strongFail = async (m: string, msg: string) => {
+      const result = await failProofAttempt<LoginTxn>(claim!);
+      claimSettled = true;
+      if (result.state === 'exhausted') return tooMany();
+      if (result.state === 'ended') return txnExpired(res);
+      txn = result.record;
+      if (result.state === 'pending') return pending();
+      return await renderChallenge(res, qstr(txnId), txn, { method: m, error: msg });
+    };
+
+    // Step-up mode: the challenge belongs to an EXISTING session (the /admin door).
+    // Success stamps its sudo window and returns to the local path — no new session,
+    // no code. Normal login-challenge mode falls through to finishLogin.
+    const succeed = async (amr: string[], acr: string) => {
+      if (!(await currentLoginPhase(req, res, qstr(txnId), txn!))) return;
+      const completed = await claimProofAttemptSuccess<LoginTxn>(claim!);
+      claimSettled = true;
+      if (!completed.ok) return completed.reason === 'missing' ? txnExpired(res) : pending();
+      txn = completed.record;
+      if (mfa.stepupReturn) {
+        // OIDC step-up (an RP): mint a code for the EXISTING session carrying just
+        // the fresh factor's amr (strip the implicit 'pwd' — no password was typed),
+        // then return it to the RP. No new session, no KMSI, no SSO-session stamp —
+        // the RP owns its own sudo window.
+        // Re-check app access at completion — the txn lived up to 10 min and access
+        // may have been revoked mid-flight (matches silent-reuse + login-stay).
+        if (!(await appAccessAllowed(txn.clientId, mfa.sub))) {
+          await consumeTxn(qstr(txnId));
+          const u = new URL(txn.redirectUri);
+          u.searchParams.set('error', 'access_denied');
+          if (txn.state) u.searchParams.set('state', txn.state);
+          return res.redirect(u.toString());
+        }
+        const stepAmr = amr.filter((a) => a !== 'pwd');
+        const code = await createCode({
+          clientId: txn.clientId,
+          redirectUri: txn.redirectUri,
+          userSub: mfa.sub,
+          sid: mfa.stepupReturn.sid,
+          codeChallenge: txn.codeChallenge,
+          codeChallengeMethod: txn.codeChallengeMethod,
+          nonce: txn.nonce,
+          scope: txn.scope,
+          amr: stepAmr,
+          // Distinct acr — ONLY this fresh-challenge fork sets it. It's the freshness
+          // signal the RP validates: a silently-reused login code carries the original
+          // login's acr/amr, so requiring this acr stops a stale strong-factor session
+          // from being accepted as a satisfied step-up.
+          acr: STEPUP_ACR,
+          authTime: Math.floor(Date.now() / 1000),
+        });
         await consumeTxn(qstr(txnId));
         const u = new URL(txn.redirectUri);
-        u.searchParams.set('error', 'access_denied');
+        u.searchParams.set('code', code);
         if (txn.state) u.searchParams.set('state', txn.state);
         return res.redirect(u.toString());
       }
-      const stepAmr = amr.filter((a) => a !== 'pwd');
-      const code = await createCode({
-        clientId: txn.clientId,
-        redirectUri: txn.redirectUri,
-        userSub: mfa.sub,
-        sid: mfa.stepupReturn.sid,
-        codeChallenge: txn.codeChallenge,
-        codeChallengeMethod: txn.codeChallengeMethod,
-        nonce: txn.nonce,
-        scope: txn.scope,
-        amr: stepAmr,
-        // Distinct acr — ONLY this fresh-challenge fork sets it. It's the freshness
-        // signal the RP validates: a silently-reused login code carries the original
-        // login's acr/amr, so requiring this acr stops a stale strong-factor session
-        // from being accepted as a satisfied step-up.
-        acr: STEPUP_ACR,
-        authTime: Math.floor(Date.now() / 1000),
+      if (mfa.stepupSid) {
+        if (!(await stampStepup(mfa.stepupSid, methodFromAmr(amr)))) {
+          return interruptedLogin(res, qstr(txnId), new LoginFlowInvalidatedError('login_flow_expired'));
+        }
+        await consumeTxn(qstr(txnId));
+        return res.redirect(txn.localNext || '/admin');
+      }
+      // KMSI shows the authenticated identity — the display name, not the typed one.
+      return await finishLogin(req, res, qstr(txnId), txn, mfa.sub, amr, acr, mfa.kmsiLabel ?? mfa.userLabel);
+    };
+
+    if (qstr(method) === 'totp') {
+      const valid = await verifyLoginTotp(mfa.sub, qstr(code).trim());
+      if (!valid) return await strongFail('totp', 'That code is incorrect or expired — enter the current one.');
+      return await succeed(['pwd', 'otp'], 'urn:dreamsso:2fa');
+    }
+
+    if (qstr(method) === 'passkey') {
+      // Consume the assertion challenge on ANY verification attempt; a failure
+      // re-render mints a fresh one (renderChallenge).
+      const challenge = mfa.passkeyChallenge;
+      mfa.passkeyChallenge = undefined;
+      if (!challenge) return await strongFail('passkey', 'Verification expired — try again. [challenge_expired]');
+      let parsed;
+      try {
+        parsed = JSON.parse(qstr(credential));
+      } catch {
+        return await strongFail('passkey', 'Couldn’t verify your passkey — try again. [malformed]');
+      }
+      const v = await verifyLoginAssertion(parsed, challenge, mfa.sub);
+      if (!v.ok) return await strongFail('passkey', `Couldn't verify your passkey — try again. [${v.reason}]`);
+      return await succeed(['pwd', 'passkey'], 'urn:dreamsso:2fa');
+    }
+
+    // email — the code enforces its own per-code attempt/expiry rules (videosite
+    // semantics: 5 fails or expiry -> mustResend); the txn counter stays out of it
+    // so the resend path remains reachable. Send caps bound abuse.
+    const r = await verifyEmailOtp(mfa.sub, 'login', qstr(code).trim(), { loginFlowGeneration: txn.loginFlowGeneration });
+    if (!r.valid) {
+      // Admission or conditional consumption may have lost a suspension race.
+      // Show the terminal restart instead of offering another code for a dead flow.
+      if (!(await currentLoginPhase(req, res, qstr(txnId), txn))) return;
+      return await renderChallenge(res, qstr(txnId), txn, {
+        method: 'email',
+        error: r.mustResend
+          ? 'That code has expired or had too many attempts — send a new one.'
+          : 'That code is incorrect — check the latest email.',
       });
-      await consumeTxn(qstr(txnId));
-      const u = new URL(txn.redirectUri);
-      u.searchParams.set('code', code);
-      if (txn.state) u.searchParams.set('state', txn.state);
-      return res.redirect(u.toString());
     }
-    if (mfa.stepupSid) {
-      await stampStepup(mfa.stepupSid, methodFromAmr(amr));
-      await consumeTxn(qstr(txnId));
-      return res.redirect(txn.localNext || '/admin');
+    // (Email never appears in a step-up txn's methods — strong-only — so this stays
+    // the plain login path.) KMSI shows the display name, not the typed identifier.
+    return await finishLogin(req, res, qstr(txnId), txn, mfa.sub, ['pwd', 'email'], 'urn:dreamsso:2fa',
+      mfa.kmsiLabel ?? mfa.userLabel);
+  } finally {
+    if (claim && !claimSettled) {
+      // Keep the charged attempt, but do not leave a failed request pending.
+      // Unknown success replies are safe: FAILURE never changes a winner.
+      try { await failProofAttempt(claim); }
+      catch { console.warn('login_proof_cleanup_unavailable'); }
     }
-    // KMSI shows the authenticated identity — the display name, not the typed one.
-    return finishLogin(req, res, qstr(txnId), txn, mfa.sub, amr, acr, mfa.kmsiLabel ?? mfa.userLabel);
-  };
-
-  if (qstr(method) === 'totp') {
-    const valid = await verifyLoginTotp(mfa.sub, qstr(code).trim());
-    if (!valid) return strongFail('totp', 'That code is incorrect or expired — enter the current one.');
-    return succeed(['pwd', 'otp'], 'urn:dreamsso:2fa');
   }
-
-  if (qstr(method) === 'passkey') {
-    // Consume the assertion challenge on ANY verification attempt; a failure
-    // re-render mints a fresh one (renderChallenge).
-    const challenge = mfa.passkeyChallenge;
-    mfa.passkeyChallenge = undefined;
-    if (!challenge) return strongFail('passkey', 'Verification expired — try again. [challenge_expired]');
-    let parsed;
-    try {
-      parsed = JSON.parse(qstr(credential));
-    } catch {
-      return strongFail('passkey', 'Couldn’t verify your passkey — try again. [malformed]');
-    }
-    const v = await verifyLoginAssertion(parsed, challenge, mfa.sub);
-    if (!v.ok) return strongFail('passkey', `Couldn't verify your passkey — try again. [${v.reason}]`);
-    return succeed(['pwd', 'passkey'], 'urn:dreamsso:2fa');
-  }
-
-  // email — the code enforces its own per-code attempt/expiry rules (videosite
-  // semantics: 5 fails or expiry -> mustResend); the txn counter stays out of it
-  // so the resend path remains reachable. Send caps bound abuse.
-  const r = await verifyEmailOtp(mfa.sub, 'login', qstr(code).trim());
-  if (!r.valid) {
-    return renderChallenge(res, qstr(txnId), txn, {
-      method: 'email',
-      error: r.mustResend
-        ? 'That code has expired or had too many attempts — send a new one.'
-        : 'That code is incorrect — check the latest email.',
-    });
-  }
-  // (Email never appears in a step-up txn's methods — strong-only — so this stays
-  // the plain login path.) KMSI shows the display name, not the typed identifier.
-  return finishLogin(req, res, qstr(txnId), txn, mfa.sub, ['pwd', 'email'], 'urn:dreamsso:2fa',
-    mfa.kmsiLabel ?? mfa.userLabel);
 });

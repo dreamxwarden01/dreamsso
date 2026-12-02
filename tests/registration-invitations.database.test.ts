@@ -40,8 +40,8 @@ test('invitation mail and account creation share durable single-use state',async
   const layer=(router as unknown as {stack:any[]}).stack.find(l=>l.route?.path===pattern&&l.route.methods.post);
   assert.ok(layer,`Missing POST route ${pattern}`);
   const req:any={method:'POST',path,body,headers,params,query:{}};
-  const res:any={statusCode:200,body:undefined,status(code:number){this.statusCode=code;return this;},
-   set(){return this;},json(value:unknown){this.body=value;return this;},end(){return this;}};
+  const res:any={statusCode:200,body:undefined,headers:{} as Record<string,string>,status(code:number){this.statusCode=code;return this;},
+   set(name:string,value:string){this.headers[name]=value;return this;},setHeader(name:string,value:string){this.headers[name]=value;},json(value:unknown){this.body=value;return this;},end(){return this;}};
   for(const middleware of layer.route.stack){
    let advanced=false,problem:unknown;
    await middleware.handle(req,res,(error?:unknown)=>{advanced=true;problem=error;});
@@ -76,13 +76,14 @@ test('invitation mail and account creation share durable single-use state',async
  const delivered=new Map<string,string>();let sends=0;
  const send=async(args:{to:string;text:string})=>{sends++;const match=/https?:\/\/[^\s]+/.exec(args.text);assert.ok(match);delivered.set(args.to,new URL(match[0]).searchParams.get('token')!);return {ok:true as const};};
  let providerCalls=0;let providerHold:(()=>Promise<void>)|null=null;
- let providerReply: {status:number;body:unknown}|null=null;
+ let providerReply: {status:number;body?:unknown;raw?:string;contentType?:string}|null=null;
  const provider=createServer(async(req,res)=>{
   try{
    providerCalls++;if(providerHold)await providerHold();
    let body='';for await(const chunk of req){body+=chunk;if(body.length>65536)throw Error('oversized fixture');}
    const data=JSON.parse(body);
-   if(providerReply){res.writeHead(providerReply.status,{'Content-Type':'application/json'}).end(JSON.stringify(providerReply.body));return;}
+   if(providerReply){res.writeHead(providerReply.status,{'Content-Type':providerReply.contentType??'application/json'})
+     .end(providerReply.raw??JSON.stringify(providerReply.body));return;}
    await send(data);res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({success:true}));
   }catch{res.writeHead(500).end();}
  });
@@ -167,18 +168,25 @@ test('invitation mail and account creation share durable single-use state',async
   });
   await t.test('provider rejection, bounce/configuration and ambiguous outcomes keep precise durable response classes',async()=>{
    const path='/internal/register/start';
-   for(const item of [
-    {http:422,body:{success:false},status:502,error:'send_failed',code:'rejected'},
-    {http:200,body:{success:true,result:{permanent_bounces:['synthetic@example.invalid']}},status:502,error:'send_failed',code:'bounced'},
-    {http:401,body:{success:false},status:503,error:'email_not_configured',code:'email_not_configured'},
-    {http:503,body:{success:false},status:202,error:null,code:'delivery_unknown'},
-   ]){
-    const inv=await make(),rid=randomUUID(),before=providerCalls;providerReply={status:item.http,body:item.body};
+   const cases:Array<{name:string;http:number;body?:unknown|((email:string)=>unknown);raw?:string;contentType?:string;
+     status:number;error:string|null;code:string}>=[
+    {name:'structured rejection',http:422,body:{success:false},status:502,error:'send_failed',code:'rejected'},
+    {name:'matching recipient bounce',http:200,body:(email:string)=>({success:true,result:{permanent_bounces:[email.toUpperCase()]}}),status:502,error:'send_failed',code:'bounced'},
+    {name:'foreign recipient bounce',http:200,body:{success:true,result:{permanent_bounces:['other-recipient@example.invalid']}},status:202,error:null,code:'delivery_unknown'},
+    {name:'configuration rejection',http:401,body:{success:false},status:503,error:'email_not_configured',code:'email_not_configured'},
+    {name:'structured forbidden rejection',http:403,body:{success:false,errors:[{message:'Synthetic rejection'}]},status:502,error:'send_failed',code:'rejected'},
+    {name:'HTML challenge',http:403,raw:'<!doctype html><title>Challenge</title>',contentType:'text/html',status:202,error:null,code:'delivery_unknown'},
+    {name:'provider throttling',http:429,body:{success:false},status:202,error:null,code:'delivery_unknown'},
+    {name:'provider unavailable',http:503,body:{success:false},status:202,error:null,code:'delivery_unknown'},
+   ];
+   for(const item of cases){
+    const inv=await make(),rid=randomUUID(),before=providerCalls;
+    providerReply={status:item.http,body:typeof item.body==='function'?item.body(inv.bound_email!):item.body,raw:item.raw,contentType:item.contentType};
     try{
      const invoke=async()=>route(registerRouter,path,path,{...await assertion(path),code:inv.code,email:inv.bound_email,request_id:rid});
-     const result=await invoke();assert.equal(result.statusCode,item.status);assert.equal(result.body.mail.error_code,item.code);
+     const result=await invoke();assert.equal(result.statusCode,item.status,item.name);assert.equal(result.body.mail.error_code,item.code,item.name);
      if(item.error)assert.equal(result.body.error,item.error);else assert.equal(result.body.result,'unknown');
-     assert.equal(providerCalls,before+1);const again=await invoke();assert.equal(again.statusCode,item.status);assert.equal(providerCalls,before+1);
+     assert.equal(providerCalls,before+1,item.name);const again=await invoke();assert.equal(again.statusCode,item.status,item.name);assert.equal(providerCalls,before+1,item.name);
     }finally{providerReply=null;}
    }
   });
@@ -309,7 +317,7 @@ test('invitation mail and account creation share durable single-use state',async
    const path='/internal/register/start';
    const response=await route(registerRouter,path,path,{...await assertion(path),code:inv.code,email,request_id:requestId});
    assert.equal(response.statusCode,429);assert.equal(response.body.error,'rate_limited');
-   assert.ok(response.body.retry_after>0);assert.equal(response.body.can_retry,false);
+   assert.ok(response.body.retry_after>0);assert.equal(Number(response.headers['Retry-After']),response.body.retry_after);assert.equal(response.body.can_retry,false);
    const row=(await pool.query('SELECT bound_email,bound_at,binding_source FROM invitation_codes WHERE id=$1',[inv.id])).rows[0];
    assert.deepEqual(row,{bound_email:null,bound_at:null,binding_source:null});
    assert.equal((await pool.query('SELECT 1 FROM invitation_mail_jobs WHERE invitation_id=$1',[inv.id])).rowCount,0);
@@ -352,7 +360,7 @@ test('invitation mail and account creation share durable single-use state',async
    const pattern='/account/org/invites/:id/resend',path=`/account/org/invites/${inv.id}/resend`;
    const invoke=async()=>route(orgRouter,pattern,path,{request_id:requestId},await adminHeaders(),{id:inv.id});
    const response=await invoke();assert.equal(response.statusCode,429);assert.equal(response.body.error,'rate_limited');
-   assert.ok(response.body.retry_after>0);assert.equal(response.body.can_retry,true);
+   assert.ok(response.body.retry_after>0);assert.equal(Number(response.headers['Retry-After']),response.body.retry_after);assert.equal(response.body.can_retry,true);
    assert.equal((await pool.query('SELECT 1 FROM invitation_requests WHERE actor_sub=$1 AND request_id=$2',[actor,requestId])).rowCount,0);
    assert.equal((await pool.query("SELECT 1 FROM org_audit_log WHERE action='invite.resend' AND detail->>'invitation_id'=$1",[inv.id])).rowCount,0);
    assert.equal((await pool.query('SELECT 1 FROM invitation_mail_jobs WHERE invitation_id=$1',[inv.id])).rowCount,1);

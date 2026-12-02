@@ -3,7 +3,8 @@ import type pg from 'pg';
 import { ActiveTasks } from './lifecycle.js';
 import { pool } from './db.js';
 import { sealSecret, openSecret } from './secretbox.js';
-import { reserveRegistrationSend } from './registration.js';
+import { reserveRegistrationSend, releaseRegistrationSend, registrationSendCooldown } from './registration.js';
+import { watchMailReservation } from './mailReservationCleanup.js';
 import { getSetting } from './settings.js';
 import { sendEmail, type SendResult } from './email.js';
 import { renderRegistrationEmail } from './emailTemplates.js';
@@ -38,7 +39,16 @@ export async function queueInvitationMail(db: pg.PoolClient, invite: MailInvitat
     if(request.requireQueued)throw new InvitationError(429,'rate_limited',{retry_after:cooldown,can_retry:true});
     return {queued:false,retry_after:cooldown,error:'rate_limited'};
   }
-  const slot = await reserveRegistrationSend(invite.bound_email);
+  const email = invite.bound_email;
+  const admission = watchMailReservation(db, reserveRegistrationSend(email),
+    value => value.ok ? () => releaseRegistrationSend(email, value.receipt) : null);
+  let timer: ReturnType<typeof setTimeout>;
+  let slot: Awaited<typeof admission>;
+  try {
+    slot = await Promise.race([admission, new Promise<never>((_resolve,reject) => {
+      timer = setTimeout(() => reject(new InvitationError(503,'invitation_unavailable')),3000);
+    })]);
+  } finally { clearTimeout(timer!); }
   if (!slot.ok) {
     if(request.requireQueued)throw new InvitationError(429,'rate_limited',{retry_after:slot.retryAfter,can_retry:slot.canRetry});
     await db.query(`UPDATE invitation_codes SET mail_state='failed',mail_error_code='rate_limited',mail_last_at=clock_timestamp(),
@@ -50,7 +60,7 @@ export async function queueInvitationMail(db: pg.PoolClient, invite: MailInvitat
     VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`, [invite.id,request.requestId,actor,invite.bound_email,invitationProofHash(token),sealSecret(token),invite.expires_at]);
   await db.query('INSERT INTO invitation_mail_requests(actor_key,request_id,invitation_id,email,job_id) VALUES($1,$2,$3,$4,$5)', [actor,request.requestId,invite.id,invite.bound_email,inserted.rows[0].id]);
   await db.query(`UPDATE invitation_codes SET mail_state='queued',mail_attempts=mail_attempts+1,mail_last_at=clock_timestamp(),
-    mail_error_code=NULL,mail_next_retry_at=clock_timestamp()+make_interval(secs=>$2) WHERE id=$1`, [invite.id,Math.max(60,slot.nextBackoff)]);
+    mail_error_code=NULL,mail_next_retry_at=clock_timestamp()+make_interval(secs=>$2) WHERE id=$1`, [invite.id,Math.max(60,registrationSendCooldown(slot))]);
   return { queued: true, jobId:inserted.rows[0].id, jobState:'queued', retry_after: Math.max(60,slot.nextBackoff) };
 }
 

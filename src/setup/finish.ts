@@ -6,6 +6,7 @@ import { sealSecret } from '../secretbox.js';
 import { passwordComplexityOk } from '../routes/security.js';
 import { markComplete } from './state.js';
 import { clearSetupToken } from './token.js';
+import { startLoginFlow } from '../oidc/loginFlow.js';
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const USERNAME_RE = /^[A-Za-z0-9_-]{3,20}$/; // matches the portal register page
@@ -59,7 +60,7 @@ export function validateFinish(input: FinishInput): Record<string, string> {
 // jwks_uri, and persist the site/email settings + the setup_complete marker. Then
 // flip the RAM latch and burn the setup token. createSession is the caller's job
 // (it needs res). Assumes validateFinish passed.
-export async function runFinishTransaction(input: FinishInput): Promise<{ sub: string }> {
+export async function runFinishTransaction(input: FinishInput): Promise<{ sub: string; loginFlowGeneration: string }> {
   const username = str(input.username);
   const displayName = str(input.displayName);
   const email = str(input.email);
@@ -69,6 +70,7 @@ export async function runFinishTransaction(input: FinishInput): Promise<{ sub: s
   const hash = await argon2.hash(String(input.password), { type: argon2.argon2id });
 
   const c = await pool.connect();
+  let loginFlowGeneration: string;
   try {
     await c.query('BEGIN');
 
@@ -134,6 +136,7 @@ export async function runFinishTransaction(input: FinishInput): Promise<{ sub: s
     }
     await putSetting('setup_complete', new Date().toISOString());
 
+    loginFlowGeneration = await startLoginFlow(c);
     await c.query('COMMIT');
   } catch (e) {
     await c.query('ROLLBACK');
@@ -144,5 +147,5 @@ export async function runFinishTransaction(input: FinishInput): Promise<{ sub: s
 
   markComplete(); // gate flips to normal; /setup 404s
   clearSetupToken();
-  return { sub };
+  return { sub, loginFlowGeneration };
 }

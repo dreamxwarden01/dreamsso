@@ -6,6 +6,7 @@ import { getSetting } from '../settings.js';
 import { readSessionWindows, resolveSessionWindows } from './sessionWindows.js';
 import { revokeSessionSet } from './backchannel.js';
 import { stepupStampFresh, stepupValidityMinutes } from './stepupRules.js';
+import { assertLoginFlow } from './loginFlow.js';
 
 export const SESSION_COOKIE = 'sso_session';
 const sha256 = (s: string) => crypto.createHash('sha256').update(s).digest();
@@ -51,8 +52,15 @@ export async function getStepupValidityMinutes(): Promise<number> {
 
 // Stamp a fresh sudo window on `sid`, recording WHICH method was proven. Gates
 // compare both the age AND the method against the scenario's accepted set.
-export async function stampStepup(sid: string, method: StepupMethod): Promise<void> {
-  await pool.query('UPDATE sessions SET stepup_at = now(), stepup_method = $2 WHERE sid = $1', [sid, method]);
+export async function stampStepup(sid: string, method: StepupMethod): Promise<boolean> {
+  const { idleHours, maxHours, transientMaxHours } = await getSessionWindows();
+  const { rowCount } = await pool.query(`UPDATE sessions s SET stepup_at=now(),stepup_method=$2 FROM identities i
+    WHERE s.sid=$1 AND i.sub=s.user_sub AND i.status='active' AND i.deleted_at IS NULL
+      AND (s.login_flow_generation>i.login_generation OR (s.login_flow_generation IS NULL AND i.login_generation=0))
+      AND s.last_seen>clock_timestamp()-($3::double precision*interval '1 hour')
+      AND s.created_at>clock_timestamp()-((CASE WHEN s.persistent THEN $4 ELSE $5 END)::double precision*interval '1 hour')`,
+  [sid, method, idleHours, maxHours, transientMaxHours]);
+  return rowCount === 1;
 }
 
 // null stamp -> not verified; otherwise fresh iff younger than the window.
@@ -64,6 +72,7 @@ export async function isStepupFresh(stepupAt: number | null): Promise<boolean> {
 
 export interface NewSession {
   userSub: string;
+  loginFlowGeneration: string;
   amr: string[];
   acr?: string;
   ip?: string;
@@ -98,17 +107,34 @@ export function clientGeo(req: { headers: Record<string, unknown> }): Pick<NewSe
 // fresh sudo stamp recording the method it proved (methodFromAmr) — even a
 // password-only login is a `password` step-up. Scenarios that demand a stronger
 // tier (org/settings need passkey/totp) re-challenge on the method check.
-export async function createSession(res: Response, s: NewSession): Promise<{ sid: string }> {
+export async function createSession(res: Response, s: NewSession,
+  database: Pick<pg.Pool, 'connect'> = pool): Promise<{ sid: string }> {
   const token = crypto.randomBytes(32).toString('base64url');
-  const { transientMaxHours } = await getSessionWindows();
-  const expires = new Date(Date.now() + transientMaxHours * 60 * 60 * 1000); // expires_at is vestigial; windows are dynamic
-  const { rows } = await pool.query(
-    `INSERT INTO sessions (user_sub, token_hash, amr, acr, auth_time, ip, user_agent, country, city, region, expires_at, stepup_at, stepup_method)
-     VALUES ($1, $2, $3, $4, now(), $5, $6, $7, $8, $9, $10, now(), $11)
-     RETURNING sid`,
-    [s.userSub, sha256(token), s.amr, s.acr ?? null, s.ip ?? null, s.userAgent ?? null, s.country ?? null,
-     s.city ?? null, s.region ?? null, expires, methodFromAmr(s.amr)],
-  );
+  const db = await database.connect();
+  let sid: string;
+  try {
+    await db.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    await db.query("SET LOCAL lock_timeout='5s'");
+    await db.query("SET LOCAL statement_timeout='15s'");
+    await db.query("SET LOCAL idle_in_transaction_session_timeout='10s'");
+    await assertLoginFlow(db, s.userSub, s.loginFlowGeneration, { lock: true });
+    const { transientMaxHours } = await getSessionWindows(db);
+    const expires = new Date(Date.now() + transientMaxHours * 60 * 60 * 1000);
+    const { rows } = await db.query<{ sid: string }>(
+      `INSERT INTO sessions (user_sub, token_hash, amr, acr, auth_time, ip, user_agent, country, city, region, expires_at, stepup_at, stepup_method, login_flow_generation)
+       VALUES ($1, $2, $3, $4, now(), $5, $6, $7, $8, $9, $10, now(), $11, $12)
+       RETURNING sid`,
+      [s.userSub, sha256(token), s.amr, s.acr ?? null, s.ip ?? null, s.userAgent ?? null, s.country ?? null,
+       s.city ?? null, s.region ?? null, expires, methodFromAmr(s.amr), s.loginFlowGeneration],
+    );
+    if (rows.length !== 1 || typeof rows[0].sid !== 'string') throw new Error('session_creation_failed');
+    sid = rows[0].sid;
+    await db.query('COMMIT');
+  } catch (error) {
+    await db.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally { db.release(); }
+  // No usable cookie before a confirmed commit, including ambiguous failures.
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     secure: true,
@@ -116,7 +142,7 @@ export async function createSession(res: Response, s: NewSession): Promise<{ sid
     path: '/',
     // no expires/maxAge -> browser-session cookie
   });
-  return { sid: rows[0].sid };
+  return { sid };
 }
 
 // KMSI "Yes": mark the session persistent and replace the cookie with an
@@ -128,7 +154,11 @@ export async function persistSession(req: Request, res: Response, sid: string): 
   const { maxHours } = await getSessionWindows();
   const expires = new Date(Date.now() + maxHours * 60 * 60 * 1000);
   const { rowCount } = await pool.query(
-    `UPDATE sessions SET persistent = true, expires_at = $3 WHERE sid = $1 AND token_hash = $2`,
+    `UPDATE sessions s SET persistent = true, expires_at = $3 FROM identities i
+      WHERE s.sid = $1 AND s.token_hash = $2 AND i.sub = s.user_sub
+        AND i.status = 'active' AND i.deleted_at IS NULL
+        AND (s.login_flow_generation > i.login_generation
+          OR (s.login_flow_generation IS NULL AND i.login_generation = 0))`,
     [sid, sha256(token), expires],
   );
   if (!rowCount) return false;
@@ -185,7 +215,9 @@ export async function loadSession(req: Request): Promise<ActiveSession | null> {
        FROM sessions s JOIN identities i ON i.sub = s.user_sub
       WHERE s.token_hash = $1 AND s.last_seen > $2
         AND s.created_at > (CASE WHEN s.persistent THEN $3::timestamptz ELSE $4::timestamptz END)
-        AND i.status = 'active' AND i.deleted_at IS NULL`,
+        AND i.status = 'active' AND i.deleted_at IS NULL
+        AND (s.login_flow_generation > i.login_generation
+          OR (s.login_flow_generation IS NULL AND i.login_generation = 0))`,
     [sha256(token), hoursAgo(idleHours), hoursAgo(maxHours), hoursAgo(transientMaxHours)],
   );
   if (!rows[0]) return null;
@@ -216,7 +248,9 @@ export async function loadSessionBySid(sid: string): Promise<ActiveSession | nul
        FROM sessions s JOIN identities i ON i.sub = s.user_sub
       WHERE s.sid = $1 AND s.last_seen > $2
         AND s.created_at > (CASE WHEN s.persistent THEN $3::timestamptz ELSE $4::timestamptz END)
-        AND i.status = 'active' AND i.deleted_at IS NULL`,
+        AND i.status = 'active' AND i.deleted_at IS NULL
+        AND (s.login_flow_generation > i.login_generation
+          OR (s.login_flow_generation IS NULL AND i.login_generation = 0))`,
     [sid, hoursAgo(idleHours), hoursAgo(maxHours), hoursAgo(transientMaxHours)],
   );
   if (!rows[0]) return null;

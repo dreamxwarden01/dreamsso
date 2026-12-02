@@ -876,7 +876,10 @@ async function invitationOperation(req: AuthedRequest, res: Response,
     });
     res.status(status).json(result);
   } catch (error) {
-    if (error instanceof InvitationError) { res.status(error.status).json(error.body); return; }
+    if (error instanceof InvitationError) {
+      if(error.status===429&&typeof error.body.retry_after==='number')res.setHeader('Retry-After',String(Math.max(1,Math.ceil(error.body.retry_after))));
+      res.status(error.status).json(error.body); return;
+    }
     if (error instanceof RoleAccessError) { res.status(error.status).json(error.body); return; }
     console.warn('invitation_operation_unavailable');
     res.status(503).json({ error: 'invitation_unavailable' });

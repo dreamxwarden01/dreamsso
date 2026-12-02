@@ -714,6 +714,7 @@ function bffFixture(options: Record<string, any> = {}) {
     '../session.js': { getSession: async () => { calls.push(['session']); return null; } },
     './auth.js': { SESSION_COOKIE: 'acct_sid' },
     './reset.js': {
+      copyRetryAfter: () => {},
       enforceTurnstileGate: async () => { calls.push(['turnstile']); return options.human !== false; },
       s2sPost: async (path: string, body: any) => { calls.push([path, body]); return new Response(JSON.stringify(options.upstream || sendBody(undefined)), { status: options.status || 200, headers: { 'content-type': 'application/json' } }); },
       mirror: async (res: any, response: Response) => res.status(response.status).json(await response.json()),

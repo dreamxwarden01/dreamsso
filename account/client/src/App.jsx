@@ -24,10 +24,14 @@ import RegisterStartPage from './pages/RegisterStartPage.jsx';
 import RegisterCompletePage from './pages/RegisterCompletePage.jsx';
 import VerifyEmailPage from './pages/VerifyEmailPage.jsx';
 import AppsPage from './components/apps/AppsPage';
+import AccountAccessError from './components/AccountAccessError.jsx';
 
 function Gate({ children }) {
-  const { loading, user } = useAuth();
+  const { loading, user, error, reload } = useAuth();
   if (loading) return <SkeletonShell />;
+  // Only a 401 starts navigation in the API adapter. A revoked account (403)
+  // or an unavailable server must have a visible recovery path, not a blank page.
+  if (!user && error) return <AccountAccessError error={error} retry={reload} />;
   if (!user) return null; // getMe already redirected to /auth/login
   return children;
 }

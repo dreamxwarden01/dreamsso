@@ -9,7 +9,9 @@ import { acceptedStepupMethods, type StepupMode } from '../oidc/stepupPolicy.js'
 import { getSetting } from '../settings.js';
 import { verifyLoginTotp } from '../mfa.js';
 import { countPasskeys, loginAuthOptions, verifyLoginAssertion } from '../webauthn.js';
-import { issueEmailOtp, verifyEmailOtp, maskEmail, otpValidityMinutes } from '../emailOtp.js';
+import { issueEmailOtp, verifyEmailOtp, maskEmail, otpValidityMinutes, EmailOtpUnavailableError, EmailOtpRecipientUnavailableError } from '../emailOtp.js';
+import { LoginFlowInvalidatedError } from '../oidc/loginFlow.js';
+import { reserveStepupAttempt, clearStepupAttempts } from '../stepupAttempts.js';
 import { sendEmail } from '../email.js';
 import { renderOtpEmail } from '../emailTemplates.js';
 
@@ -26,14 +28,7 @@ const currentQuery = requireCurrentSessionContext(req => req.query.sid);
 const currentBody = requireCurrentSessionContext(req => (req.body ?? {}).sid);
 
 const PK_KEY = (sid: string) => `stepup:pk:${sid}`;
-// Failure limiter keyed by USER (not sid — else a fresh login would reset it):
-// at most MAX_FAILS failed step-up attempts per FAIL_WINDOW seconds, the window
-// FIXED from the first failure (no refresh) so it can't be extended, auto-resetting
-// when it lapses. Counts FAILURES only; cleared on a successful verify.
-const FAIL_KEY = (sub: string) => `stepup:fail:${sub}`;
 const CHALLENGE_TTL = 600; // passkey-challenge lifetime (PK_KEY), matching the login txn
-const MAX_FAILS = 5;
-const FAIL_WINDOW = 120; // seconds
 const STEPUP_OTP_PURPOSE = 'stepup'; // isolates the step-up email OTP from login/email-change codes
 const siteName = async () => (await getSetting('site_name', 'DreamSSO'))!;
 
@@ -100,22 +95,28 @@ stepupRouter.post('/account/stepup/passkey-options', scoped, currentBody, async 
 stepupRouter.post('/account/stepup/send-email', scoped, currentBody, async (req: AuthedRequest, res: Response) => {
   const sid = String((req.body ?? {}).sid ?? '');
   if (!(await ownSession(req, sid))) return res.status(404).json({ error: 'not_found' });
-  const { rows: [id] } = await pool.query<{ email: string | null; email_verified: boolean }>(
-    'SELECT email, email_verified FROM identities WHERE sub = $1 AND deleted_at IS NULL',
-    [req.auth!.sub],
-  );
-  if (!id?.email || !id.email_verified) return res.status(422).json({ error: 'no_verified_email' });
-
-  const issued = await issueEmailOtp(req.auth!.sub, STEPUP_OTP_PURPOSE);
+  let issued;
+  let issuedAt: number;
+  try {
+    issued = await issueEmailOtp(req.auth!.sub, STEPUP_OTP_PURPOSE, { sid });
+    issuedAt = performance.now();
+  }
+  catch (error) {
+    if (error instanceof EmailOtpRecipientUnavailableError) return res.status(422).json({ error: 'no_verified_email' });
+    if (error instanceof LoginFlowInvalidatedError) return res.status(401).json({ error: 'invalid_token' });
+    if (error instanceof EmailOtpUnavailableError) return res.status(409).json({ error: 'code_changed', message: 'Please request another code.' });
+    throw error;
+  }
   if (!issued.ok) {
-    return res.status(429).json({ error: issued.reason, retry_after: issued.retryAfter });
+    return res.status(429).set('Retry-After',String(issued.retryAfter)).json({ error: issued.reason, retry_after: issued.retryAfter });
   }
   const sent = await sendEmail({
-    to: id.email,
+    to: issued.recipient,
     ...renderOtpEmail({ siteName: await siteName(), code: issued.code, minutes: otpValidityMinutes }),
   });
   if (!sent.ok) return res.status(502).json({ error: 'send_failed' });
-  res.json({ sent: true, masked_email: maskEmail(id.email), minutes: otpValidityMinutes });
+  res.json({ sent: true, masked_email: maskEmail(issued.recipient), minutes: otpValidityMinutes,
+    resend_backoff: Math.max(0, Math.ceil(issued.nextBackoff - (performance.now() - issuedAt) / 1000)) });
 });
 
 // POST /account/stepup/verify { sid, method, code|credential|password } — prove a
@@ -132,15 +133,12 @@ stepupRouter.post('/account/stepup/verify', scoped, currentBody, async (req: Aut
   if (!(await ownSession(req, sid))) return res.status(404).json({ error: 'not_found' });
 
   const sub = req.auth!.sub;
-  // Atomic reserve BEFORE verifying — an incr-then-check (NOT get-then-check), so
-  // concurrent bursts can't all pass a stale read and run N guesses in one window.
-  // The window is fixed from the first reservation (expire only when created); a
-  // success clears the whole window, so only non-succeeding attempts accumulate.
-  const attempt = await redis.incr(FAIL_KEY(sub));
-  if (attempt === 1) await redis.expire(FAIL_KEY(sub), FAIL_WINDOW);
-  if (attempt > MAX_FAILS) {
-    const ttl = await redis.ttl(FAIL_KEY(sub));
-    return res.status(429).json({ error: 'too_many_attempts', retry_after: ttl > 0 ? ttl : FAIL_WINDOW });
+  // Reserve and expire atomically. The receipt also fences late successes from
+  // clearing a newer window or weaker proofs from clearing stronger attempts.
+  const admission = await reserveStepupAttempt(sub, b.method);
+  if (!admission.ok) {
+    res.setHeader('Retry-After', String(admission.retryAfter));
+    return res.status(429).json({ error: 'too_many_attempts', retry_after: admission.retryAfter });
   }
   let verified = false;
   let method: StepupMethod | null = null;
@@ -186,7 +184,7 @@ stepupRouter.post('/account/stepup/verify', scoped, currentBody, async (req: Aut
       [sub],
     );
     if (!id?.email_verified) return res.status(422).json({ error: 'no_verified_email' });
-    const r = await verifyEmailOtp(sub, STEPUP_OTP_PURPOSE, String(b.code ?? '').trim());
+    const r = await verifyEmailOtp(sub, STEPUP_OTP_PURPOSE, String(b.code ?? '').trim(), { sid });
     verified = r.valid;
     reason = 'invalid_code';
   } else {
@@ -196,7 +194,8 @@ stepupRouter.post('/account/stepup/verify', scoped, currentBody, async (req: Aut
   // Failure: the slot reserved above stands (counts toward the cap).
   if (!verified) return res.status(403).json({ error: 'verification_failed', detail: reason });
 
-  await stampStepup(sid, method);
-  await redis.del(FAIL_KEY(sub), PK_KEY(sid)); // success clears the window
+  if (!(await stampStepup(sid, method))) return res.status(401).json({ error: 'session_gone' });
+  await clearStepupAttempts(sub, admission, method);
+  await redis.del(PK_KEY(sid));
   res.status(204).end();
 });

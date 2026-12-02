@@ -138,6 +138,11 @@ export async function s2sPost(path: string, body: Record<string, unknown>, optio
 
 // Mirror an SSO response. A 401 here means OUR assertion was rejected — a
 // deployment problem, not something the visitor can act on: surface as 502.
+export function copyRetryAfter(res: Response, upstream: globalThis.Response): void {
+  const value=upstream.headers?.get('retry-after');
+  if(value&&/^(0|[1-9][0-9]{0,8})$/.test(value))res.setHeader('Retry-After',value);
+}
+
 export async function mirror(res: Response, upstream: globalThis.Response): Promise<void> {
   if (upstream.status === 204) {
     res.status(204).end();
@@ -149,6 +154,7 @@ export async function mirror(res: Response, upstream: globalThis.Response): Prom
     res.status(502).json({ error: 'upstream_unreachable' });
     return;
   }
+  copyRetryAfter(res,upstream);
   res.status(upstream.status).json(data);
 }
 

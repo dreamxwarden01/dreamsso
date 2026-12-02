@@ -31,7 +31,9 @@ test('welcome replay is bound to the real browser cookie and live PostgreSQL ses
   const { pool } = await import('../src/db.js');
   const { redis } = await import('../src/redis.js');
   const { mintLoginTicket } = await import('../src/passwordReset.js');
+  const { startLoginFlow } = await import('../src/oidc/loginFlow.js');
   const { registerRouter } = await import('../src/routes/register.js');
+  const { resetRouter } = await import('../src/routes/reset.js');
   const { setSetting } = await import('../src/settings.js');
   const ownedKeys = new Set<string>();
   const routeErrors: string[] = [];
@@ -39,6 +41,7 @@ test('welcome replay is bound to the real browser cookie and live PostgreSQL ses
   app.disable('x-powered-by');
   app.use(cookieParser());
   app.use(registerRouter);
+  app.use(resetRouter);
   app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     routeErrors.push(typeof error?.code === 'string' ? error.code : 'route_failure');
     res.status(500).json({ error: 'route_failure' });
@@ -51,16 +54,16 @@ test('welcome replay is bound to the real browser cookie and live PostgreSQL ses
     return sub;
   };
   const issue = async (sub: string) => {
-    const ticket = await mintLoginTicket({ sub, amr: ['email'], acr: 'urn:dreamsso:1fa', userLabel: 'Synthetic recipient' });
+    const ticket = await mintLoginTicket({ sub, amr: ['email'], acr: 'urn:dreamsso:1fa', userLabel: 'Synthetic recipient', loginFlowGeneration: await startLoginFlow() });
     const hash = ticketHash(ticket);
     ownedKeys.add('pwreset:ticket:' + hash);
     ownedKeys.add('reg:handoff:' + hash);
     return ticket;
   };
-  const request = async (ticket: string, cookie?: string, method = 'GET') => {
+  const request = async (ticket: string, cookie?: string, method = 'GET', path = '/welcome') => {
     let response: Response;
     try {
-      response = await fetch(base + '/welcome?ticket=' + encodeURIComponent(ticket), {
+      response = await fetch(base + path + '?ticket=' + encodeURIComponent(ticket), {
         method, redirect: 'manual', signal: AbortSignal.timeout(5000),
         headers: { 'user-agent': 'Synthetic welcome integration', ...(cookie ? { cookie } : {}) },
       });
@@ -181,6 +184,56 @@ test('welcome replay is bound to the real browser cookie and live PostgreSQL ses
       const first = await request(ticket); assert.equal(first.response.status, 302);
       assert.equal((await sessionRows(sub)).length, 1);
     });
+
+    for (const path of ['/welcome', '/reset/complete']) {
+      await t.test(path + ' rejects a pre-suspension ticket while disabled without cookie or session', async () => {
+        const sub = await recipient(), ticket = await issue(sub);
+        await pool.query("UPDATE identities SET status='disabled' WHERE sub=$1", [sub]);
+        const result = await request(ticket, undefined, 'GET', path);
+        assert.equal(result.response.status, 403);
+        assert.match(result.body, /Account unavailable/);
+        assert.equal(result.response.headers.get('cache-control'), 'no-store');
+        assert.equal(result.response.headers.has('set-cookie'), false);
+        assert.equal(result.location, null);
+        assert.equal((await sessionRows(sub)).length, 0);
+        assert.equal(await redis.exists('pwreset:ticket:' + ticketHash(ticket)), 0);
+      });
+
+      for (const duringDisabled of [false, true]) await t.test(path + ' rejects ' + (duringDisabled ? 'disabled-era' : 'pre-disable') + ' ticket after restoration', async () => {
+        const sub = await recipient();
+        let ticket: string;
+        if (duringDisabled) {
+          await pool.query("UPDATE identities SET status='disabled' WHERE sub=$1", [sub]);
+          ticket = await issue(sub);
+        } else {
+          ticket = await issue(sub);
+          await pool.query("UPDATE identities SET status='disabled' WHERE sub=$1", [sub]);
+        }
+        await pool.query("UPDATE identities SET status='active' WHERE sub=$1", [sub]);
+        const result = await request(ticket, undefined, 'GET', path);
+        assert.equal(result.response.status, 400);
+        assert.match(result.body, /Sign in again/);
+        assert.equal(result.response.headers.has('set-cookie'), false);
+        assert.equal(result.location, null);
+        assert.equal((await sessionRows(sub)).length, 0);
+        const fresh = await issue(sub), valid = await request(fresh, undefined, 'GET', path);
+        assert.equal(valid.response.status, 302);
+        assert.equal(valid.response.headers.has('set-cookie'), true);
+        assert.equal((await sessionRows(sub)).length, 1, 'Only a freshly issued flow may create a session after restoration');
+      });
+
+      await t.test(path + ' rejects a legacy ticket without a flow marker', async () => {
+        const sub = await recipient(), ticket = randomBytes(32).toString('base64url');
+        const key = 'pwreset:ticket:' + ticketHash(ticket); ownedKeys.add(key);
+        await redis.set(key, JSON.stringify({ sub, amr: ['email'], acr: 'urn:dreamsso:1fa', userLabel: 'Synthetic recipient' }), 'EX', 60);
+        const result = await request(ticket, undefined, 'GET', path);
+        assert.equal(result.response.status, 400);
+        assert.match(result.body, /Link expired/);
+        assert.equal(result.response.headers.has('set-cookie'), false);
+        assert.equal((await sessionRows(sub)).length, 0);
+        assert.equal(await redis.exists(key), 0);
+      });
+    }
     assert.equal(routeErrors.length, 0, 'Actual welcome route must not reach its server-error handler');
   } finally {
     if (server?.listening) await new Promise<void>((resolve, reject) => {

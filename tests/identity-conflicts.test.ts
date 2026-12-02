@@ -76,6 +76,7 @@ test('actual setup finish catch reports exact field conflicts and never labels u
     '../setup/config.js':{},'../setup/wizard.js':{renderWizard:()=>''},
     '../setup/finish.js':{validateFinish:()=>({}),runFinishTransaction:async()=>{throw injected;}},
     '../oidc/sessions.js':{createSession(){assert.fail('conflicted setup must not create a session');},clientGeo:()=>({})},
+    '../oidc/loginFlow.js':{LoginFlowInvalidatedError:class extends Error{}},
   });
   const layer=runtime.setupRouter.stack.find((entry:any)=>entry.route?.path==='/setup/finish'&&entry.route.methods.post);
   assert.ok(layer);const handler=layer.route.stack.at(-1).handle;

@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import { publishRoleChanges } from './roleChanges.js';
 import { lockEventDestinations } from '../events/outboxStore.js';
+import { revokeSessions } from '../oidc/sessionRevocation.js';
 
 export type AccountStatusMutation = 'active' | 'disabled' | 'locked' | 'deleted';
 export class AccountStatusError extends Error {
@@ -9,8 +10,11 @@ export class AccountStatusError extends Error {
 
 /**
  * Caller owns withRoleTransaction (including its role-writer lock), authorization,
- * any session revocation and audit. Status, authority ledger and outbox commit
- * together. A soft-deleted identity cannot be restored through this operation.
+ * audit and optional additional work. Non-active states and every real lifecycle
+ * transition revoke remaining sessions internally. Status, authority ledger and outbox commit
+ * together. The identity lifecycle trigger advances its login-flow cutoff on
+ * every real status change (including restore), invalidating old pending proofs.
+ * A soft-deleted identity cannot be restored through this operation.
  */
 export async function changeAccountStatus(db: pg.PoolClient, subject: string, status: AccountStatusMutation, beforePublish?: (db: pg.PoolClient) => Promise<void>): Promise<{ changed: boolean; published: number }> {
   if (!['active','disabled','locked','deleted'].includes(status)) throw new AccountStatusError('invalid_status');
@@ -29,7 +33,10 @@ export async function changeAccountStatus(db: pg.PoolClient, subject: string, st
   // requires an identity share lock, so no new recipient can be appended while
   // this transaction owns the identity update lock. Acquire the UNION once:
   // individually sorting logout recipients and catalog recipients can deadlock.
-  const sessions = beforePublish ? (await db.query<{ clients: string[] | null }>(
+  // A restore also fences every prior row. Clean up rows left by an earlier
+  // direct SQL disable and send their missing logouts; repeated active is inert.
+  const revoking = status !== 'active' || changed;
+  const sessions = beforePublish || revoking ? (await db.query<{ clients: string[] | null }>(
     'SELECT clients FROM sessions WHERE user_sub=$1 ORDER BY sid FOR UPDATE', [subject])).rows : [];
   const recipients = [...new Set([...clients, ...sessions.flatMap(row => row.clients ?? [])])];
   if (recipients.length) {
@@ -38,6 +45,9 @@ export async function changeAccountStatus(db: pg.PoolClient, subject: string, st
     await lockEventDestinations(db, registered.map(row => row.client_id));
   }
   if (beforePublish) await beforePublish(db);
+  // The route callback may already revoke to return a count. The fallback is
+  // idempotent, preserving that count while making lifecycle revocation mandatory.
+  if (revoking) await revokeSessions(db, { subject });
   const published = await publishRoleChanges(db, clients, [subject]);
   return { changed, published };
 }

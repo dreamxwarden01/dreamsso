@@ -224,6 +224,11 @@ apiRouter.patch('/api/profile', requireSession, async (req: AuthedRequest, res) 
 // --- Security pane: proxy /api/security/* to the SSO /account/* resource API,
 //     authenticating with the session's access token. The SSO owns the state
 //     (passwords, totp_credentials); the BFF just carries the bearer. ---
+function copyRetryAfter(res: Response, upstream: globalThis.Response): void {
+  const value=upstream.headers?.get('retry-after');
+  if(value&&/^(0|[1-9][0-9]{0,8})$/.test(value))res.setHeader('Retry-After',value);
+}
+
 async function forward(
   req: AuthedRequest,
   res: Response,
@@ -256,6 +261,7 @@ async function forward(
     return;
   }
   const data = await upstream.json().catch(() => null);
+  copyRetryAfter(res,upstream);
   res.status(upstream.status).json(data);
 }
 
@@ -288,6 +294,7 @@ async function forwardOrg(req: AuthedRequest, res: Response, method: string, sso
     res.status(204).end();
     return;
   }
+  copyRetryAfter(res,upstream);
   res.status(upstream.status).json(await upstream.json().catch(() => null));
 }
 // Generic passthrough: every /api/org/* call maps 1:1 onto /account/org/*
@@ -371,7 +378,8 @@ apiRouter.post(
       s.claims.picture = data.avatar;
       if (!(await updateSession(req.sid!, s))) return res.status(401).json({ error: 'unauthenticated' });
     }
-    res.status(upstream.status).json(data);
+    copyRetryAfter(res,upstream);
+  res.status(upstream.status).json(data);
   },
 );
 
@@ -394,6 +402,7 @@ apiRouter.delete('/api/avatar', requireSession, async (req: AuthedRequest, res: 
     if (!(await updateSession(req.sid!, s))) return res.status(401).json({ error: 'unauthenticated' });
   }
   if (upstream.status === 204) return res.status(204).end();
+  copyRetryAfter(res,upstream);
   res.status(upstream.status).json(await upstream.json().catch(() => null));
 });
 

@@ -49,7 +49,7 @@ export async function withRevocationTransaction<T>(database: Pick<pg.Pool, 'conn
   work: (db: pg.PoolClient) => Promise<T>): Promise<T> {
   const db = await database.connect();
   try {
-    await db.query('BEGIN');
+    await db.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     await db.query("SET LOCAL lock_timeout='5s'");
     await db.query("SET LOCAL statement_timeout='15s'");
     await db.query("SET LOCAL idle_in_transaction_session_timeout='10s'");

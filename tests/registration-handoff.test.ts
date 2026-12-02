@@ -9,6 +9,9 @@ const ticket = 'A'.repeat(43);
 const sid = '11111111-1111-4111-8111-111111111111';
 const sub = '22222222-2222-4222-8222-222222222222';
 const root = new URL('../', import.meta.url);
+class LoginFlowInvalidatedError extends Error {
+  constructor(readonly code: 'account_unavailable' | 'login_flow_expired') { super(code); }
+}
 function load(file: string, dependencies: Record<string, unknown>, globals = {}) {
   const exports: any = {};
   const code = ts.transpileModule(readFileSync(new URL(file, root), 'utf8'), {
@@ -71,17 +74,26 @@ function routeFixture(options: any = {}) {
     '../config.js': { config: { issuer: 'https://sso.example.test', accountPortalUrl: 'https://account.example.test' } },
     '../settings.js': { getSetting: async (_key: string, fallback: string) => fallback, hasSetting: () => false },
     '../oidc/sessions.js': {
-      createSession: async () => { calls.push(['createSession']); return { sid }; },
+      createSession: async (_res: unknown, input: any) => {
+        calls.push(['createSession', input]);
+        assert.equal(input.loginFlowGeneration, '7');
+        if (options.loginFailure) throw new LoginFlowInvalidatedError(options.loginFailure);
+        return { sid };
+      },
       loadSession: async () => { calls.push(['loadSession']); return live; }, clientGeo: () => ({}),
     },
     '../oidc/transactions.js': { createTxn: async (data: any) => { calls.push(['createTxn', data]); return 'synthetic-kmsi'; } },
+    '../oidc/loginFlow.js': { LoginFlowInvalidatedError },
     '../email.js': {}, '../emailTemplates.js': {},
     '../events.js': { kickDrain: () => { calls.push(['kickDrain']); } },
-    '../views.js': { renderErrorPage: (_nonce: string, data: any) => { calls.push(['errorPage', data]); return data.title; } },
+    '../views.js': {
+      renderErrorPage: (_nonce: string, data: any) => { calls.push(['errorPage', data]); return data.title; },
+      renderLoginInterruptedPage: (_nonce: string, data: any) => { calls.push(['interruptedPage', data]); return data.reason; },
+    },
     './security.js': {}, './reset.js': {}, '../audit.js': {}, '../registration.js': {}, '../rbac/roleChanges.js': {},
     '../invitations.js': {}, '../invitationMail.js': {}, '../registrationStore.js': {}, '../identityConflicts.js': {},
     '../passwordReset.js': { redeemLoginTicket: async (value: string) => {
-      calls.push(['redeem', value]); return options.fresh ? { sub, userLabel: 'Example', amr: ['email'], acr: 'urn:example:1fa' } : null;
+      calls.push(['redeem', value]); return options.fresh ? { sub, userLabel: 'Example', amr: ['email'], acr: 'urn:example:1fa', loginFlowGeneration: '7' } : null;
     } },
     '../registrationHandoff.js': {
       readRegistrationHandoff: async (value: string) => { calls.push(['receiptRead', value]); return receipt; },
@@ -94,6 +106,7 @@ function routeFixture(options: any = {}) {
     const res = { statusCode: 200, headers: {} as Record<string, string>, body: '', location: '',
       setHeader(name: string, value: string) { this.headers[name] = value; return this; },
       status(value: number) { this.statusCode = value; return this; }, send(value: string) { this.body = value; return this; }, end() { return this; },
+      type(value: string) { this.headers['Content-Type'] = value; return this; },
       redirect(value: string) { calls.push(['redirect', value]); this.statusCode = 302; this.location = value; return this; },
     };
     await routes.get(method + ':/welcome')!({ method: method.toUpperCase(), query: { ticket }, headers: {}, cookies: {}, ip: '127.0.0.1' }, res);
@@ -108,6 +121,19 @@ test('first welcome consumes once and stores the exact session receipt before it
   assert.deepEqual(f.calls.map((x: any[]) => x[0]), ['redeem', 'createSession', 'createTxn', 'receiptWrite', 'redirect']);
   assert.deepEqual(JSON.parse(JSON.stringify(f.calls[3][2])), { sid, sub });
 });
+
+for (const code of ['account_unavailable', 'login_flow_expired'] as const) {
+  test('welcome renders typed login interruption without creating KMSI or recovery receipt: ' + code, async () => {
+    const f = routeFixture({ fresh: true, loginFailure: code });
+    const r = await f.request();
+    assert.equal(r.statusCode, code === 'account_unavailable' ? 403 : 400);
+    assert.equal(r.body, code === 'account_unavailable' ? code : 'login_invalidated');
+    assert.equal(r.location, '');
+    assert.equal(r.headers['Cache-Control'], 'no-store');
+    assert.match(r.headers['Content-Security-Policy'], /default-src 'none'/);
+    assert.ok(!f.calls.some((call: any[]) => ['createTxn', 'receiptWrite', 'redirect'].includes(call[0])));
+  });
+}
 
 test('same-browser replay continues only an existing live matching SID and subject, without new authority', async () => {
   const f = routeFixture(); const r = await f.request();

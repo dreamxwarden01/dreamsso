@@ -10,7 +10,7 @@ const verifier = 'synthetic-pkce-verifier', redirectUri = 'https://rp.example.in
 const payload: AuthCode = { clientId: 'ordinary-rp', redirectUri, userSub: sub, sid,
   codeChallenge: createHash('sha256').update(verifier).digest('base64url'), codeChallengeMethod: 'S256',
   scope: 'openid profile email', amr: ['pwd'], authTime: 1_000_000, nonce: 'synthetic-nonce' };
-interface Options { identityActive?: boolean; session?: 'missing' | 'foreign' | 'idle' | 'absolute';
+interface Options { identityActive?: boolean; session?: 'missing' | 'foreign' | 'idle' | 'absolute' | 'prior_generation';
   allowedScopes?: string[]; accessAllowed?: boolean; authority?: boolean; managed?: boolean; signingFails?: boolean; clientEnabled?: boolean }
 async function fixture(options: Options = {}) {
   const values = new Map<string, string>();let gets = 0, connects = 0, releases = 0, prepared = false, locked = false;
@@ -25,13 +25,14 @@ async function fixture(options: Options = {}) {
       order.push(sql);
       if (sql === 'BEGIN' || sql.startsWith('SET LOCAL')) return { rows: [] };
       if (sql === 'COMMIT' || sql === 'ROLLBACK') { locked = false;return { rows: [] }; }
-      if (sql.startsWith('SELECT sub FROM identities')) {
+      if (sql.startsWith('SELECT sub,login_generation::text FROM identities')) {
         assert.ok(sql.includes("status='active' AND deleted_at IS NULL FOR SHARE"));assert.deepEqual(parameters, [sub]);
-        return { rows: options.identityActive === false ? [] : [{ sub }] };
+        return { rows: options.identityActive === false ? [] : [{ sub, login_generation: '0' }] };
       }
-      if (sql.includes('FROM sessions WHERE sid=$1 AND user_sub=$2 FOR UPDATE')) {
-        assert.deepEqual(parameters, [sid, sub, 24, 720, 24]);locked = true;
-        return { rows: ['missing', 'foreign'].includes(options.session ?? '') ? [] : [{ persistent: true, created_at: '1000000',
+      if (sql.includes('FROM sessions WHERE sid=$1 AND user_sub=$2')) {
+        assert.ok(sql.includes('login_flow_generation>$6::bigint')); assert.ok(sql.endsWith('FOR UPDATE'));
+        assert.deepEqual(parameters, [sid, sub, 24, 720, 24, '0']);locked = true;
+        return { rows: ['missing', 'foreign', 'prior_generation'].includes(options.session ?? '') ? [] : [{ persistent: true, created_at: '1000000',
           idle_valid: options.session !== 'idle', absolute_valid: options.session !== 'absolute' }] };
       }
       if (sql === 'SELECT allowed_scopes FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL') {
@@ -81,7 +82,7 @@ test('ordinary RP login keeps profile, session durability, role-authority and or
 });
 
 test('deleted/foreign/expired original session cannot issue tokens; active identity is required', async () => {
-  for (const session of ['missing', 'foreign', 'idle', 'absolute'] as const) {
+  for (const session of ['missing', 'foreign', 'idle', 'absolute', 'prior_generation'] as const) {
     const f = await fixture({ session });await assert.rejects(redeemAuthorizationCode(f.input, f.deps), denied(400, 'invalid_grant'));
     assert.equal(f.minted.length, 0);assert.equal(f.order.at(-1), 'ROLLBACK');assert.equal(f.stats().releases, 1);
   }

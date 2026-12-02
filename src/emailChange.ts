@@ -6,7 +6,8 @@ import { lockRoleWrites } from './rbac/roleChanges.js';
 import { resolveAuthz } from './rbac/index.js';
 import { identityConflict } from './identityConflicts.js';
 import { maskEmail } from './emailOtp.js';
-import { reserveRegistrationSend } from './registration.js';
+import { reserveRegistrationSend, releaseRegistrationSend, type SendReservation } from './registration.js';
+import { beginMailReservationScope, finishMailReservationScope, watchMailReservation } from './mailReservationCleanup.js';
 
 export const emailChangeValidityMinutes = 30;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -44,10 +45,20 @@ async function identity(db: pg.PoolClient, sub: string): Promise<Identity> {
 }
 async function transaction<T>(sub:string, work:(db:pg.PoolClient,id:Identity)=>Promise<T>,database:pg.Pool=pool):Promise<T>{
   const db=await database.connect();
+  beginMailReservationScope(db);
+  let commitAttempted=false,discard=false;
+  let outcome:'committed'|'rolled_back'|'unknown'='unknown';
   try{
-    await db.query('BEGIN'); await lockRoleWrites(db);
-    const result=await work(db,await identity(db,sub)); await db.query('COMMIT');return result;
-  }catch(error){await db.query('ROLLBACK').catch(()=>{});throw error;}finally{db.release();}
+    await db.query('BEGIN ISOLATION LEVEL READ COMMITTED'); await lockRoleWrites(db);
+    const result=await work(db,await identity(db,sub));
+    commitAttempted=true;
+    const commit=await db.query('COMMIT');
+    if(commit.command==='ROLLBACK'){outcome='rolled_back';throw new Error('transaction_rolled_back');}
+    outcome='committed';return result;
+  }catch(error){
+    try{await db.query('ROLLBACK');if(!commitAttempted)outcome='rolled_back';}catch{discard=true;}
+    throw error;
+  }finally{const cleanup=finishMailReservationScope(db,outcome);db.release(discard||undefined);await cleanup;}
 }
 async function current(db:pg.PoolClient,sub:string):Promise<Operation|null>{
   return (await db.query<Operation>(`SELECT ${operationColumns} FROM email_change_operations WHERE user_sub=$1 FOR UPDATE`,[sub])).rows[0]??null;
@@ -55,16 +66,17 @@ async function current(db:pg.PoolClient,sub:string):Promise<Operation|null>{
 async function available(db:pg.PoolClient,email:string,sub:string){
   if((await db.query('SELECT 1 FROM identities WHERE email=$1 AND sub<>$2 AND deleted_at IS NULL',[email,sub])).rowCount)fail(409,'email_taken');
 }
-async function reserveSend(email:string):Promise<number>{
+async function reserveSend(db:pg.PoolClient,email:string):Promise<Extract<SendReservation,{ok:true}>>{
   let timer: ReturnType<typeof setTimeout>;
   try{
     // Redis admission is bounded while identity/authority locks are held. A
-    // timeout may still charge a slot later, but cannot authorize a mail send.
-    const slot=await Promise.race([reserveRegistrationSend(email),new Promise<never>((_resolve,reject)=>{
+    // late reservation is refunded after a confirmed rollback, never after an unknown commit.
+    const pending=watchMailReservation(db,reserveRegistrationSend(email),value=>value.ok?()=>releaseRegistrationSend(email,value.receipt):null);
+    const slot=await Promise.race([pending,new Promise<never>((_resolve,reject)=>{
       timer=setTimeout(()=>reject(new EmailChangeError(503,'email_change_unavailable')),3000);
     })]);
     if(!slot.ok)throw new EmailChangeError(429,'rate_limited',{retry_after:slot.retryAfter,can_retry:slot.canRetry});
-    return slot.nextBackoff;
+    return slot;
   }finally{clearTimeout(timer!);}
 }
 async function authorize(db:pg.PoolClient,id:Identity,kind:'change'|'confirm'){
@@ -100,10 +112,10 @@ export async function issueEmailChange(sub:string,kind:'change'|'confirm',newEma
       if(old.revision!==id.email_change_revision||old.kind!==kind||old.new_email.toLowerCase()!==email||BigInt(input.expectedRevision)+1n!==BigInt(old.revision))fail(409,'email_change_changed');
       if(old.completed_at||!old.pending_valid)fail(404,'no_pending');
       if(kind==='change')await available(db,email,sub);
-      const token=tokenFor(old);const backoff=await reserveSend(email);
+      const token=tokenFor(old);const slot=await reserveSend(db,email);
       const updated=(await db.query<Operation>(`UPDATE email_change_operations SET last_sent_at=clock_timestamp() WHERE user_sub=$1 AND completed_at IS NULL AND expires_at>clock_timestamp() RETURNING ${operationColumns}`,[sub])).rows[0];
       if(!updated)fail(404,'no_pending');
-      return {...project(updated),token,reused:true,resendBackoff:backoff};
+      return {...project(updated),token,reused:true,resendBackoff:slot.nextBackoff,sendReceipt:slot.receipt};
     }
     if(id.email_change_revision!==input.expectedRevision)fail(409,'email_change_changed');
     if(kind==='confirm'){
@@ -113,14 +125,14 @@ export async function issueEmailChange(sub:string,kind:'change'|'confirm',newEma
       if(id.email?.toLowerCase()===email)fail(422,'same_email');
       await available(db,email,sub);
     }
-    const backoff=await reserveSend(email);
+    const slot=await reserveSend(db,email);
     const token='ec1.'+crypto.randomBytes(32).toString('base64url');
     const revision=(await db.query<{revision:string}>('UPDATE identities SET email_change_revision=email_change_revision+1 WHERE sub=$1 RETURNING email_change_revision::text AS revision',[sub])).rows[0].revision;
     await db.query('DELETE FROM email_change_operations WHERE user_sub=$1',[sub]);
     const row=(await db.query<Operation>(`INSERT INTO email_change_operations(user_sub,request_id,revision,kind,new_email,token_hash,token_enc,created_at,expires_at,last_sent_at)
       VALUES($1,$2,$3,$4,$5,$6,$7,statement_timestamp(),statement_timestamp()+interval '30 minutes',statement_timestamp()) RETURNING ${operationColumns}`,
       [sub,input.requestId,revision,kind,email,hashToken(token),sealSecret(token)])).rows[0];
-    return {...project(row),token,reused:false,resendBackoff:backoff};
+    return {...project(row),token,reused:false,resendBackoff:slot.nextBackoff,sendReceipt:slot.receipt};
   },database);
 }
 
@@ -132,10 +144,10 @@ export async function resendEmailChange(sub:string,requestId:string,database:pg.
     if(row.request_id!==requestId||row.revision!==id.email_change_revision)fail(409,'email_change_changed');
     await authorize(db,id,row.kind);if(row.kind==='change')await available(db,row.new_email,sub);
     if(row.kind==='confirm'&&(!id.email||id.email.toLowerCase()!==row.new_email.toLowerCase()||id.email_verified))fail(409,'email_change_changed');
-    const token=tokenFor(row);const backoff=await reserveSend(row.new_email);
+    const token=tokenFor(row);const slot=await reserveSend(db,row.new_email);
     const updated=(await db.query<Operation>(`UPDATE email_change_operations SET last_sent_at=clock_timestamp() WHERE user_sub=$1 AND completed_at IS NULL AND expires_at>clock_timestamp() RETURNING ${operationColumns}`,[sub])).rows[0];
     if(!updated)fail(404,'no_pending');
-    return {...project(updated),token,reused:true,resendBackoff:backoff};
+    return {...project(updated),token,reused:true,resendBackoff:slot.nextBackoff,sendReceipt:slot.receipt};
   },database);
 }
 

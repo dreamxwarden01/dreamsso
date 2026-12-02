@@ -14,7 +14,7 @@ function fixture(body:unknown=sent(),status=200,options:{gateMs?:number;error?:u
   express:{Router:()=>({post:(path:string,handler:Function)=>routes.set(path,handler)})},
   '../session.js':{getSession:async()=>{calls.push(['session']);return null;}},
   './auth.js':{SESSION_COOKIE:'fixture'},
-  './reset.js':{enforceTurnstileGate:async()=>{calls.push(['human']);clock+=options.gateMs??0;return true;},
+  './reset.js':{copyRetryAfter:()=>{},enforceTurnstileGate:async()=>{calls.push(['human']);clock+=options.gateMs??0;return true;},
    s2sPost:async(path:string,input:any,opts?:unknown)=>{calls.push([path,input,opts]);if(options.error)throw options.error;return {status,json:async()=>body};},
    mirror:async(res:any,response:any)=>res.status(response.status).json(await response.json())},
  };

@@ -41,7 +41,7 @@ test('Redis GETDEL and PostgreSQL row locks serialize code redemption with revoc
   const reset = async () => {
     await database.query("UPDATE identities SET status='active' WHERE sub=$1", [sub]);
     await database.query('DELETE FROM sessions WHERE sid=$1', [sid]);
-    await database.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at,persistent) VALUES($1,$2,$3,now()+interval '1 day',true)", [sid, sub, randomBytes(32)]);
+    await database.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at,persistent,login_flow_generation) VALUES($1,$2,$3,now()+interval '1 day',true,nextval('sso_login_flow_seq'))", [sid, sub, randomBytes(32)]);
     signed = 0;mintedClaims = undefined;pauseSigning = undefined;
   };
   async function waitForLock(applicationName: string) {

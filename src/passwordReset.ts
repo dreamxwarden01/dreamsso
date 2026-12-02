@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
 import { redis } from './redis.js';
+import { reserveMailSend, releaseMailSend, type MailSendReceipt } from './mailSendLimit.js';
+import { isLoginFlowGeneration, startLoginFlow } from './oidc/loginFlow.js';
+import { reserveProofAttempt, failProofAttempt, claimProofAttemptSuccess, consumeProofRecord,
+  type ProofAttemptClaim } from './proofAttempts.js';
 
 // Password-reset state — all Redis, mirroring the login-txn pattern:
 //   pwreset:tok:<sha256(token)>   the live reset token: {sub, attempts}.
@@ -9,13 +13,13 @@ import { redis } from './redis.js';
 //                                 new link invalidates the previous one
 //                                 (latest-wins), and consumption clears both.
 //   pwreset:rl:<email>            per-address send limiter {first, count, last}:
-//                                 3 sends per rolling 24h + a 120s cooldown
+//                                 3 sends per first-admission-anchored24h +120s cooldown
 //                                 since the last send. Reserve-then-send —
 //                                 the slot is taken atomically BEFORE the
 //                                 (slow) email call so concurrent requests
 //                                 can't all pass at count=2; a failed send
-//                                 releases the slot AND the cooldown (nothing
-//                                 arrived, so an immediate retry is fine).
+//                                 releases only its owned slot on definite failure.
+//                                 Unknown outcomes retain quota; cooldown remains.
 //   pwreset:pk:<sha256(token)>    in-flight WebAuthn challenge for the reset's
 //                                 strong-factor ceremony (consumed per attempt).
 //   pwreset:ticket:<sha256>       one-time login ticket for the post-reset
@@ -24,7 +28,6 @@ import { redis } from './redis.js';
 const TOKEN_TTL_SECONDS = 30 * 60;
 const TICKET_TTL_SECONDS = 60;
 const PK_TTL_SECONDS = 300;
-const MAX_CHALLENGE_ATTEMPTS = 5;
 const RL_MAX_SENDS = 3;
 const RL_WINDOW_SECONDS = 24 * 3600;
 const RL_COOLDOWN_SECONDS = 120;
@@ -38,20 +41,48 @@ const rlKey = (email: string) => `pwreset:rl:${email.toLowerCase()}`;
 const pkKey = (hash: string) => `pwreset:pk:${hash}`;
 const ticketKey = (hash: string) => `pwreset:ticket:${hash}`;
 
+// Lua proof transitions round-trip this record through cjson. Preserve the
+// generation as a string; future empty arrays or precision-sensitive numeric
+// fields need explicit encoding rather than assuming a lossless JSON round-trip.
 export interface ResetTokenRecord {
   sub: string;
   attempts: number;
+  loginFlowGeneration: string;
 }
 
 export async function issueResetToken(sub: string): Promise<string> {
+  // Keep the original flow marker through verification and the final browser
+  // ticket. A status change must never be repaired by relabelling an old proof.
+  const loginFlowGeneration = await startLoginFlow();
   const token = crypto.randomBytes(32).toString('base64url');
   const hash = sha256(token);
   // Latest-wins: kill the previous outstanding link (and any half-done ceremony).
-  const prev = await redis.get(userKey(sub));
-  if (prev) await redis.del(tokKey(prev), pkKey(prev));
-  const rec: ResetTokenRecord = { sub, attempts: 0 };
-  await redis.set(tokKey(hash), JSON.stringify(rec), 'EX', TOKEN_TTL_SECONDS);
-  await redis.set(userKey(sub), hash, 'EX', TOKEN_TTL_SECONDS);
+  const rec: ResetTokenRecord = { sub, attempts: 0, loginFlowGeneration };
+  const issued = await redis.eval(`
+    local previous=redis.call('GET',KEYS[1])
+    if previous and #previous==64 and string.match(previous,'^%x+$') then
+      local oldkey='pwreset:tok:'..previous
+      local raw=redis.call('GET',oldkey)
+      if previous==ARGV[1] then
+        -- A retry of this exact command must not reset attempts or its expiry.
+        if not raw or redis.call('PTTL',oldkey)<=0 then return 0 end
+        local ok,old=pcall(cjson.decode,raw)
+        return ok and type(old)=='table' and old.loginFlowGeneration==ARGV[4] and 1 or 0
+      end
+      if raw then
+        local ok,old=pcall(cjson.decode,raw)
+        local gen=ok and type(old)=='table' and old.loginFlowGeneration or nil
+        if type(gen)=='string' and #gen<=19 and string.match(gen,'^[1-9]%d*$')
+          and (#gen<19 or gen<='9223372036854775807') and redis.call('PTTL',oldkey)>0
+          and (#gen>#ARGV[4] or (#gen==#ARGV[4] and gen>ARGV[4])) then return 0 end
+      end
+      redis.call('DEL','pwreset:tok:'..previous,'pwreset:pk:'..previous)
+    end
+    redis.call('SET',KEYS[2],ARGV[2],'EX',ARGV[3])
+    redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[3])
+    return 1
+  `,2,userKey(sub),tokKey(hash),hash,JSON.stringify(rec),String(TOKEN_TTL_SECONDS),loginFlowGeneration);
+  if (Number(issued) !== 1) throw new Error('reset_request_superseded');
   return token;
 }
 
@@ -62,65 +93,31 @@ export async function getResetToken(
   const hash = sha256(token);
   const raw = await redis.get(tokKey(hash));
   if (!raw) return null;
-  return { ...(JSON.parse(raw) as ResetTokenRecord), hash };
+  let rec: ResetTokenRecord;
+  try { rec = JSON.parse(raw) as ResetTokenRecord; } catch { return null; }
+  if (!rec || !isLoginFlowGeneration(rec.loginFlowGeneration)) return null;
+  if (await redis.pttl(tokKey(hash)) <= 0 || await redis.get(userKey(rec.sub)) !== hash) return null;
+  return { ...rec, hash };
 }
 
-// A failed challenge attempt. Returns the remaining attempts; 0 = token burned.
-export async function bumpResetAttempts(rec: ResetTokenRecord & { hash: string }): Promise<number> {
-  const attempts = rec.attempts + 1;
-  if (attempts >= MAX_CHALLENGE_ATTEMPTS) {
-    await redis.del(tokKey(rec.hash), pkKey(rec.hash), userKey(rec.sub));
-    return 0;
-  }
-  await redis.set(tokKey(rec.hash), JSON.stringify({ sub: rec.sub, attempts }), 'KEEPTTL');
-  return MAX_CHALLENGE_ATTEMPTS - attempts;
+function resetAttemptOptions(rec: ResetTokenRecord & { hash: string }) {
+  return { key: tokKey(rec.hash), location: 'root' as const,
+    binding: { sub: rec.sub, loginFlowGeneration: rec.loginFlowGeneration },
+    cleanup: { challengeKey: pkKey(rec.hash), pointerKey: userKey(rec.sub), pointerValue: rec.hash } };
 }
+export const reserveResetAttempt = (rec: ResetTokenRecord & {hash:string}) => reserveProofAttempt<ResetTokenRecord>(resetAttemptOptions(rec));
+export const failResetAttempt = (claim: ProofAttemptClaim) => failProofAttempt<ResetTokenRecord>(claim);
+export const claimResetAttemptSuccess = (claim: ProofAttemptClaim) => claimProofAttemptSuccess<ResetTokenRecord>(claim);
 
 export async function consumeResetToken(rec: ResetTokenRecord & { hash: string }): Promise<void> {
-  await redis.del(tokKey(rec.hash), pkKey(rec.hash), userKey(rec.sub));
+  await consumeProofRecord(resetAttemptOptions(rec));
 }
 
-// --- send limiter: 3 emails per address per rolling 24h + 120s cooldown ---
-// Atomic reserve (Lua): inside the window, deny past the count cap OR within
-// the cooldown since the last send; window lapsed -> CLEAR the record and
-// start fresh (count 1). The caller releases on send failure.
-const RESERVE_LUA = `
-local first = tonumber(redis.call('HGET', KEYS[1], 'first') or '0')
-local count = tonumber(redis.call('HGET', KEYS[1], 'count') or '0')
-local last = tonumber(redis.call('HGET', KEYS[1], 'last') or '0')
-local now = tonumber(ARGV[1])
-local win = tonumber(ARGV[2])
-if count > 0 and (now - first) < win then
-  if count >= tonumber(ARGV[3]) then return 0 end
-  if (now - last) < tonumber(ARGV[4]) then return 0 end
-  redis.call('HINCRBY', KEYS[1], 'count', 1)
-  redis.call('HSET', KEYS[1], 'last', now)
-  return 1
-end
-redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'first', now, 'count', 1, 'last', now)
-redis.call('EXPIRE', KEYS[1], win)
-return 1
-`;
-const RELEASE_LUA = `
-local c = redis.call('HINCRBY', KEYS[1], 'count', -1)
-if c < 0 then redis.call('HSET', KEYS[1], 'count', 0) end
-redis.call('HDEL', KEYS[1], 'last')
-return c
-`;
-
-export async function reserveResetSend(email: string): Promise<boolean> {
-  const ok = (await redis.eval(
-    RESERVE_LUA, 1, rlKey(email),
-    String(Math.floor(Date.now() / 1000)), String(RL_WINDOW_SECONDS),
-    String(RL_MAX_SENDS), String(RL_COOLDOWN_SECONDS),
-  )) as number;
-  return ok === 1;
-}
-
-export async function releaseResetSend(email: string): Promise<void> {
-  await redis.eval(RELEASE_LUA, 1, rlKey(email));
-}
+// --- send limiter:3emails/address/first-admission-anchored24h +120s ---
+const SEND_POLICY = { maximum: RL_MAX_SENDS, windowSeconds: RL_WINDOW_SECONDS,
+  backoffs: [0, RL_COOLDOWN_SECONDS, RL_COOLDOWN_SECONDS] } as const;
+export const reserveResetSend = (email: string) => reserveMailSend(rlKey(email), SEND_POLICY);
+export const releaseResetSend = (email: string, receipt: MailSendReceipt) => releaseMailSend(rlKey(email), receipt);
 
 // --- WebAuthn challenge for the reset's strong-factor step (consumed per attempt) ---
 
@@ -139,9 +136,11 @@ export interface LoginTicket {
   amr: string[];
   acr: string;
   userLabel: string; // KMSI chip: display_name || username
+  loginFlowGeneration: string;
 }
 
 export async function mintLoginTicket(t: LoginTicket): Promise<string> {
+  if (!isLoginFlowGeneration(t.loginFlowGeneration)) throw new Error('invalid_login_flow_generation');
   const ticket = crypto.randomBytes(32).toString('base64url');
   await redis.set(ticketKey(sha256(ticket)), JSON.stringify(t), 'EX', TICKET_TTL_SECONDS);
   return ticket;
@@ -150,5 +149,8 @@ export async function mintLoginTicket(t: LoginTicket): Promise<string> {
 export async function redeemLoginTicket(ticket: string): Promise<LoginTicket | null> {
   if (typeof ticket !== 'string' || ticket.length < 20 || ticket.length > 100) return null;
   const raw = await redis.getdel(ticketKey(sha256(ticket)));
-  return raw ? (JSON.parse(raw) as LoginTicket) : null;
+  if (!raw) return null;
+  let ticketData: LoginTicket;
+  try { ticketData = JSON.parse(raw) as LoginTicket; } catch { return null; }
+  return ticketData && isLoginFlowGeneration(ticketData.loginFlowGeneration) ? ticketData : null;
 }

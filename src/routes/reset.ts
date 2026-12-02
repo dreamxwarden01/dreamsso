@@ -7,17 +7,18 @@ import { getSetting, hasSetting, getSecretSetting } from '../settings.js';
 import { findByUsernameOrEmail, type Identity } from '../oidc/identities.js';
 import { createSession, clientGeo } from '../oidc/sessions.js';
 import { createTxn } from '../oidc/transactions.js';
+import { assertLoginFlow, LoginFlowInvalidatedError } from '../oidc/loginFlow.js';
 import { revokeSessions, withSessionRevocation } from '../oidc/backchannel.js';
 import { assertedPortal } from '../oidc/clientAssertion.js';
 import type { AssertionOperation } from '../oidc/clientAssertionValidation.js';
 import { countAuthenticators, verifyLoginTotp } from '../mfa.js';
 import { countPasskeys, loginAuthOptions, verifyLoginAssertion } from '../webauthn.js';
-import { sendEmail } from '../email.js';
+import { sendEmail, isDefiniteMailFailure } from '../email.js';
 import { renderPasswordResetEmail, renderPasswordChangedEmail } from '../emailTemplates.js';
-import { renderErrorPage } from '../views.js';
+import { renderErrorPage, renderLoginInterruptedPage } from '../views.js';
 import { passwordComplexityOk } from './security.js';
 import {
-  issueResetToken, getResetToken, bumpResetAttempts, consumeResetToken,
+  issueResetToken, getResetToken, reserveResetAttempt, failResetAttempt, claimResetAttemptSuccess, consumeResetToken,
   reserveResetSend, releaseResetSend,
   storeResetPasskeyChallenge, takeResetPasskeyChallenge,
   mintLoginTicket, redeemLoginTicket,
@@ -67,7 +68,9 @@ async function challengeFor(identity: Identity): Promise<{ methods: string[]; la
   return methods.length ? { methods, label: identity.display_name || identity.username } : null;
 }
 
-async function liveIdentity(sub: string): Promise<Identity | null> {
+async function liveIdentity(sub: string, loginFlowGeneration: string): Promise<Identity | null> {
+  try { await assertLoginFlow(pool, sub, loginFlowGeneration); }
+  catch (error) { if (error instanceof LoginFlowInvalidatedError) return null; throw error; }
   const { rows } = await pool.query(
     `SELECT sub, username, display_name, email, status, password_hash, mfa_enabled
        FROM identities WHERE sub = $1 AND deleted_at IS NULL`,
@@ -124,22 +127,27 @@ resetRouter.post('/internal/reset/request', async (req: Request, res: Response) 
   void (async () => {
     const identity = await findByUsernameOrEmail(identifier);
     if (!identity || identity.status !== 'active' || !identity.email) return;
-    if (!(await reserveResetSend(identity.email))) return; // 3/24h per address — silent
-    const token = await issueResetToken(identity.sub);
-    const [site, portal] = await Promise.all([siteName(), portalUrl()]);
-    const sent = await sendEmail({
-      to: identity.email,
-      ...renderPasswordResetEmail({
-        siteName: site,
-        username: identity.username,
-        link: `${portal}/reset?token=${token}`,
-        minutes: resetTokenValidityMinutes,
-      }),
-    });
-    if (!sent.ok) {
-      await releaseResetSend(identity.email); // give the slot back — nothing arrived
-      console.warn(`password reset email failed for ${identity.username}: ${sent.reason}`);
+    const slot = await reserveResetSend(identity.email);
+    if (!slot.ok) return; // Keep public reset responses independent of account/quota state.
+    let providerStarted = false;
+    try {
+      const token = await issueResetToken(identity.sub);
+      const [site, portal] = await Promise.all([siteName(), portalUrl()]);
+      const message = { to: identity.email, ...renderPasswordResetEmail({
+        siteName: site, username: identity.username,
+        link: `${portal}/reset?token=${token}`, minutes: resetTokenValidityMinutes,
+      }) };
+      providerStarted = true;
+      const sent = await sendEmail(message);
+      if (!sent.ok) {
+        if (isDefiniteMailFailure(sent)) await releaseResetSend(identity.email, slot.receipt);
+        console.warn('password_reset_email_failed', sent.reason);
+      }
+    } catch (error) {
+      if (!providerStarted) await releaseResetSend(identity.email, slot.receipt).catch(() => {});
+      throw error;
     }
+
   })().catch((e) => console.warn('password reset request processing failed:', (e as Error).message));
 });
 
@@ -150,7 +158,7 @@ resetRouter.post('/internal/reset/validate', async (req: Request, res: Response)
   if (!(await isPortalAssertion(body, { method: req.method, path: req.path }))) return res.status(401).json({ error: 'invalid_client' });
 
   const rec = await getResetToken(qstr(body.token));
-  const identity = rec ? await liveIdentity(rec.sub) : null;
+  const identity = rec ? await liveIdentity(rec.sub, rec.loginFlowGeneration) : null;
   if (!rec || !identity) return res.json({ valid: false });
   res.json({ valid: true, challenge: await challengeFor(identity) });
 });
@@ -162,7 +170,7 @@ resetRouter.post('/internal/reset/passkey-options', async (req: Request, res: Re
   if (!(await isPortalAssertion(body, { method: req.method, path: req.path }))) return res.status(401).json({ error: 'invalid_client' });
 
   const rec = await getResetToken(qstr(body.token));
-  const identity = rec ? await liveIdentity(rec.sub) : null;
+  const identity = rec ? await liveIdentity(rec.sub, rec.loginFlowGeneration) : null;
   if (!rec || !identity) return res.status(422).json({ error: 'invalid_token' });
   const ch = await challengeFor(identity);
   if (!ch || !ch.methods.includes('passkey')) return res.status(400).json({ error: 'method_unavailable' });
@@ -181,7 +189,7 @@ resetRouter.post('/internal/reset/confirm', async (req: Request, res: Response) 
   if (!(await isPortalAssertion(body, { method: req.method, path: req.path }))) return res.status(401).json({ error: 'invalid_client' });
 
   const rec = await getResetToken(qstr(body.token));
-  const identity = rec ? await liveIdentity(rec.sub) : null;
+  const identity = rec ? await liveIdentity(rec.sub, rec.loginFlowGeneration) : null;
   if (!rec || !identity) return res.status(422).json({ error: 'invalid_token' });
 
   const password = body.password;
@@ -193,64 +201,94 @@ resetRouter.post('/internal/reset/confirm', async (req: Request, res: Response) 
   }
 
   const ch = await challengeFor(identity);
-  let challengeAmr: string | null = null;
-  if (ch) {
-    const method = qstr(body.method);
+  const method = qstr(body.method);
+  if (ch && !ch.methods.includes(method)) return res.status(401).json({ error: 'challenge_required', challenge: ch });
+  const expected = ch && method === 'passkey' ? await takeResetPasskeyChallenge(rec.hash) : null;
+  if (ch && method === 'passkey' && !expected) return res.status(401).json({ error: 'challenge_expired' });
+  const pending = () => res.status(409).json({ error: 'verification_pending' });
+  const used = () => res.status(409).json({ error: 'verification_completed' });
+  const admitted = await reserveResetAttempt(rec);
+  if (!admitted.ok) {
+    if (admitted.reason === 'pending') return pending();
+    if (admitted.reason === 'completed') return used();
+    return res.status(admitted.reason === 'exhausted' ? 403 : 422).json({
+      error: admitted.reason === 'exhausted' ? 'too_many_attempts' : 'invalid_token' });
+  }
+  let claimSettled = false;
+  try {
     const failed = async (error: string) => {
-      const left = await bumpResetAttempts(rec);
-      if (left === 0) return res.status(403).json({ error: 'too_many_attempts' });
-      return res.status(401).json({ error, attempts_left: left });
+      const result = await failResetAttempt(admitted.claim);
+      claimSettled = true;
+      if (result.state === 'exhausted') return res.status(403).json({ error: 'too_many_attempts' });
+      if (result.state === 'ended') return res.status(422).json({ error: 'invalid_token' });
+      if (result.state === 'pending') return pending();
+      return res.status(401).json({ error, attempts_left: result.remaining });
     };
-    if (method === 'totp' && ch.methods.includes('totp')) {
+    let challengeAmr: string | null = null;
+    if (ch && method === 'totp') {
       const code = qstr(body.code).trim();
-      if (!/^\d{6}$/.test(code) || !(await verifyLoginTotp(identity.sub, code))) {
-        return failed('challenge_failed');
-      }
+      if (!/^\d{6}$/.test(code) || !(await verifyLoginTotp(identity.sub, code))) return await failed('challenge_failed');
       challengeAmr = 'otp';
-    } else if (method === 'passkey' && ch.methods.includes('passkey')) {
-      const expected = await takeResetPasskeyChallenge(rec.hash);
-      if (!expected) return res.status(401).json({ error: 'challenge_expired' });
+    } else if (ch && method === 'passkey') {
       let credential;
-      try {
-        credential = JSON.parse(qstr(body.credential));
-      } catch {
-        return failed('challenge_failed');
-      }
-      const v = await verifyLoginAssertion(credential, expected, identity.sub);
-      if (!v.ok) return failed('challenge_failed');
+      try { credential = JSON.parse(qstr(body.credential)); }
+      catch { return await failed('challenge_failed'); }
+      const verified = await verifyLoginAssertion(credential, expected!, identity.sub);
+      if (!verified.ok) return await failed('challenge_failed');
       challengeAmr = 'passkey';
-    } else {
-      return res.status(401).json({ error: 'challenge_required', challenge: ch });
+    }
+
+    const hash = await argon2.hash(password, { type: argon2.argon2id });
+    // Only one already-reserved valid proof may perform the password mutation.
+    // A failed/unknown completion requires a new link; never replay side effects.
+    const completed = await claimResetAttemptSuccess(admitted.claim);
+    claimSettled = true;
+    if (!completed.ok) return completed.reason === 'missing'
+      ? res.status(422).json({ error: 'invalid_token' }) : used();
+    try {
+      await withSessionRevocation(async db => {
+        // Take the write lock first: concurrent password resets must not both
+        // hold a shared identity lock and then deadlock upgrading it.
+        await db.query('SELECT sub FROM identities WHERE sub=$1 FOR UPDATE', [identity.sub]);
+        await assertLoginFlow(db, identity.sub, rec.loginFlowGeneration, { lock: true });
+        await db.query('UPDATE identities SET password_hash=$2,password_changed_at=now() WHERE sub=$1', [identity.sub, hash]);
+        await revokeSessions(db, { subject: identity.sub });
+      });
+    } catch (error) {
+      if (error instanceof LoginFlowInvalidatedError) return res.status(422).json({ error: 'invalid_token' });
+      throw error;
+    }
+    await consumeResetToken(rec);
+
+    // Best-effort notification — never blocks the reset.
+    void (async () => {
+      if (!identity.email) return;
+      const [site, portal] = await Promise.all([siteName(), portalUrl()]);
+      await sendEmail({
+        to: identity.email,
+        ...renderPasswordChangedEmail({ siteName: site, username: identity.username, portalUrl: portal }),
+      });
+    })().catch((e) => console.warn('password changed notification failed:', (e as Error).message));
+
+    // amr reflects what the ceremony actually proved: the emailed link (email)
+    // plus the strong factor when one was demanded — which also pre-clears the
+    // step-up window via isStrongAmr, exactly like a strong-factor login.
+    const amr = challengeAmr ? ['email', challengeAmr] : ['email'];
+    const acr = challengeAmr ? 'urn:dreamsso:2fa' : 'urn:dreamsso:1fa';
+    const ticket = await mintLoginTicket({
+      sub: identity.sub, amr, acr,
+      userLabel: identity.display_name || identity.username,
+      loginFlowGeneration: rec.loginFlowGeneration,
+    });
+    res.json({ complete_url: `${config.issuer}/reset/complete?ticket=${ticket}` });
+  } finally {
+    if (!claimSettled) {
+      // Retire a known admitted claim on verifier/hash failure or an early exit.
+      // Never refund the attempt or reopen an already selected winner.
+      try { await failResetAttempt(admitted.claim); }
+      catch { console.warn('reset_proof_cleanup_unavailable'); }
     }
   }
-
-  const hash = await argon2.hash(password, { type: argon2.argon2id });
-  await withSessionRevocation(async db => {
-    await db.query('UPDATE identities SET password_hash=$2,password_changed_at=now() WHERE sub=$1', [identity.sub, hash]);
-    await revokeSessions(db, { subject: identity.sub });
-  });
-  await consumeResetToken(rec);
-
-  // Best-effort notification — never blocks the reset.
-  void (async () => {
-    if (!identity.email) return;
-    const [site, portal] = await Promise.all([siteName(), portalUrl()]);
-    await sendEmail({
-      to: identity.email,
-      ...renderPasswordChangedEmail({ siteName: site, username: identity.username, portalUrl: portal }),
-    });
-  })().catch((e) => console.warn('password changed notification failed:', (e as Error).message));
-
-  // amr reflects what the ceremony actually proved: the emailed link (email)
-  // plus the strong factor when one was demanded — which also pre-clears the
-  // step-up window via isStrongAmr, exactly like a strong-factor login.
-  const amr = challengeAmr ? ['email', challengeAmr] : ['email'];
-  const acr = challengeAmr ? 'urn:dreamsso:2fa' : 'urn:dreamsso:1fa';
-  const ticket = await mintLoginTicket({
-    sub: identity.sub, amr, acr,
-    userLabel: identity.display_name || identity.username,
-  });
-  res.json({ complete_url: `${config.issuer}/reset/complete?ticket=${ticket}` });
 });
 
 // GET /reset/complete?ticket= — the browser hop that turns a finished reset
@@ -278,14 +316,25 @@ resetRouter.get('/reset/complete', async (req: Request, res: Response) => {
     }));
   }
 
-  const { sid } = await createSession(res, {
+  let sid: string;
+  try { ({ sid } = await createSession(res, {
     userSub: ticket.sub,
+    loginFlowGeneration: ticket.loginFlowGeneration,
     amr: ticket.amr,
     acr: ticket.acr,
     ip: req.ip,
     userAgent: qstr(req.headers['user-agent']),
     ...clientGeo(req),
-  });
+  })); } catch (error) {
+    if (!(error instanceof LoginFlowInvalidatedError)) throw error;
+    const nonce = crypto.randomBytes(16).toString('base64');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', `default-src 'none'; img-src 'self'; font-src 'self'; style-src 'self' 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`);
+    return res.status(error.code === 'account_unavailable' ? 403 : 400).type('html').send(renderLoginInterruptedPage(nonce, {
+      reason: error.code === 'account_unavailable' ? 'account_unavailable' : 'login_invalidated',
+      siteName: site, restartUrl: `${portal}/auth/login`,
+    }));
+  }
   const next = `${portal}/auth/login`;
   const txnId = await createTxn({
     // No OIDC client — a local txn. redirectUri feeds the KMSI page's CSP

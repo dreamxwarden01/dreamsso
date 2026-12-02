@@ -56,7 +56,7 @@ export default function ResetPage() {
   const [params] = useSearchParams();
   const token = params.get('token') || '';
 
-  // 'loading' -> 'form' -> ('challenge') -> 'redirect' | 'invalid'
+  // 'loading' -> 'form' -> ('challenge') -> 'redirect' | 'invalid' | 'used'
   const [phase, setPhase] = useState('loading');
   const [challenge, setChallenge] = useState(null); // { methods, label } | null
   const [invalidMsg, setInvalidMsg] = useState('This password reset link is invalid or has expired.');
@@ -112,6 +112,11 @@ export default function ResetPage() {
     } else if (err.status === 403 && err.code === 'too_many_attempts') {
       setInvalidMsg('Too many failed verification attempts — this link is no longer valid.');
       setPhase('invalid');
+    } else if (err.status === 409 && err.code === 'verification_completed') {
+      setPhase('used');
+    } else if (err.status === 409 && err.code === 'verification_pending') {
+      const msg = 'This reset is already being processed. Wait for it to finish, or request a new link.';
+      setSrvErr(msg); setChErr({ msg, code: err.code });
     } else if (err.status === 422 && err.code === 'weak_password') {
       setPhase('form');
       setPwBad(true);
@@ -202,10 +207,12 @@ export default function ResetPage() {
     );
   }
 
-  if (phase === 'invalid') {
+  if (phase === 'invalid' || phase === 'used') {
     return (
-      <AuthCard motionKey={motionKey} docTitle="Reset password" title="Link expired">
-        <p className="auth-msg">{invalidMsg} Request a new one and try again.</p>
+      <AuthCard motionKey={motionKey} docTitle="Reset password" title={phase === 'used' ? 'New link required' : 'Link expired'}>
+        <p className="auth-msg">{phase === 'used'
+          ? 'This reset link has already been submitted. If you still need to reset your password, request a new link.'
+          : <>{invalidMsg} Request a new one and try again.</>}</p>
         <a
           className="auth-btn"
           style={{ display: 'block', textAlign: 'center', textDecoration: 'none', boxSizing: 'border-box', marginTop: 14 }}

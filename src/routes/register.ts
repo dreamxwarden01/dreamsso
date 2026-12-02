@@ -7,9 +7,10 @@ import { config } from '../config.js';
 import { getSetting, hasSetting } from '../settings.js';
 import { createSession, loadSession, clientGeo } from '../oidc/sessions.js';
 import { createTxn } from '../oidc/transactions.js';
-import { sendEmail } from '../email.js';
+import { startLoginFlow, LoginFlowInvalidatedError } from '../oidc/loginFlow.js';
+import { sendEmail, isDefiniteMailFailure } from '../email.js';
 import { renderRegistrationEmail } from '../emailTemplates.js';
-import { renderErrorPage } from '../views.js';
+import { renderErrorPage, renderLoginInterruptedPage } from '../views.js';
 import { passwordComplexityOk } from './security.js';
 import { isPortalAssertion } from './reset.js';
 import { mintLoginTicket, redeemLoginTicket } from '../passwordReset.js';
@@ -41,7 +42,10 @@ function fail(res: Response,error: unknown,requestId?:string) {
   const identity=requestId&&UUID_RE.test(requestId)?{request_id:requestId}:{};
   if(error instanceof InvitationError && error.code==='email_mismatch')
     return res.status(error.status).json({...identity,error:'email_mismatch',errors:{email:'email_mismatch'}});
-  if(error instanceof InvitationError) return res.status(error.status).json({...identity,...error.body});
+  if(error instanceof InvitationError) {
+    if(error.status===429&&typeof error.body.retry_after==='number')res.setHeader('Retry-After',String(Math.max(1,Math.ceil(error.body.retry_after))));
+    return res.status(error.status).json({...identity,...error.body});
+  }
   console.warn('registration_unavailable');return res.status(503).json({...identity,error:'registration_unavailable'});
 }
 function publicInvitation(row:any, recipient = false) {
@@ -123,17 +127,28 @@ registerRouter.post('/internal/register/start',async(req:Request,res:Response)=>
   const [from,account,configured]=await Promise.all([getSetting('mail_from'),getSetting('cf_account_id'),hasSetting('cf_api_token')]);
   if(!from||!account||!configured)return res.status(503).json({error:'email_not_configured'});
   const slot=await reserveRegistrationSend(email);
-  if(!slot.ok)return res.status(429).json({error:'rate_limited',retry_after:slot.retryAfter,can_retry:slot.canRetry});
-  const {token}=await issuePending(email,null);
-  const pending=await validatePending(email,token);
-  const sent=await sendEmail({to:email,...renderRegistrationEmail({siteName:await siteName(),link:`${await portalUrl()}/register/complete?email=${encodeURIComponent(email)}&token=${token}`,
-    expiresAt:new Date(((pending?.createdAt??Math.floor(Date.now()/1000))+registrationLinkValidityMinutes*60)*1000).toISOString()})});
-  if(!sent.ok){
-    if(['unreachable','unknown'].includes(sent.reason))return res.status(202).json({result:'unknown',mail:{state:'unknown',error_code:'delivery_unknown'},retry_after:slot.nextBackoff,resend_backoff:slot.nextBackoff});
-    await releaseRegistrationSend(email);
-    return res.status(['not_configured','email_not_configured'].includes(sent.reason)?503:502).json({error:['not_configured','email_not_configured'].includes(sent.reason)?'email_not_configured':'send_failed'});
+  if(!slot.ok)return res.status(429).set('Retry-After',String(slot.retryAfter)).json({error:'rate_limited',retry_after:slot.retryAfter,can_retry:slot.canRetry});
+  let providerStarted=false;
+  try {
+    const {token}=await issuePending(email,null);
+    const pending=await validatePending(email,token);
+    const message={to:email,...renderRegistrationEmail({siteName:await siteName(),link:`${await portalUrl()}/register/complete?email=${encodeURIComponent(email)}&token=${token}`,
+      expiresAt:new Date(((pending?.createdAt??Math.floor(Date.now()/1000))+registrationLinkValidityMinutes*60)*1000).toISOString()})};
+    providerStarted=true;
+    const sent=await sendEmail(message);
+    if(!sent.ok){
+      if(!isDefiniteMailFailure(sent))return res.status(202).json({result:'unknown',mail:{state:'unknown',error_code:'delivery_unknown'},retry_after:slot.nextBackoff,resend_backoff:slot.nextBackoff});
+      const released=await releaseRegistrationSend(email,slot.receipt);
+      if(released.retryAfter)res.setHeader('Retry-After',String(released.retryAfter));
+      return res.status(['not_configured','email_not_configured'].includes(sent.reason)?503:502).json({error:['not_configured','email_not_configured'].includes(sent.reason)?'email_not_configured':'send_failed',
+        ...(released.retryAfter!==null?{retry_after:released.retryAfter,resend_backoff:released.retryAfter}:{})});
+    }
+    return res.json({result:'sent',sent:true,mail:{state:'sent',error_code:null},resend_backoff:slot.nextBackoff});
+  }catch(error){
+    if(!providerStarted)await releaseRegistrationSend(email,slot.receipt).catch(()=>{});
+    throw error;
   }
-  return res.json({result:'sent',sent:true,mail:{state:'sent',error_code:null},resend_backoff:slot.nextBackoff});
+
 });
 
 registerRouter.post('/internal/register/validate',async(req:Request,res:Response)=>{
@@ -186,10 +201,11 @@ registerRouter.post('/internal/register/complete',async(req:Request,res:Response
   const proof=await proofFor(email,token);
   if(!proof)return res.status(422).json({error:'invalid_token'});
   const sub=uuidv7(),passwordHash=await argon2.hash(password,{type:argon2.argon2id});
-  const db=await pool.connect();let result;
+  const db=await pool.connect();let result, loginFlowGeneration: string | undefined;
   try {
     await db.query('BEGIN');
     result=await commitRegistration(db,{sub,username,displayName,email,passwordHash,proofHash,requestHash,code:proof.code,proofExpiresAt:proof.expiresAt,modernProof:proof.modern});
+    if (!result.replayed) loginFlowGeneration = await startLoginFlow(db);
     await db.query('COMMIT');
   }catch(error){
     await db.query('ROLLBACK').catch(()=>{});
@@ -205,7 +221,7 @@ registerRouter.post('/internal/register/complete',async(req:Request,res:Response
   await dropPending(email).catch(()=>{});
   audit({actorSub:sub,actorLabel:`${displayName} (${username})`,action:'user.register',detail:{invite:proof.code??undefined,role:result.role}});
   try{
-    const ticket=await mintLoginTicket({sub,amr:['email'],acr:'urn:dreamsso:1fa',userLabel:displayName||username});
+    const ticket=await mintLoginTicket({sub,amr:['email'],acr:'urn:dreamsso:1fa',userLabel:displayName||username,loginFlowGeneration:loginFlowGeneration!});
     return res.json({complete_url:`${config.issuer}/welcome?ticket=${ticket}`});
   }catch{return res.json({already_completed:true,complete_url:`${await portalUrl()}/auth/login`});}
 });
@@ -250,14 +266,24 @@ registerRouter.get('/welcome', async (req: Request, res: Response) => {
       action: { href: portal, label: 'Open the account portal' },
     }));
   }
-  const { sid } = await createSession(res, {
+  let sid: string;
+  try { ({ sid } = await createSession(res, {
     userSub: ticket.sub,
+    loginFlowGeneration: ticket.loginFlowGeneration,
     amr: ticket.amr,
     acr: ticket.acr,
     ip: req.ip,
     userAgent: qstr(req.headers['user-agent']),
     ...clientGeo(req),
-  });
+  })); } catch (error) {
+    if (!(error instanceof LoginFlowInvalidatedError)) throw error;
+    const nonce = crypto.randomBytes(16).toString('base64');
+    res.setHeader('Content-Security-Policy', `default-src 'none'; img-src 'self'; font-src 'self'; style-src 'self' 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`);
+    return res.status(error.code === 'account_unavailable' ? 403 : 400).type('html').send(renderLoginInterruptedPage(nonce, {
+      reason: error.code === 'account_unavailable' ? 'account_unavailable' : 'login_invalidated',
+      siteName: site, restartUrl: `${portal}/auth/login`,
+    }));
+  }
   const next = `${portal}/auth/login`;
   const txnId = await createTxn({
     clientId: '', redirectUri: next, codeChallenge: '', codeChallengeMethod: '', scope: '',

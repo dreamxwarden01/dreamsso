@@ -14,7 +14,7 @@ export default function StepUpModal({ status, onSuccess, onCancel }) {
       accepted={accepted}
       maskedEmail={status.masked_email}
       getPasskeyOptions={stepupPasskeyOptions}
-      sendEmail={() => stepupSendEmail().then((d) => ({ otpMinutes: d?.minutes, resendIn: 60 }))}
+      sendEmail={() => stepupSendEmail().then((d) => ({ otpMinutes: d?.minutes, resendIn: Number.isFinite(d?.resend_backoff) ? Math.max(0,d.resend_backoff) : 60 }))}
       verify={({ method, code, credential, password }) =>
         stepupVerify(
           method === 'passkey'

@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import { getSession } from '../session.js';
 import { SESSION_COOKIE } from './auth.js';
-import { enforceTurnstileGate, s2sPost, mirror } from './reset.js';
+import { enforceTurnstileGate, s2sPost, mirror, copyRetryAfter } from './reset.js';
 
 // Public registration API for /register/start + /register/complete. The BFF
 // gates mail sends and account creation with Turnstile; emailed mailbox-proof
@@ -72,7 +72,8 @@ registerRouter.post('/api/register/start', async (req: Request, res: Response) =
       if((data?.request_id!==undefined&&!echo)||!accepted&&!pending&&!unknown)return res.status(502).json({error:'upstream_unreachable'});
       response.result=data.result;
       if(accepted)response.sent=true; // Compatibility for an older cached Start page; never a queue acknowledgement.
-      return res.status(upstream.status).json(response);
+      copyRetryAfter(res,upstream);
+    return res.status(upstream.status).json(response);
     }
     if(!safeErrors.includes(data?.error)&&!data?.errors)return res.status(502).json({error:'upstream_unreachable'});
     if(safeErrors.includes(data?.error))response.error=data.error;
@@ -80,6 +81,7 @@ registerRouter.post('/api/register/start', async (req: Request, res: Response) =
     for(const key of ['email','code'])if(safeErrors.includes(data?.errors?.[key]))errors[key]=data.errors[key];
     if(Object.keys(errors).length)response.errors=errors;
     if(!response.error&&!response.errors)return res.status(502).json({error:'upstream_unreachable'});
+    copyRetryAfter(res,upstream);
     return res.status(upstream.status).json(response);
   } catch(error) {
     const timeout=['AbortError','TimeoutError'].includes((error as Error)?.name);

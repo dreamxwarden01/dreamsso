@@ -41,7 +41,7 @@ test('Account and ordinary userinfo immediately honor current PostgreSQL bearer 
     await database.query("UPDATE identities SET status='active',deleted_at=NULL WHERE sub=$1", [sub]);
     await database.query("UPDATE oauth_clients SET disabled_at=NULL WHERE client_id IN('account','ordinary-rp')");
     await database.query('DELETE FROM sessions WHERE sid=$1', [sid]);
-    await database.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at,persistent) VALUES($1,$2,$3,now()+interval '1 day',true)", [sid, sub, randomBytes(32)]);
+    await database.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at,persistent,login_flow_generation) VALUES($1,$2,$3,now()+interval '1 day',true,nextval('sso_login_flow_seq'))", [sid, sub, randomBytes(32)]);
     await database.query("UPDATE settings SET value=CASE key WHEN 'session_idle_hours' THEN '2' WHEN 'session_max_hours' THEN '4' ELSE '1' END WHERE key IN('session_idle_hours','session_max_hours','session_transient_max_hours')");
   }
   try {

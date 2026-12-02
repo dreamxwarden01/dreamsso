@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { orgApi, avatarUrl } from '../../api.js';
@@ -11,6 +11,7 @@ import { Ph, Skeleton } from '../../components/Skeleton.jsx';
 import { initials } from '../../components/Avatar.jsx';
 import SaveBar from '../../components/SaveBar.jsx';
 import { toast } from '../../components/Toast.jsx';
+import UserStatusDialog from './UserStatusDialog.jsx';
 
 const SECTIONS = ['Profile', 'Security', 'Sessions', 'Access'];
 const DEVICE_ICON = { desktop: 'laptop', mobile: 'phone', tablet: 'tablet' };
@@ -63,13 +64,30 @@ export default function OrgUserDetailPage() {
   const [d, setD] = useState(null);
   const [err, setErr] = useState(null);
   const [sec, setSec] = useState('Profile');
+  const [statusCheckRequired, setStatusCheckRequired] = useState(false);
+  const currentSub = useRef(sub), readSequence = useRef(0), alive = useRef(true);
+  currentSub.current = sub;
 
   const load = useCallback(() => {
-    orgApi('GET', '/users/' + sub)
-      .then(setD)
-      .catch((e) => { if (e.message !== 'unauthenticated') setErr(e.status === 404 ? 'not_found' : e.code || 'error'); });
+    if (!alive.current || currentSub.current !== sub) return Promise.resolve();
+    const sequence = ++readSequence.current;
+    const current = () => alive.current && currentSub.current === sub && readSequence.current === sequence;
+    return orgApi('GET', '/users/' + encodeURIComponent(sub))
+      .then(detail => {
+        if (!current()) return;
+        if (detail?.profile?.sub !== sub) throw new Error('invalid_user_response');
+        setD(detail); setErr(null);
+      })
+      .catch(e => {
+        if (current() && e.message !== 'unauthenticated') setErr(e.status === 404 ? 'not_found' : e.code || 'error');
+      });
   }, [sub]);
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    alive.current = true;
+    setD(null); setErr(null); setSec('Profile'); setStatusCheckRequired(false);
+    load();
+    return () => { alive.current = false; readSequence.current += 1; };
+  }, [load]);
 
   // Success -> green toast; failures rethrow so each section can decide
   // between a field-adjacent message and a red toast.
@@ -86,6 +104,10 @@ export default function OrgUserDetailPage() {
       throw e;
     }
   };
+
+  // Route changes immediately retire the previous user's form and confirmation;
+  // an old read or mutation response must never target the newly opened user.
+  if (d && d.profile.sub !== sub) return <UserDetailSkeleton />;
 
   if (err === 'not_found') {
     return (
@@ -126,7 +148,24 @@ export default function OrgUserDetailPage() {
           ))}
         </div>
         <div className="org-detail-main">
-          {sec === 'Profile' && <ProfileSection d={d} can={can} act={act} />}
+          {sec === 'Profile' && <ProfileSection key={p.sub} d={d} can={can} act={act}
+            statusCheckRequired={statusCheckRequired}
+            onStatusUncertain={() => {
+              if (alive.current && currentSub.current === p.sub) setStatusCheckRequired(true);
+            }}
+            onStatusCommitted={status => {
+              if (!alive.current || currentSub.current !== p.sub) return;
+              readSequence.current += 1;
+              setStatusCheckRequired(false);
+              setD(current => current?.profile.sub === p.sub
+                ? { ...current, profile: { ...current.profile, status } } : current);
+            }}
+            onStatusReadback={detail => {
+              if (!alive.current || currentSub.current !== detail.profile.sub) return;
+              readSequence.current += 1;
+              setStatusCheckRequired(false);
+              setD(current => current?.profile.sub === detail.profile.sub ? detail : current);
+            }} />}
           {sec === 'Security' && <SecuritySection d={d} can={can} act={act} />}
           {sec === 'Sessions' && <SessionsSection sub={sub} can={can} act={act} />}
           {sec === 'Access' && <AccessSection d={d} can={can} act={act} />}
@@ -136,13 +175,15 @@ export default function OrgUserDetailPage() {
   );
 }
 
-function ProfileSection({ d, can, act }) {
+function ProfileSection({ d, can, act, onStatusCommitted, onStatusReadback, statusCheckRequired, onStatusUncertain }) {
   const p = d.profile;
   const [f, setF] = useState({ display_name: p.display_name ?? '', email: p.email ?? '', username: p.username });
   const [errs, setErrs] = useState({});
   const [busy, setBusy] = useState(false);
   const [confirmAvatar, setConfirmAvatar] = useState(false);
-  useEffect(() => setF({ display_name: p.display_name ?? '', email: p.email ?? '', username: p.username }), [p]);
+  const [statusIntent, setStatusIntent] = useState(null);
+  const statusButton = useRef(null);
+  useEffect(() => setF({ display_name: p.display_name ?? '', email: p.email ?? '', username: p.username }), [p.display_name, p.email, p.username]);
 
   const dirty =
     (can('org.users.edit.displayname') && f.display_name !== (p.display_name ?? '')) ||
@@ -215,20 +256,24 @@ function ProfileSection({ d, can, act }) {
           <button className="btn btn-primary" disabled={!dirty || busy || !formatOk} onClick={save}>{busy ? 'Saving…' : 'Save changes'}</button>
           {p.status === 'active'
             ? can('org.users.edit.deactivate') && (
-                <button className="btn btn-danger" disabled={busy}
-                  onClick={() => act(() => orgApi('POST', `/users/${p.sub}/suspend`, {}), 'Suspended — all sessions signed out.').catch(() => {})}>
+                <button ref={statusButton} className="btn btn-danger" disabled={busy}
+                  onClick={() => setStatusIntent({ action: 'suspend', target: p })}>
                   Suspend
                 </button>
               )
             : can('org.users.edit.reactivate') && (
-                <button className="btn" disabled={busy}
-                  onClick={() => act(() => orgApi('POST', `/users/${p.sub}/reactivate`, {}), 'Reactivated.').catch(() => {})}>
+                <button ref={statusButton} className="btn" disabled={busy}
+                  onClick={() => setStatusIntent({ action: 'reactivate', target: p })}>
                   Reactivate
                 </button>
               )}
         </div>
       </div>
       </div>
+      {statusIntent && <UserStatusDialog target={statusIntent.target} action={statusIntent.action}
+        returnFocus={statusButton} onClose={() => setStatusIntent(null)}
+        initialCheckRequired={statusCheckRequired} onUncertain={onStatusUncertain}
+        onCommitted={onStatusCommitted} onReadback={onStatusReadback} />}
       {/* Deleting someone else's picture wipes the stored file — there is no
           undo and they can't put it back themselves from here. One inline
           click was too cheap for that. */}

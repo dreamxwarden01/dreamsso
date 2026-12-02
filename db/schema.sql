@@ -22,6 +22,10 @@ BEGIN NEW.updated_at = now(); RETURN NEW; END $$;
 -- Identity & credentials
 -- ---------------------------------------------------------------------------
 
+-- Shared ordering for anonymous login starts and account lifecycle changes.
+CREATE SEQUENCE sso_login_flow_seq AS bigint
+    INCREMENT BY 1 MINVALUE 1 START WITH 1 CACHE 1 NO CYCLE;
+
 CREATE TABLE identities (
     sub                 uuid PRIMARY KEY,                 -- app-supplied UUIDv7; also the OIDC `sub`
     apps_welcome_dismissed boolean NOT NULL DEFAULT false,
@@ -35,6 +39,7 @@ CREATE TABLE identities (
     avatar              text,                             -- profile picture file name ({sub}-{16hex}.webp under data/avatars/)
     status              text NOT NULL DEFAULT 'active'
                           CHECK (status IN ('active','disabled','locked')),
+    login_generation    bigint NOT NULL DEFAULT 0 CHECK(login_generation>=0),
     disabled_reason     text,
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now(),
@@ -45,6 +50,19 @@ CREATE UNIQUE INDEX uq_identities_email    ON identities (email)
     WHERE deleted_at IS NULL AND email IS NOT NULL;
 CREATE TRIGGER trg_identities_updated BEFORE UPDATE ON identities
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE OR REPLACE FUNCTION invalidate_login_flows() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.login_generation IS DISTINCT FROM OLD.login_generation THEN
+    RAISE EXCEPTION 'login_generation_is_managed' USING ERRCODE='23514';
+  END IF;
+  IF NEW.status IS DISTINCT FROM OLD.status OR NEW.deleted_at IS DISTINCT FROM OLD.deleted_at THEN
+    NEW.login_generation := nextval('sso_login_flow_seq');
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER trg_identity_login_generation BEFORE UPDATE ON identities
+    FOR EACH ROW EXECUTE FUNCTION invalidate_login_flows();
 
 CREATE TABLE webauthn_credentials (              -- passkeys
     id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -161,6 +179,7 @@ CREATE INDEX idx_devices_user ON devices (user_sub);
 CREATE TABLE sessions (                           -- the SSO master (browser) session
     sid          uuid PRIMARY KEY DEFAULT gen_random_uuid(),  -- public OIDC session id (in tokens/logout)
     user_sub     uuid NOT NULL REFERENCES identities(sub) ON DELETE CASCADE,
+    login_flow_generation bigint CHECK(login_flow_generation>0), -- NULL only for pre-generation sessions; accepted only while identity cutoff is 0
     token_hash   bytea NOT NULL,                  -- sha-256 of the cookie secret (rotated on privilege change)
     device_id    uuid REFERENCES devices(device_id) ON DELETE SET NULL,
     amr          text[] NOT NULL DEFAULT '{}',    -- e.g. {pwd,otp} / {passkey}
@@ -310,6 +329,7 @@ CREATE TABLE user_app_denials (                   -- hard per-user ban from an a
 CREATE TABLE email_otps (
     user_sub     uuid NOT NULL REFERENCES identities(sub) ON DELETE CASCADE,
     purpose      text NOT NULL DEFAULT 'login',
+    login_generation bigint NOT NULL DEFAULT 0 CHECK(login_generation>=0),
     code_enc     bytea NOT NULL,
     generated_at timestamptz NOT NULL DEFAULT now(),
     sent_at      timestamptz NOT NULL DEFAULT now(),

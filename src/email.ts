@@ -14,6 +14,11 @@ export interface SendEmailArgs {
 }
 export type SendResult = { ok: true } | { ok: false; reason: string; detail?: string };
 
+/** A timeout, 429/5xx, or unknown reply is not evidence that no mail was accepted. */
+export function isDefiniteMailFailure(result: SendResult): boolean {
+  return !result.ok && ['not_configured', 'email_not_configured', 'rejected', 'bounced'].includes(result.reason);
+}
+
 export async function sendEmail(args: SendEmailArgs): Promise<SendResult> {
   const [fromAddr, siteName, accountId, token, apiBase] = await Promise.all([
     getSetting('mail_from'),
@@ -40,7 +45,7 @@ export async function sendEmail(args: SendEmailArgs): Promise<SendResult> {
     return { ok: false, reason: 'unreachable' };
   }
 
-  if(r.status===401||r.status===403){
+  if(r.status===401){
     await r.body?.cancel().catch(()=>{});
     return {ok:false,reason:'email_not_configured'};
   }
@@ -59,7 +64,14 @@ export async function sendEmail(args: SendEmailArgs): Promise<SendResult> {
     console.warn(`sendEmail: rejected (HTTP ${r.status})`, detail ?? '');
     return { ok: false, reason: 'rejected', detail };
   }
-  if (body.result?.permanent_bounces?.length) {
+  const bounces = body.result?.permanent_bounces;
+  if (bounces !== undefined && (!Array.isArray(bounces) || bounces.some(value => typeof value !== 'string'))) {
+    return { ok: false, reason: 'unknown' };
+  }
+  if (bounces?.length) {
+    if (!bounces.some(value => value.trim().toLowerCase() === args.to.trim().toLowerCase())) {
+      return { ok: false, reason: 'unknown' };
+    }
     return { ok: false, reason: 'bounced' };
   }
   return { ok: true };

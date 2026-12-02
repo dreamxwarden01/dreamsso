@@ -17,6 +17,7 @@ import {
 import { validateFinish, runFinishTransaction } from '../setup/finish.js';
 import { renderWizard } from '../setup/wizard.js';
 import { createSession, clientGeo } from '../oidc/sessions.js';
+import { LoginFlowInvalidatedError } from '../oidc/loginFlow.js';
 
 const qstr = (v: unknown): string => (typeof v === 'string' ? v : '');
 
@@ -170,9 +171,10 @@ setupRouter.post('/setup/finish', async (req, res) => {
     return;
   }
   try {
-    const { sub } = await runFinishTransaction(input);
+    const { sub, loginFlowGeneration } = await runFinishTransaction(input);
     await createSession(res, {
       userSub: sub,
+      loginFlowGeneration,
       amr: ['pwd'],
       acr: 'urn:dreamsso:1fa',
       ip: req.ip,
@@ -181,6 +183,9 @@ setupRouter.post('/setup/finish', async (req, res) => {
     });
     res.status(204).end(); // the wizard navigates to /admin (now unlocked)
   } catch (err) {
+    if (err instanceof LoginFlowInvalidatedError) {
+      return res.status(403).json({ error: 'sign_in_required' });
+    }
     const conflict = identityConflict(err);
     if (conflict) {
       res.status(422).json({ errors: conflict === 'email'

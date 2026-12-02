@@ -624,6 +624,28 @@ ${renderAuthMotionScript(nonce)}
 </body></html>`;
 }
 
+// Used only after a principal or a bound login proof is known. Anonymous
+// credential failures keep their generic response and do not disclose status.
+// Callers supply a trusted local/configured sign-in URL, never a request target.
+export function renderLoginInterruptedPage(
+  nonce: string,
+  opts: {
+    reason: 'account_unavailable' | 'login_invalidated';
+    siteName?: string;
+    restartUrl?: string;
+  },
+): string {
+  const unavailable = opts.reason === 'account_unavailable';
+  return renderErrorPage(nonce, {
+    siteName: opts.siteName,
+    title: unavailable ? 'Account unavailable' : 'Sign in again',
+    message: unavailable
+      ? 'This account is currently unavailable. Contact your administrator for help.'
+      : 'This sign-in attempt is no longer valid. Please sign in again.',
+    action: opts.restartUrl ? { href: opts.restartUrl, label: 'Back to sign in' } : undefined,
+  });
+}
+
 // Catch-all 404 for unmatched SSO paths. Same bloom + card shell as the custom
 // challenge page — deliberately brand-less and with NO call-to-action (there's no
 // universally-correct "back" target on the bare IdP host; the account portal is

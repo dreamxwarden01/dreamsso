@@ -8,7 +8,7 @@ import { hasPerm, permissionDenied } from '../rbac/index.js';
 import { isStepupFresh } from '../oidc/sessions.js';
 import { acceptedStepupMethods, stepupSatisfies } from '../oidc/stepupPolicy.js';
 import { maskEmail } from '../emailOtp.js';
-import { sendEmail } from '../email.js';
+import { sendEmail, isDefiniteMailFailure } from '../email.js';
 import { renderEmailVerifyEmail, renderEmailChangedEmail } from '../emailTemplates.js';
 import { releaseRegistrationSend } from '../registration.js';
 import { identityConflict } from '../identityConflicts.js';
@@ -84,8 +84,11 @@ emailChangeRouter.get('/account/email-change', scoped, async (req: AuthedRequest
 });
 
 function changeFailure(res:Response,error:unknown){
-  if(error instanceof EmailChangeError)return res.status(error.status).json({error:error.code,...error.details,
-    ...(['email_taken','same_email'].includes(error.code)?{errors:{new_email:error.code}}:{})});
+  if(error instanceof EmailChangeError){
+    if(error.status===429&&typeof error.details.retry_after==='number')res.setHeader('Retry-After',String(Math.max(1,Math.ceil(error.details.retry_after))));
+    return res.status(error.status).json({error:error.code,...error.details,
+      ...(['email_taken','same_email'].includes(error.code)?{errors:{new_email:error.code}}:{})});
+  }
   const conflict=identityConflict(error);
   if(conflict)return res.status(409).json({error:conflict+'_taken',errors:{[conflict==='email'?'new_email':'new_username']:conflict+'_taken'}});
   console.warn('email_change_unavailable');return res.status(503).json({error:'email_change_unavailable'});
@@ -95,16 +98,27 @@ async function mailConfigured(){
   return !!(from&&account&&token);
 }
 async function sendChangeEmail(res:Response,op:Awaited<ReturnType<typeof issueEmailChange>>){
-  const [site,portal]=await Promise.all([siteName(),portalUrl()]);
-  const sent=await sendEmail({to:op.newEmail,...renderEmailVerifyEmail({siteName:site,kind:op.kind,
-    link:`${portal}/verify-email?token=${op.token}`,expiresAt:op.expiresAt})});
-  if(!sent.ok){
-    if(!['unreachable','unknown'].includes(sent.reason))await releaseRegistrationSend(op.newEmail);
-    return res.status(503).json({error:['unreachable','unknown'].includes(sent.reason)?'send_unconfirmed':'send_failed',
-      request_id:op.requestId,revision:op.revision,expires_at:op.expiresAt,resend_backoff:op.resendBackoff});
+  let providerStarted=false;
+  try{
+    const [site,portal]=await Promise.all([siteName(),portalUrl()]);
+    const message={to:op.newEmail,...renderEmailVerifyEmail({siteName:site,kind:op.kind,
+      link:`${portal}/verify-email?token=${op.token}`,expiresAt:op.expiresAt})};
+    providerStarted=true;
+    const sent=await sendEmail(message);
+    if(!sent.ok){
+      const definite=isDefiniteMailFailure(sent);
+      const released=definite?await releaseRegistrationSend(op.newEmail,op.sendReceipt):null;
+      const backoff=released?.retryAfter??op.resendBackoff;
+      if(backoff>0)res.setHeader('Retry-After',String(backoff));
+      return res.status(503).json({error:definite?'send_failed':'send_unconfirmed',
+        request_id:op.requestId,revision:op.revision,expires_at:op.expiresAt,resend_backoff:backoff});
+    }
+    return res.json({sent:true,new_email:op.newEmail,request_id:op.requestId,revision:op.revision,
+      expires_at:op.expiresAt,resend_backoff:op.resendBackoff});
+  }catch(error){
+    if(!providerStarted)await releaseRegistrationSend(op.newEmail,op.sendReceipt).catch(()=>{});
+    throw error;
   }
-  return res.json({sent:true,new_email:op.newEmail,request_id:op.requestId,revision:op.revision,
-    expires_at:op.expiresAt,resend_backoff:op.resendBackoff});
 }
 
 // POST /account/email-change/check {new_email} — availability probe run the

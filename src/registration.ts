@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { redis } from './redis.js';
 import { pool } from './db.js';
+import { reserveMailSend, releaseMailSend, type MailSendReservation, type MailSendReceipt } from './mailSendLimit.js';
 
 // Short-lived open-registration state and compatibility for existing email links:
 //   reg:pending:<email>   the one in-flight registration per address:
@@ -9,9 +10,9 @@ import { pool } from './db.js';
 //                         within 5 min re-sends the SAME token without
 //                         extending the window (delivery-delay protection).
 //   reg:rl:<email>        stateful send limiter, videosite policy: 5 sends per
-//                         rolling 24h with ESCALATING backoff by sends-so-far
+//                         first-admission-anchored 24h with ESCALATING backoff by sends-so-far
 //                         (0/60/120/180/240s). Reserve-then-send; a failed
-//                         send releases the slot. Deny returns retry_after +
+//                         definite failure releases only its owned slot, retaining cooldown. Deny returns retry_after +
 //                         whether retrying can ever succeed inside the window.
 // New invitations use the PostgreSQL lifecycle and durable mail queue; their
 // binding and proof deadline do not depend on these short-lived Redis records.
@@ -78,54 +79,15 @@ export async function dropPending(email: string): Promise<void> {
   await redis.del(pendKey(email));
 }
 
-// --- stateful send limiter (videosite policy) ---
-// Reply: {1, next_backoff}                 -> reserved; next_backoff for the UI
-//        {0, retry_after, can_retry(0|1)}  -> denied
-const RESERVE_LUA = `
-local first = tonumber(redis.call('HGET', KEYS[1], 'first') or '0')
-local count = tonumber(redis.call('HGET', KEYS[1], 'count') or '0')
-local last = tonumber(redis.call('HGET', KEYS[1], 'last') or '0')
-local now = tonumber(ARGV[1])
-local win = tonumber(ARGV[2])
-local max = tonumber(ARGV[3])
-if count > 0 and (now - first) < win then
-  if count >= max then return {0, (first + win) - now, 0} end
-  local backoff = tonumber(ARGV[3 + math.min(count, max - 1) + 1])
-  if (now - last) < backoff then return {0, backoff - (now - last), 1} end
-  redis.call('HINCRBY', KEYS[1], 'count', 1)
-  redis.call('HSET', KEYS[1], 'last', now)
-  local nb = tonumber(ARGV[3 + math.min(count + 1, max - 1) + 1])
-  return {1, nb}
-end
-redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'first', now, 'count', 1, 'last', now)
-redis.call('EXPIRE', KEYS[1], win)
-return {1, tonumber(ARGV[5])}
-`;
-const RELEASE_LUA = `
-local c = redis.call('HINCRBY', KEYS[1], 'count', -1)
-if c < 0 then redis.call('HSET', KEYS[1], 'count', 0) end
-redis.call('HDEL', KEYS[1], 'last')
-return c
-`;
-
-export type SendReservation =
-  | { ok: true; nextBackoff: number }
-  | { ok: false; retryAfter: number; canRetry: boolean };
-
-export async function reserveRegistrationSend(email: string): Promise<SendReservation> {
-  const r = (await redis.eval(
-    RESERVE_LUA, 1, rlKey(email),
-    String(Math.floor(Date.now() / 1000)), String(RL_WINDOW_SECONDS), String(RL_MAX_SENDS),
-    ...RL_BACKOFFS.map(String),
-  )) as number[];
-  if (r[0] === 1) return { ok: true, nextBackoff: r[1] ?? 0 };
-  return { ok: false, retryAfter: Math.max(1, r[1] ?? 60), canRetry: r[2] === 1 };
-}
-
-export async function releaseRegistrationSend(email: string): Promise<void> {
-  await redis.eval(RELEASE_LUA, 1, rlKey(email));
-}
+// --- stateful send limiter (same recipient5/fixed24h policy) ---
+export type SendReservation = MailSendReservation;
+export type SendReceipt = MailSendReceipt;
+const SEND_POLICY = { maximum: RL_MAX_SENDS, windowSeconds: RL_WINDOW_SECONDS, backoffs: RL_BACKOFFS } as const;
+export const reserveRegistrationSend = (email: string): Promise<SendReservation> => reserveMailSend(rlKey(email), SEND_POLICY);
+export const releaseRegistrationSend = (email: string, receipt: SendReceipt) => releaseMailSend(rlKey(email), receipt);
+/** Per-invitation cooldown is separate from the shared recipient's daily budget. */
+export const registrationSendCooldown = (slot: Extract<SendReservation, {ok:true}>) =>
+  RL_BACKOFFS[Math.min(RL_MAX_SENDS-slot.remaining, RL_BACKOFFS.length-1)];
 
 // Invitation lifecycle is stored in invitations.ts. Codes remain displayable audit IDs.
 export const CODE_RE = /^[A-Z0-9]{12}$/;

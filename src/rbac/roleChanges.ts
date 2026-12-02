@@ -3,6 +3,7 @@ import { pool } from '../db.js';
 import { insertEvents } from '../events/outboxStore.js';
 import { invalidateIneligibleInvitations } from '../invitations.js';
 import { provisioningProfile, type ProvisioningIdentity } from './provisioningProfile.js';
+import { beginMailReservationScope, finishMailReservationScope } from '../mailReservationCleanup.js';
 
 const ROLE_WRITE_LOCK = 1_145_624_915;
 export interface RoleSyncState {
@@ -26,18 +27,27 @@ export async function lockRoleWrites(db: pg.PoolClient): Promise<void> {
 /** Serialize role writers, including a first catalog racing a membership change. */
 export async function withRoleTransaction<T>(work: (db: pg.PoolClient) => Promise<T>, database: pg.Pool = pool): Promise<T> {
   const db = await database.connect();
+  beginMailReservationScope(db);
+  let commitAttempted = false, discard = false;
+  let outcome: 'committed' | 'rolled_back' | 'unknown' = 'unknown';
   try {
-    await db.query('BEGIN');
+    await db.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     await lockRoleWrites(db);
     const result = await work(db);
     await invalidateIneligibleInvitations(db);
-    await db.query('COMMIT');
+    commitAttempted = true;
+    const commit = await db.query('COMMIT');
+    if (commit.command === 'ROLLBACK') { outcome = 'rolled_back'; throw new Error('transaction_rolled_back'); }
+    outcome = 'committed';
     return result;
   } catch (error) {
-    await db.query('ROLLBACK').catch(() => {});
+    try { await db.query('ROLLBACK'); if (!commitAttempted) outcome = 'rolled_back'; }
+    catch { discard = true; }
     throw error;
   } finally {
-    db.release();
+    const cleanup = finishMailReservationScope(db, outcome);
+    db.release(discard || undefined);
+    await cleanup;
   }
 }
 
