@@ -205,7 +205,7 @@ ${BRAND_HEAD}
             <button type="button" class="linkbtn" id="csr-copy">Copy</button>
           </div>
           <textarea id="csr" readonly spellcheck="false"></textarea>
-          <p class="hint">Paste this into your CA. ECDSA P-256.</p>
+          <p class="hint">Paste this into your CA. ECDSA P-384.</p>
         </div>
         <div class="grp">
           <label class="fl" for="cert">Signed certificate</label>

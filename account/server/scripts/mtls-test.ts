@@ -1,5 +1,5 @@
 // Unit test for the portal's mTLS client-certificate lifecycle:
-//   ECDSA P-256 key + PKCS#10 CSR -> cert issued by a CA (stands in for Cloudflare)
+//   ECDSA P-384 key + PKCS#10 CSR -> cert issued by a CA (stands in for Cloudflare)
 //   -> install (validates key-match + expiry, normalizes the chain LEAF-FIRST,
 //   auto-enables) -> outboundIdentity feeds the undici agent.
 // Also covers the rejection paths: garbage, wrong key, expired.
@@ -8,10 +8,12 @@ import 'reflect-metadata';
 import * as x509 from '@peculiar/x509';
 import { webcrypto, X509Certificate } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-const STATE = '/tmp/dxw-mtls-test.json';
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dxw-mtls-test-'));
+const STATE = path.join(dir, 'state.json');
 process.env.MTLS_STATE_FILE = STATE;
-fs.rmSync(STATE, { force: true });
 
 const mtls = await import('../src/mtls.js');
 x509.cryptoProvider.set(webcrypto as unknown as Crypto);
@@ -57,7 +59,9 @@ try {
   const { cn, csr } = await mtls.startSetup('portal-test');
   check('CSR generated, CN preserved', cn === 'portal-test' && csr.includes('BEGIN CERTIFICATE REQUEST'));
   const parsedCsr = new x509.Pkcs10CertificateRequest(csr);
-  check('CSR key is ECDSA P-256 (ECC)', JSON.stringify(parsedCsr.publicKey.algorithm).includes('P-256'));
+  check('CSR key is ECDSA P-384', JSON.stringify(parsedCsr.publicKey.algorithm).includes('P-384'));
+  check('CSR signature is valid ECDSA/SHA-384', parsedCsr.signatureAlgorithm.name === 'ECDSA' &&
+    ((parsedCsr.signatureAlgorithm as EcdsaParams).hash as Algorithm).name === 'SHA-384' && await parsedCsr.verify());
   check('status: not_configured + pending key', (() => {
     const s = mtls.getStatus(); return s.state === 'not_configured' && s.pending === true;
   })());
@@ -106,7 +110,7 @@ try {
 } catch (e) {
   fail++; console.error('EXCEPTION:', e);
 } finally {
-  fs.rmSync(STATE, { force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 console.log(`\nportal mtls: ${pass} passed, ${fail} failed`);

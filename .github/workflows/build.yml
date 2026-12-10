@@ -48,6 +48,7 @@ jobs:
       - run: npm run test:shutdown
       - run: npm run test:auth-ui
       - run: npm run test:jwks
+      - run: npm run test:mtls
       - run: npm run test:keys
       - run: npm run test:keys:linux
       - run: npm run test:events:db

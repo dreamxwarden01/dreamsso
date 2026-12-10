@@ -1,5 +1,5 @@
 // E2E for the SSO's service-mTLS card backend + outbound presentation:
-//   ECDSA P-256 key + PKCS#10 CSR (@peculiar/x509), full ceremony with a
+//   ECDSA P-384 key + PKCS#10 CSR (@peculiar/x509), full ceremony with a
 //   throwaway LOCAL CA (no Cloudflare): csr -> sign -> install
 //   validation reasons: no_cert / parse_failed / key_mismatch / expired / not_configured
 //   renew path (no pending key -> cert swaps, key kept)
@@ -126,14 +126,14 @@ ok(st.state === 'not_configured' && st.pending === false, '1a. status not_config
 r = await api('PUT', '/admin/api/mtls/enforce', csrf, { enabled: true });
 ok(r.status === 422 && (await r.json()).error === 'not_configured', '2. enforce unconfigured -> 422');
 
-// 3. CSR generation — ECDSA P-256
+// 3. CSR generation — ECDSA P-384
 r = await api('POST', '/admin/api/mtls/csr', csrf, { cn: 'sso-mtls-e2e' });
 const { cn, csr } = (await r.json()) as { cn: string; csr: string };
 const csrObj = new x509.Pkcs10CertificateRequest(csr);
 const csrAlg = csrObj.publicKey.algorithm as { name: string; namedCurve?: string };
 ok(r.status === 200 && cn === 'sso-mtls-e2e' && (await csrObj.verify()) &&
-   csrObj.subject === 'CN=sso-mtls-e2e' && csrAlg.name === 'ECDSA' && csrAlg.namedCurve === 'P-256',
-   '3. CSR: valid PKCS#10, ECDSA P-256, CN as requested');
+   csrObj.subject === 'CN=sso-mtls-e2e' && csrAlg.name === 'ECDSA' && csrAlg.namedCurve === 'P-384',
+   '3. CSR: valid PKCS#10, ECDSA P-384, CN as requested');
 st = await (await api('GET', '/admin/api/mtls')).json();
 ok(st.state === 'not_configured' && st.pending === true, '3a. pending key recorded, still not configured');
 

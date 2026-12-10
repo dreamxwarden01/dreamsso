@@ -5,11 +5,11 @@
 // settings. The private key is therefore plaintext-at-rest (same as the portal's
 // existing OIDC client key file) — host access is the trust boundary.
 //
-// The private key is generated here (ECDSA P-256 — faster and smaller than RSA, and
-// Cloudflare issues ECC client certs) and never leaves. @peculiar/x509 builds the
-// PKCS#10 CSR (Node has no native CSR API, and node-forge can't do EC). The issued
-// certificate is validated with Node's X509Certificate: it must not be expired and
-// its public key must match the key the CSR was made from.
+// New private keys use ECDSA P-384 and stay here; CSRs are signed with SHA-384.
+// The leaf key algorithm is independent of the issuing CA's signing algorithm.
+// @peculiar/x509 builds the PKCS#10 CSR (Node has no native CSR API, and
+// node-forge can't do EC). Node's X509Certificate validates the issued cert:
+// it must not be expired and its public key must match the CSR's private key.
 import 'reflect-metadata'; // @peculiar/x509's CJS build needs the polyfill loaded first
 import * as x509 from '@peculiar/x509';
 import fs from 'node:fs';
@@ -20,7 +20,7 @@ x509.cryptoProvider.set(webcrypto as unknown as Crypto);
 
 const STATE_FILE = process.env.MTLS_STATE_FILE || path.resolve(process.cwd(), '.mtls.json');
 
-const EC_ALG = { name: 'ECDSA', namedCurve: 'P-256', hash: 'SHA-256' };
+const EC_ALG = { name: 'ECDSA', namedCurve: 'P-384', hash: 'SHA-384' };
 
 interface MtlsState {
   cn?: string;

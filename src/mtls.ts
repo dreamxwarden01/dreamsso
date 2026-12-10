@@ -11,11 +11,11 @@ x509.cryptoProvider.set(webcrypto as Crypto);
 // enforcement live entirely at the edge (certs are stripped before origins),
 // so there is no verification side here.
 //
-// The private key is generated locally (ECDSA P-256 — faster and smaller than
-// RSA, and Cloudflare issues ECC client certs) and never leaves; @peculiar/x509
-// builds the PKCS#10 CSR (Node has no native CSR API, and node-forge can't do
-// EC). The issued certificate is validated with Node's X509Certificate: it must
-// not be expired and its public key must match the key the CSR was made from.
+// New private keys use ECDSA P-384 and stay local; CSRs are signed with SHA-384.
+// The leaf key algorithm is independent of the issuing CA's signing algorithm.
+// @peculiar/x509 builds the PKCS#10 CSR (Node has no native CSR API, and
+// node-forge can't do EC). Node's X509Certificate validates the issued cert:
+// it must not be expired and its public key must match the CSR's private key.
 // The key is stored sealed (settings secretbox); the cert is public (plain
 // setting).
 
@@ -30,7 +30,7 @@ const K = {
 
 const randomCn = () => 'dreamsso-' + randomBytes(9).toString('base64url').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
 
-const EC_ALG = { name: 'ECDSA', namedCurve: 'P-256', hash: 'SHA-256' } as const;
+const EC_ALG = { name: 'ECDSA', namedCurve: 'P-384', hash: 'SHA-384' } as const;
 
 async function genKeyAndCsr(cn: string) {
   const keys = (await webcrypto.subtle.generateKey(EC_ALG, true, ['sign', 'verify'])) as CryptoKeyPair;

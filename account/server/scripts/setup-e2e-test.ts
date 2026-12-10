@@ -196,7 +196,7 @@ try {
   const csrRes = await req('POST', '/setup/mtls/start', { cn: 'portal-e2e' });
   check('CSR generated, CN preserved', csrRes.status === 200 && csrRes.json.cn === 'portal-e2e' && csrRes.json.csr.includes('BEGIN CERTIFICATE REQUEST'));
   const csrKey = new x509.Pkcs10CertificateRequest(csrRes.json.csr).publicKey.algorithm;
-  check('  key is ECDSA P-256 (ECC, as Cloudflare issues)', JSON.stringify(csrKey).includes('P-256'));
+  check('  key is ECDSA P-384', JSON.stringify(csrKey).includes('P-384'));
   check('  status now shows a pending key', (await req('GET', '/setup/mtls')).json.pending === true);
   check('  the private key never left the server', !JSON.stringify(csrRes.json).includes('PRIVATE KEY'));
 

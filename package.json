@@ -21,7 +21,8 @@
     "test:auth-security": "node --import tsx --test tests/sso-auth-boundary.test.ts tests/code-redemption.test.ts tests/account-security.test.ts tests/account-security-callback.test.ts tests/account-logout-receiver.test.ts tests/account-assertion-issuer.test.ts tests/auth-client-assertion.test.ts tests/auth-client-assertion-routes.test.ts tests/auth-bearer-liveness.test.ts tests/auth-manual-assertions.test.ts tests/current-session-context.test.ts tests/login-flow-routes.test.ts tests/rate-response.test.ts",
     "test:invitations": "node --import tsx --test tests/email-templates.test.ts tests/registration-handoff.test.ts tests/identity-conflicts.test.ts tests/email-operation-client.test.ts tests/registration-recipient.test.ts tests/turnstile-lifecycle.test.ts tests/registration-turnstile-gate.test.ts tests/email-delivery.test.ts tests/public-invitation.test.ts tests/registration-privacy.test.ts tests/invitation-transport.test.ts account/client/src/pages/org/invitations/*.test.js tests/mail-reservation-cleanup.test.ts",
     "test:apps": "node --import tsx --test tests/app-icon-image.test.ts tests/app-icon-fetch.test.ts tests/app-icon-transport.test.ts account/server/scripts/apps-test.ts account/client/src/components/apps/appDirectory.test.js",
-    "test:apps:db": "node tests/run-app-icons-db.mjs"
+    "test:apps:db": "node tests/run-app-icons-db.mjs",
+    "test:mtls": "node --import tsx --test tests/mtls-generation.test.ts && node --import tsx account/server/scripts/mtls-test.ts"
   },
   "dependencies": {
     "@peculiar/x509": "^2.0.0",
