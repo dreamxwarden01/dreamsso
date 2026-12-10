@@ -3,25 +3,21 @@ name: build images
 # Build the SSO and account-portal (BFF) images and push them to GHCR on every push
 # to main. amd64 only (prod is x86 — the ubuntu runner builds it natively).
 # CI publishes images; the deployment updater runs separately from this workflow.
+# Manual builds publish unique candidate tags only, including on main.
 on:
   push:
     branches: [main]
-    paths:
-      - 'src/**'
-      - 'admin-ui/**'
-      - 'account/**'
-      - 'db/**'
-      - 'tests/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - 'tsconfig.json'
-      - 'Dockerfile'
-      - '.github/workflows/build.yml'
+    # Every main commit needs a successor build: even docs-only pushes invalidate
+    # an older run's current-head promotion check.
   workflow_dispatch: {}
 
 permissions:
   contents: read
-  packages: write
+
+# Serialize main pushes through promotion. Manual candidates cannot displace them.
+concurrency:
+  group: build-images-${{ github.repository }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   verify-role-events:
@@ -37,6 +33,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm ci --prefix account/client --ignore-scripts
       - run: npm run typecheck
+      - run: node --test tests/image-release-policy.test.mjs
       - run: npm run test:events
       - run: npm run test:invitations
       - run: npm run test:auth-security
@@ -64,6 +61,9 @@ jobs:
   build:
     needs: verify-role-events
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         include:
@@ -77,6 +77,13 @@ jobs:
             dockerfile: account/Dockerfile
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Select unique candidate tag
+        id: image
+        run: bash scripts/image-release-policy.sh tag
 
       - uses: docker/setup-buildx-action@v3
 
@@ -88,14 +95,30 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build & push ${{ matrix.name }}
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ matrix.image }}:latest
-            ${{ matrix.image }}:${{ github.sha }}
+          tags: ${{ matrix.image }}:${{ steps.image.outputs.tag }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      - name: Record candidate image
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_TAG: ${{ steps.image.outputs.tag }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          printf 'Candidate: `%s:%s`\n\nDigest: `%s@%s`\n' \
+            "$IMAGE_NAME" "$IMAGE_TAG" "$IMAGE_NAME" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote current main push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: bash scripts/image-release-policy.sh promote

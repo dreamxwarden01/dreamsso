@@ -65,6 +65,12 @@ for binary uploads. When no public URL is set, the registered redirect URI suppl
 
 ## Tests
 
+Image publication runs on main pushes or an explicit manual build. Every build
+uses a unique `sha-<commit>-<run>-<attempt>` candidate tag. Manual builds never
+update `latest`, including when main is selected. Main pushes are serialized and
+promote their built digest only while their commit is still the current main
+head. A feature-branch push does not publish images.
+
 ```bash
 npm run typecheck
 npm run test:events              # Synthetic role/event and HTTP regressions
