@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '26.14.0'
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm ci --prefix account/client --ignore-scripts
@@ -50,8 +50,15 @@ jobs:
       - run: npm run test:jwks
       - run: npm run test:mtls
       - run: npm run test:keys
+      - run: node --import tsx --test tests/account-private-setup-gate.test.ts
       - run: npm run test:keys:linux
       - run: npm run test:events:db
+        env:
+          DREAMSSO_TEST_DOCKER_CONTEXT: default
+      - run: npm run test:events:v2:db
+        env:
+          DREAMSSO_TEST_DOCKER_CONTEXT: default
+      - run: npm run test:account-events:db
         env:
           DREAMSSO_TEST_DOCKER_CONTEXT: default
   build:

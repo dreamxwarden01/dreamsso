@@ -8,6 +8,7 @@ import {
 import { pool } from './db.js';
 import { config } from './config.js';
 import {SigningKeyRotation,SigningKeyStateError,type SigningKeyStatus} from './signingKeyRotation.js';
+import {publicSigningJwk} from './publicJwkPolicy.js';
 
 const ALG = 'EdDSA';
 
@@ -26,7 +27,7 @@ function decrypt(buf: Buffer): string {
   return Buffer.concat([d.update(buf.subarray(28)), d.final()]).toString('utf8');
 }
 
-let cached: { kid: string; privateKey: CryptoKey; publicJwk: Record<string, unknown> } | null = null;
+let cached: { kid: string; privateKey: CryptoKey; publicJwk: JWK } | null = null;
 
 async function generateMaterial() {
   const {publicKey,privateKey}=await generateKeyPair(ALG,{crv:'Ed25519',extractable:true});
@@ -37,12 +38,6 @@ async function generateMaterial() {
   await jwtVerify(proof,publicKey,{algorithms:[ALG]});
   publicSigningJwk(publicJwk);
   return{kid,alg:ALG,publicJwk,privateKeyEnc:encrypt(await exportPKCS8(privateKey))};
-}
-function publicSigningJwk(value:Record<string,unknown>):JWK {
-  if(value.kty!=='OKP'||value.crv!=='Ed25519'||typeof value.x!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(value.x)
-    ||typeof value.kid!=='string'||!/^[A-Za-z0-9_-]{1,200}$/.test(value.kid)||(value.alg!==undefined&&value.alg!=='EdDSA')
-    ||['d','p','q','dp','dq','qi','k'].some(name=>name in value))throw new SigningKeyStateError();
-  return{kty:'OKP',crv:'Ed25519',x:value.x,kid:value.kid,alg:'EdDSA',use:'sig'};
 }
 const rotation=new SigningKeyRotation(pool,generateMaterial,()=>invalidateJwksCache());
 
@@ -57,7 +52,7 @@ export async function getSigningKey() {
     const privateKey=(await importPKCS8(decrypt(row.private_key_enc),ALG)) as CryptoKey;
     const proof=await new SignJWT({purpose:'signer-pair-check'}).setProtectedHeader({alg:ALG,kid:row.kid}).sign(privateKey);
     await jwtVerify(proof,await importJWK(publicJwk,ALG),{algorithms:[ALG]});
-    const selected={kid:row.kid,privateKey,publicJwk:row.public_jwk};cached=selected;return selected;
+    const selected={kid:row.kid,privateKey,publicJwk};cached=selected;return selected;
   }catch{throw new SigningKeyStateError();}
 }
 

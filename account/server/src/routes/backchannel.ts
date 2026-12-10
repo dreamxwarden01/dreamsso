@@ -1,8 +1,12 @@
 import { Router } from 'express';
-import { jwtVerify, createRemoteJWKSet } from 'jose';
+import { jwtVerify } from 'jose';
+import { createSsoPublicJwks } from '../sso-public-jwks.js';
 import { config } from '../config.js';
 import { redis } from '../redis.js';
 import { revokeBySsoSid } from '../session.js';
+import {verifyEventsV2,type RejectCode,type EventBinding} from '../backchannel-v2.js';
+import {processLogoutV2,LogoutV2Error,ACCOUNT_V2_NOOP_TYPES} from '../logout-v2.js';
+import {signEventReceipt} from '../oidc.js';
 
 // Generic back-channel event receiver (SSO -> this RP): POST /backchannel/events
 // with a signed envelope {iss=SSO, aud=our client_id, iat, jti, events:[{id,
@@ -11,8 +15,8 @@ import { revokeBySsoSid } from '../session.js';
 // unknown types are ACKED so the SSO can add types without wedging us.
 export const backchannelRouter = Router();
 
-let _jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
-const jwks = () => (_jwks ??= createRemoteJWKSet(new URL(config.internal + '/jwks')));
+let _jwks: ReturnType<typeof createSsoPublicJwks> | undefined;
+const jwks = () => (_jwks ??= createSsoPublicJwks(new URL(config.internal + '/jwks')));
 
 const SEEN_TTL = 7 * 24 * 3600;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -24,11 +28,32 @@ backchannelRouter.post('/backchannel/events', async (req, res) => {
     res.status(400).json({ error: 'missing_event_token' });
     return;
   }
+  if(config.backchannelProtocol===2){
+    if(!req.is('application/x-www-form-urlencoded')||Object.keys(req.body??{}).length!==1)return res.status(415).json({error:'invalid_event_form'});
+    let request:EventBinding;
+    try{request=await verifyEventsV2(token,jwks(),{issuer:config.issuer,audience:config.clientId});}
+    catch{return res.status(503).json({error:'events_unavailable'});}
+    const reply=async(result:'completed'|'rejected',code?:RejectCode)=>{
+      try{return res.status(200).json({receipt_token:await signEventReceipt(request,result,code)});}
+      catch{return res.status(503).json({error:'events_unavailable'});}
+    };
+    if(request.events.some(event=>event.type!=='logout'&&!ACCOUNT_V2_NOOP_TYPES.includes(event.type)))return reply('rejected','unsupported_event');
+    if(request.events.some(event=>event.type==='logout'&&(typeof event.payload.sid!=='string'||!UUID.test(event.payload.sid)
+      ||typeof event.payload.sub!=='string'||!UUID.test(event.payload.sub))))return reply('rejected','invalid_event');
+    try{await processLogoutV2(request.events,request.issuer,request.time.exp,config.redisUrl);}
+    catch(error){
+      if(error instanceof LogoutV2Error&&error.code==='event_conflict')return reply('rejected','event_conflict');
+      return res.status(503).json({error:'events_unavailable'});
+    }
+    return reply('completed');
+  }
   let payload;
   try {
     ({ payload } = await jwtVerify(token, jwks(), {
       issuer: config.issuer,
       audience: config.clientId,
+      algorithms: ['EdDSA'],
+      typ: 'events+jwt',
       clockTolerance: 10,
       maxTokenAge: '5 minutes',
     }));

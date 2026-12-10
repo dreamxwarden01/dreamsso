@@ -14,7 +14,7 @@ import { countAuthenticators } from '../mfa.js';
 import { countPasskeys } from '../webauthn.js';
 import { getJwks, rotateSigningKey, getSigningKey, getSigningKeyStatus } from '../keys.js';
 import {readClientKeyStatus} from '../clientKeyStatus.js';
-import { verifyJwksUri } from '../clientKeys.js';
+import { verifyJwksUri, publicKeySet } from '../clientKeys.js';
 import { SignJWT } from 'jose';
 import { s2sFetch } from '../s2sFetch.js';
 import * as mtls from '../mtls.js';
@@ -284,6 +284,9 @@ function validateClientInput(body: Record<string, unknown>): { errors: Record<st
   const jwks = body.jwks as { keys?: unknown[] } | null | undefined;
   if (jwks != null && !(typeof jwks === 'object' && Array.isArray(jwks.keys) && jwks.keys.length > 0)) {
     errors.jwks = 'JWKS object with a non-empty keys array, or null';
+  } else if(jwks != null) {
+    try { publicKeySet(jwks); }
+    catch { errors.jwks = 'JWKS must contain only public keys.'; }
   }
   v.jwks = (jwks as { keys: unknown[] }) ?? null;
   if (!v.jwks_uri && !v.jwks && !errors.jwks_uri && !errors.jwks) {

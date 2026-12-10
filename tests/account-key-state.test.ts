@@ -4,6 +4,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import express from 'express';
+import type {AddressInfo} from 'node:net';
+import vm from 'node:vm';
+import ts from 'typescript';
+import {createAccountJwksRouter} from '../account/server/src/routes/jwks.js';
 import {applyClientKeyOperationLocked,getClientPublicJwks,selectClientSigningKey,ClientKeyStateError,
   CLIENT_KEY_PROPAGATION_MS,CLIENT_KEY_RETENTION_MS} from '../account/server/src/client-key-state.js';
 
@@ -40,6 +45,33 @@ test('account rotation publishes first, arms after persistence, and keeps curren
     assert.equal((await getClientPublicJwks(f.file,()=>clock+CLIENT_KEY_RETENTION_MS)).keys.length,1);
     assert.equal(fs.statSync(f.file).mode&0o777,0o600);
   }finally{f.close();}
+});
+
+test('Account server route uses the validated projection and expires retired keys without another rotation',async()=>{
+  const f=fixture();let server:ReturnType<ReturnType<typeof express>['listen']>|undefined;
+  try{
+    const past=Date.now()-2*CLIENT_KEY_RETENTION_MS;
+    const staged=applyClientKeyOperationLocked(f.file,'schedule',()=>past);
+    applyClientKeyOperationLocked(f.file,'reconcile',()=>Date.parse(staged.rotation!.activate_after!));
+    const raw=JSON.parse(fs.readFileSync(f.file,'utf8'));
+    assert.equal(raw.keys.length,2,'fixture keeps the expired retired key in durable history');
+    const expected=await getClientPublicJwks(f.file);assert.deepEqual(expected.keys.map(key=>key.kid),[staged.rotation!.kid]);
+    // Compile the production server's actual reader argument. If wiring changes
+    // to direct file reading, this fixture must stop accepting that substitution.
+    const text=fs.readFileSync(new URL('../account/server/src/server.ts',import.meta.url),'utf8');
+    const source=ts.createSourceFile('server.ts',text,ts.ScriptTarget.Latest,true);const readers:ts.Expression[]=[];
+    const visit=(node:ts.Node)=>{if(ts.isCallExpression(node)&&ts.isIdentifier(node.expression)&&node.expression.text==='createAccountJwksRouter')readers.push(node.arguments[0]);ts.forEachChild(node,visit);};
+    visit(source);assert.equal(readers.length,1);
+    const output=ts.transpileModule('globalThis.reader='+readers[0].getText(source)+';',
+      {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+    const scope:Record<string,any>={publicClientJwks:()=>getClientPublicJwks(f.file)};vm.runInNewContext(output,scope);
+    const app=express();app.use(createAccountJwksRouter(scope.reader,(_req,_res,next)=>next()));server=app.listen(0,'127.0.0.1');
+    await new Promise<void>(resolve=>server!.once('listening',resolve));
+    const url=`http://127.0.0.1:${(server.address() as AddressInfo).port}/.well-known/jwks.json`;
+    const result=await fetch(url);assert.equal(result.status,200);assert.deepEqual(await result.json(),expected);
+    assert.equal(JSON.parse(fs.readFileSync(f.file,'utf8')).keys.length,2,'serving public keys does not rewrite history');
+    fs.chmodSync(f.file,0o644);const invalid=await fetch(url);assert.equal(invalid.status,500);assert.equal(invalid.headers.get('cache-control'),'no-store');
+  }finally{if(server){server.closeAllConnections();await new Promise<void>(resolve=>server!.close(()=>resolve()));}f.close();}
 });
 test('interruption after public-key commit recovers the same unarmed key with a fresh full waiting window',async()=>{
   const f=fixture(),base=Date.now();

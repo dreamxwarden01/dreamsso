@@ -6,15 +6,16 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRemoteJWKSet } from 'jose';
+import { createSsoPublicJwks } from './sso-public-jwks.js';
 import {createClientKeyRouter} from './routes/client-key.js';
-import { config } from './config.js';
+import { config, isConfigured, isSetupSealed } from './config.js';
 import { redis } from './redis.js';
 import {rotateClientKey,clientKeyStatus,publicClientJwks} from './oidc.js';
 import { authRouter } from './routes/auth.js';
 import { apiRouter, requireSession } from './routes/api.js';
 import { createAccountAppsRouter } from './routes/apps.js';
 import { backchannelRouter } from './routes/backchannel.js';
+import {checkLogoutV2Readiness} from './logout-v2.js';
 import { resetRouter } from './routes/reset.js';
 import {createAccountJwksRouter} from './routes/jwks.js';
 import { registerRouter } from './routes/register.js';
@@ -46,6 +47,12 @@ app.use((_req, res, next) => {
   next();
 });
 app.use(cookieParser());
+// A declared but incomplete private deployment is sealed, not first-run and not
+// service-ready. Gate before parsers and all endpoints, including public JWKS.
+app.use((req,res,next)=>{
+  if(isSetupSealed()&&!isConfigured())return setupGate(req,res,next);
+  next();
+});
 // Baseline headers + a SPA-friendly CSP. HSTS is owned at the edge (like the SSO).
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -73,6 +80,10 @@ app.use(createAccountJwksRouter(async()=>JSON.stringify(await publicClientJwks()
 app.use(express.json({
   verify: (req, _res, buf) => { (req as express.Request & { rawBody?: Buffer }).rawBody = buf; },
 }));
+const eventBody=express.urlencoded({extended:false,limit:263168,parameterLimit:1,inflate:false});
+app.use('/backchannel/events',(req,res,next)=>eventBody(req,res,error=>{
+ if(error){res.status(error.status===413?413:400).set('Cache-Control','no-store').json({error:'invalid_event_form'});return;}next();
+}));
 app.use(express.urlencoded({ extended: false }));
 
 // The remaining routes use the same first-run gate as JWKS above: until configured,
@@ -88,8 +99,8 @@ app.use(setupRouter);
 // against ITS keys (same trust as the back-channel), jti replay-guarded.
 // Built on first use: config.internal is empty until the wizard runs, and
 // `new URL('' + '/jwks')` would throw at import.
-let _ssoJwks: ReturnType<typeof createRemoteJWKSet> | undefined;
-const ssoJwks = () => (_ssoJwks ??= createRemoteJWKSet(new URL(config.internal + '/jwks')));
+let _ssoJwks: ReturnType<typeof createSsoPublicJwks> | undefined;
+const ssoJwks = () => (_ssoJwks ??= createSsoPublicJwks(new URL(config.internal + '/jwks')));
 app.use(createClientKeyRouter({
   issuer:()=>config.issuer,audience:()=>config.clientId,
   verificationKey:(header,token)=>ssoJwks()(header,token),
@@ -98,12 +109,28 @@ app.use(createClientKeyRouter({
 }));
 
 app.get('/healthz', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if(isSetupSealed()&&(!config.issuer.trim()||!config.redirectUri.trim())){
+    res.status(503).json({status:'degraded',error:'configuration_unavailable',key_source:'private_store',
+      backchannel_protocol:config.backchannelProtocol,...(config.backchannelProtocol===2?{backchannel_ready:false}:{})});return;
+  }
+  let keyReady=false;
   try {
+    if(config.clientPrivateStoreFile!==undefined){
+      await publicClientJwks();keyReady=true;
+    }
     await redis.ping();
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ status: 'ok', client: config.clientId, issuer: config.issuer });
+    if(config.backchannelProtocol===2)await checkLogoutV2Readiness(config.redisUrl);
+    res.json({ status: 'ok', client: config.clientId, issuer: config.issuer, backchannel_protocol:config.backchannelProtocol,
+      ...(config.backchannelProtocol===2?{backchannel_ready:true}:{}),
+      ...(config.clientPrivateStoreFile===undefined?{}:{key_source:'private_store',key_ready:true}) });
   } catch (err) {
-    res.status(503).json({ status: 'degraded', error: (err as Error).message });
+    res.status(503).json(config.clientPrivateStoreFile!==undefined
+      ?{status:'degraded',error:keyReady?'service_unavailable':'key_storage_unavailable',key_source:'private_store',key_ready:keyReady,
+        backchannel_protocol:config.backchannelProtocol,...(config.backchannelProtocol===2?{backchannel_ready:false}:{})}
+      :config.backchannelProtocol===2
+      ?{status:'degraded',error:'backchannel_unavailable',backchannel_protocol:2,backchannel_ready:false}
+      :{ status: 'degraded', error: (err as Error).message });
   }
 });
 
@@ -169,7 +196,7 @@ function main(): void {
   // First-run: boot in setup mode. The gate answers everything with a neutral 503
   // except the token-locked wizard, which writes .env + the client key and flips
   // the latch in-process (no restart).
-  if (!isSetupComplete()) {
+  if (!isSetupComplete()&&!isSetupSealed()) {
     const token = ensureSetupToken();
     lifecycle.listen(()=>app.listen(config.port, () => {
       console.log(`account portal — FIRST-RUN SETUP on :${config.port}`);

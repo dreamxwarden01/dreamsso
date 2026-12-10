@@ -7,7 +7,7 @@
 # ---- build the admin console SPA (admin-ui/dist) ----
 # admin-ui bundles ../../../src/clientNormalize.ts (shared with the server), so the
 # build needs the repo's src/ present at the sibling path — mirror the repo layout.
-FROM node:22-bookworm-slim AS admin
+FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS admin
 WORKDIR /app
 COPY admin-ui/package*.json ./admin-ui/
 RUN cd admin-ui && npm ci
@@ -18,7 +18,7 @@ COPY account/client/public/brand ./account/client/public/brand
 RUN cd admin-ui && npm run build
 
 # ---- compile the server (src -> dist) ----
-FROM node:22-bookworm-slim AS server
+FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS server
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
@@ -28,7 +28,7 @@ COPY src/ ./src/
 RUN npm run build
 
 # ---- production dependencies only ----
-FROM node:22-bookworm-slim AS deps
+FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS deps
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
@@ -36,7 +36,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 
 # ---- runtime ----
-FROM node:22-bookworm-slim AS runtime
+FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS runtime
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000 \

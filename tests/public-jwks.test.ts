@@ -8,7 +8,7 @@ import {createJwksRouter} from '../src/routes/jwks.js';
 import {createAccountJwksRouter} from '../account/server/src/routes/jwks.js';
 
 const publicKey=(kid:string)=>({kty:'OKP',crv:'Ed25519',x:'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',kid,alg:'EdDSA',use:'sig'});
-const privateKey=(kid:string)=>({...publicKey(kid),d:'synthetic-private',p:'synthetic-p',q:'synthetic-q',dp:'synthetic-dp',dq:'synthetic-dq',qi:'synthetic-qi',k:'synthetic-k'});
+const privateKey=(kid:string)=>({...publicKey(kid),d:'synthetic-private',p:'synthetic-p',q:'synthetic-q',dp:'synthetic-dp',dq:'synthetic-dq',qi:'synthetic-qi',k:'synthetic-k',oth:[{r:'synthetic-other'}],priv:'synthetic-pq-private',unknownPrivate:'synthetic-unknown-private'});
 for(const component of ['sso','account'] as const){
   test(component+' public JWKS is GET-only, cacheable on success and never cacheable on failure',async()=>{
     let calls=0,blocked=false,failure=false,invalidProjection=false;
@@ -59,3 +59,27 @@ for(const component of ['sso','account'] as const){
     }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
   });
 }
+
+test('Account public endpoint recognizes legacy containers but never publishes a new private container',async()=>{
+  let input:unknown={keys:[privateKey('current'),privateKey('next')]};
+  const app=express();app.use(createAccountJwksRouter(()=>JSON.stringify(input),(_req,_res,next)=>next()));
+  const server=app.listen(0,'127.0.0.1');await new Promise<void>(r=>server.once('listening',r));
+  const url=`http://127.0.0.1:${(server.address() as AddressInfo).port}/.well-known/jwks.json`;
+  try{
+    for(const good of [privateKey('single'),{keys:[privateKey('current'),privateKey('retired')],rotated_at:'2026-01-01T00:00:00Z'},
+      {version:2,keys:[privateKey('current'),publicKey('pending')],current:privateKey('current'),pending:{key:privateKey('pending')}}]){
+      input=good;const res=await fetch(url),body=await res.text();assert.equal(res.status,200);
+      assert.doesNotMatch(body,/synthetic|"d"|"priv"|"current"\s*:/);
+      const keys=JSON.parse(body).keys;assert.deepEqual(keys.map((key:Record<string,unknown>)=>Object.keys(key).sort()),keys.map(()=>['alg','crv','kid','kty','use','x']));
+    }
+    for(const invalid of [null,[],{},'private-container',{version:3,keys:[privateKey('current')]},{version:2,...privateKey('single')},
+      {format:'pq-private',priv:'synthetic-pq-private'}, {keys:null},{keys:[]},{keys:[null]},
+      {keys:[publicKey('same'),publicKey('same')]},{keys:[{...publicKey('bad'),alg:'HS256'}]},
+      {keys:[{...publicKey('bad'),use:'enc'}]},{keys:[{...publicKey('bad'),kty:'AKP',alg:'ML-DSA-65',priv:'synthetic-private'}]},
+      {keys:[{...publicKey('bad'),x:'short'}]},{keys:[{...publicKey('bad'),kid:'bad\nname'}]},
+      {keys:Array.from({length:515},(_,i)=>publicKey('key-'+i))},{keys:[publicKey('large')],padding:'x'.repeat(262144)}]){
+      input=invalid;const res=await fetch(url);assert.equal(res.status,500,JSON.stringify(invalid).slice(0,100));
+      assert.equal(res.headers.get('cache-control'),'no-store');assert.deepEqual(await res.json(),{error:'keys_unavailable'});
+    }
+  }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
+});

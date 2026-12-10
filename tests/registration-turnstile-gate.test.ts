@@ -55,7 +55,7 @@ const responseRecorder=()=>({statusCode:200,body:undefined as unknown,
  status(code:number){this.statusCode=code;return this;},json(body:unknown){this.body=JSON.parse(JSON.stringify(body));return this;}});
 
 test('actual Worker and BFF gate chain consumes one human proof before registration validation',async t=>{
- const pair=await generateKeyPair('EdDSA'),privateJwk=await exportJWK(pair.privateKey),publicJwk=await exportJWK(pair.publicKey);
+ const pair=await generateKeyPair('EdDSA',{extractable:true}),privateJwk=await exportJWK(pair.privateKey),publicJwk=await exportJWK(pair.publicKey);
  privateJwk.kid=publicJwk.kid='generated-test-gate-key';
  const worker=loadWorker(),gate=loadGate(publicJwk),originalFetch=globalThis.fetch;
  const env={TURNSTILE_SECRET_KEY:SECRET,GATE_SIGNING_KEY:JSON.stringify(privateJwk)};

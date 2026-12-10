@@ -6,27 +6,30 @@ import {
   SignJWT,
   jwtVerify,
   importJWK,
-  createRemoteJWKSet,
   type JWTPayload,
 } from 'jose';
 import { config } from './config.js';
 import { s2sFetch } from './s2sFetch.js';
-import {selectClientSigningKey,getClientKeyStatus,getClientPublicJwks,scheduleClientKeyRotation} from './client-key-state.js';
+import { createSsoPublicJwks } from './sso-public-jwks.js';
+import {selectClientSigningKey,getClientKeyStatus,getClientPublicJwks,scheduleClientKeyRotation} from './client-key-store.js';
 
 // Each selection reads the durable current identity; only its imported key caches.
 let cachedSigner:{kid:string;key:Awaited<ReturnType<typeof importJWK>>}|undefined;
 async function clientKey() {
-  const selected=await selectClientSigningKey(config.clientKeyFile);
+  const selected=await selectClientSigningKey(config.clientKeyFile,config.clientPrivateStoreFile);
+  // The separate store already returns a freshly validated imported key. Its
+  // kid is metadata, not a cache identity; never substitute a previous key.
+  if('key' in selected)return{kid:selected.kid,key:selected.key};
   if(cachedSigner?.kid===selected.kid)return cachedSigner;
   const result={kid:selected.kid,key:await importJWK(selected.jwk,'EdDSA')};cachedSigner=result;return result;
 }
-export const rotateClientKey=()=>scheduleClientKeyRotation(config.clientKeyFile);
-export const clientKeyStatus=()=>getClientKeyStatus(config.clientKeyFile);
-export const publicClientJwks=()=>getClientPublicJwks(config.clientKeyFile);
+export const rotateClientKey=()=>scheduleClientKeyRotation(config.clientKeyFile,config.clientPrivateStoreFile);
+export const clientKeyStatus=()=>getClientKeyStatus(config.clientKeyFile,config.clientPrivateStoreFile);
+export const publicClientJwks=()=>getClientPublicJwks(config.clientKeyFile,config.clientPrivateStoreFile);
 
-let _jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
+let _jwks: ReturnType<typeof createSsoPublicJwks> | undefined;
 function jwks() {
-  return (_jwks ??= createRemoteJWKSet(new URL(config.internal + '/jwks')));
+  return (_jwks ??= createSsoPublicJwks(new URL(config.internal + '/jwks')));
 }
 
 export interface Flow {
@@ -121,9 +124,12 @@ export async function exchangeCode(code: string, verifier: string): Promise<Toke
 
 // Verify the id_token signature + iss/aud, and bind the nonce.
 export async function verifyIdToken(idToken: string, expectedNonce: string): Promise<JWTPayload> {
+  if (typeof expectedNonce !== 'string' || !expectedNonce) throw new Error('nonce_mismatch');
   const { payload } = await jwtVerify(idToken, jwks(), {
     issuer: config.issuer,
     audience: config.clientId,
+    algorithms: ['EdDSA'],
+    typ: 'JWT',
   });
   if (payload.nonce !== expectedNonce) throw new Error('nonce_mismatch');
   return payload;
@@ -136,15 +142,19 @@ export async function userinfo(accessToken: string): Promise<Record<string, unkn
   return r.ok ? ((await r.json()) as Record<string, unknown>) : null;
 }
 
-// RP-initiated logout (SSO discovery: end_session_endpoint = /logout). The SSO
-// route lands with its session/logout milestone; until then the BFF logs out
-// locally and this URL is unused.
-export function endSessionUrl(idTokenHint?: string): string {
+// The owned DreamSSO issuer resolves logout from its browser session cookie.
+// It does not consume id_token_hint; do not put complete tokens into URLs.
+export function endSessionUrl(): string {
   const u = new URL(config.issuer + '/logout');
   u.search = new URLSearchParams({
     post_logout_redirect_uri: config.postLogoutRedirect,
     client_id: config.clientId,
-    ...(idTokenHint ? { id_token_hint: idTokenHint } : {}),
   }).toString();
   return u.toString();
+}
+
+// Called only after an authenticated event request and completed store effects.
+export async function signEventReceipt(request:import('./backchannel-v2.js').EventBinding,result:'completed'|'rejected',code?:import('./backchannel-v2.js').RejectCode):Promise<string>{
+ const {signReceiptV2}=await import('./backchannel-v2.js');const {kid,key}=await clientKey();
+ return signReceiptV2(request,{issuer:config.clientId,kid,key},result,code);
 }

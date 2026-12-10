@@ -7,7 +7,7 @@ import { BRAND_HEAD } from '../branding.js';
 import { Router, type Request } from 'express';
 import * as oidc from '../oidc.js';
 import { config } from '../config.js';
-import { createSession, destroySession, getSession } from '../session.js';
+import { createSession, destroySession } from '../session.js';
 
 export const authRouter = Router();
 
@@ -94,9 +94,8 @@ authRouter.get('/auth/callback', async (req, res) => {
   try {
     const tok = await oidc.exchangeCode(String(req.query.code), flow.verifier!);
     const claims = await oidc.verifyIdToken(tok.id_token, flow.nonce!);
-    // userinfo carries the freshest profile (the id_token may omit some claims).
-    const info = await oidc.userinfo(tok.access_token);
-    const merged = { ...claims, ...(info ?? {}) };
+    // Our DreamSSO issuer includes the requested profile/email fields in this
+    // verified token. Do not overlay them with an unsigned userinfo response.
 
     const now = Math.floor(Date.now() / 1000);
     // createSession atomically rotates the prior BFF session and its SID index.
@@ -117,9 +116,8 @@ authRouter.get('/auth/callback', async (req, res) => {
     const sid = await createSession({
       sub: String(claims.sub),
       ssoSid,
-      claims: merged,
+      claims,
       accessToken: tok.access_token,
-      idToken: tok.id_token,
       accessExpiresAt: now + (tok.expires_in ?? 900),
       amr: Array.isArray(claims.amr) ? (claims.amr as string[]) : [],
       acr: typeof claims.acr === 'string' ? claims.acr : undefined,
@@ -150,12 +148,11 @@ authRouter.get('/auth/error', (req, res) => {
 // apps), landing on the SSO's "signed out" page. The SPA navigates here directly.
 authRouter.get('/auth/logout', async (req, res) => {
   const sid = req.cookies[SESSION_COOKIE];
-  const sess = await getSession(sid);
   try {
     await destroySession(sid);
   } catch (e) {
     console.error('logout destroySession:', (e as Error).message);
   }
   res.clearCookie(SESSION_COOKIE, { path: '/' });
-  res.redirect(oidc.endSessionUrl(sess?.idToken));
+  res.redirect(oidc.endSessionUrl());
 });

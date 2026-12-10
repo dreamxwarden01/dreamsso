@@ -8,9 +8,8 @@ import { config } from './config.js';
 export interface SessionData {
   sub: string;
   ssoSid?: string; // the SSO master session id (id_token `sid`) — for rotate + back-channel logout
-  claims: Record<string, unknown>; // merged id_token + userinfo claims
+  claims: Record<string, unknown>; // verified ID token claims; profile edits update presentation fields
   accessToken: string;
-  idToken: string;
   accessExpiresAt: number; // epoch seconds — when the access token expires
   amr: string[];
   acr?: string;

@@ -55,6 +55,106 @@ pre-registered). Cookies are non-secure here (plain http) — handled automatica
 - `server/src/routes/api.ts` — `/api/me`, `PATCH /api/profile` (proxied to the SSO `/account/profile`).
 - `client/` — React SPA. IA: Profile / Security / Devices / Organization (admin).
 
+## Optional separate signing-key storage
+
+`OIDC_CLIENT_PRIVATE_STORE_FILE` opts into an already provisioned binary store.
+Leave it unset to retain the existing `OIDC_CLIENT_KEY_FILE` behavior. Keep that
+legacy variable and its file unchanged. An empty, missing, malformed or unreadable
+configured private store fails closed; it never falls back to the legacy file or
+generates/imports a replacement. The setup wizard only validates an existing
+private store when this option is set. Declaring this option seals the first-run
+wizard even if the path is empty or broken; it does not make the service ready.
+Until the issuer, redirect URI and selected source are present, every non-health
+route returns the neutral 503 and setup/mTLS setup stays closed. Health distinguishes
+missing configuration from a key-storage fault. Repair the managed configuration
+rather than reopening setup. Validation precedes environment/configuration/Redis changes.
+
+The new path must be absolute and live in a separate directory outside the legacy
+directory tree. Use a separate mount, such as the optional
+`compose.private-keys.example.yml` fragment. Provision the directory explicitly
+with mode `0700` and service ownership; the file and persistent rotation lock use
+`0600`. A directory mount is required so atomic replacement remains possible.
+The image does not create a writable `/private-keys` directory without that mount.
+The new mount is not part of the default image volume declaration or the legacy
+image configuration. The fragment also exposes the existing legacy key read-only
+and refuses to create a missing host path. Adapt its legacy target only if the
+existing `OIDC_CLIENT_KEY_FILE` differs from the image default.
+
+Explicit provisioning binds the new store to the legacy absolute path, key ID
+and public-key thumbprint, and requires the same initial Ed25519 identity.
+The caller must supply that expected legacy path and initial generation `0`,
+with no pending operation, supplied retirement history or rotation time in any
+ring. The provisioner derives currently trusted retired **public** keys only from
+validated, stable legacy retirement timestamps; it does not renew their deadlines
+or accept future-dated retirement metadata.
+`client_key_legacy_rotation_pending` requires completing the existing legacy
+operation first. `client_key_legacy_overlap_unstable` requires establishing and
+reviewing a dated legacy rotation window; undated old overlap is never assigned
+a new deadline by the private-store provisioner.
+Every operational read validates that reference; missing, replaced or mismatched
+legacy state fails closed. Later new-store rotations retain the original binding
+and do not modify the legacy file. A legacy-image rollback uses only that original
+identity, so it is allowed only within the approved legacy-profile window. It is
+not an acceptable rollback after future PQ enforcement. Do not remove the
+read-only legacy mount protection merely to make a rollback boot.
+Legacy status/rotation operations may be unavailable under that read-only file
+mount even while legacy signing and public-key reads remain usable.
+
+Provisioning and replacement require Linux `flock` on one host and a local
+filesystem. An identical provisioning retry may confirm existing canonical bytes;
+it cannot overwrite an active or different store. Recovery of an interrupted first
+publication only removes its matching owned temporary link under the same lock.
+Foreign hardlinks and symlinks are not recovery candidates.
+Keep the exact prepared input securely until provisioning is confirmed: link
+recovery requires those original bytes, including any prepared ML key, and never
+regenerates missing input. A `client_key_provision_conflict` requires review;
+`client_key_rotation_unavailable` can represent a lock/worker retry. Only fixed
+allowlisted codes cross the worker boundary. Matching byte-identical owned
+one-link staging copies may be cleaned under the lock; unmatched files are retained.
+
+The container format starts with a binary magic/version, followed by bounded
+public metadata and length-delimited PKCS#8 private slots. It is not JSON or JWK;
+even a mistaken legacy-file setting cannot make the old JSON JWKS exporter parse
+it. Its checksum detects corruption and is not encryption or protection against
+host compromise. Backups of this directory contain private material.
+
+Separate Ed25519 and optional ML-DSA-65 rings are supported by the codec. Current
+OIDC signing, legacy public JWKS and rotation endpoints select **only Ed25519**.
+Reading a prepared ML-DSA ring does not activate it or publish it through legacy
+JWKS. It is still validated on every store read: an unsupported runtime or broken
+prepared ring makes the whole container unavailable, including Ed25519. Keep the
+runtime pinned and verify it before upgrading. Buffer clearing is best effort;
+native key objects and legacy JSON strings do not provide a complete memory-wipe
+guarantee. Provisioning is an explicit operator/code operation; no startup, setup or
+HTTP endpoint invokes it. Actual migration and PQ profile activation require a
+separate rollout with the registered public keys and receiver readiness checked.
+Removing the old private reference also requires a separate public-pin/detachment
+step before eventual key retirement; this phase does not implement that step.
+
+## Signed backchannel compatibility profile
+
+`SSO_BACKCHANNEL_PROTOCOL=1` preserves the existing channel. Opting this RP into
+version `2` also requires the matching SSO peer setting. There is no automatic
+fallback from v2 to unsigned acknowledgements. This compatibility phase still
+uses Ed25519; it does not activate a post-quantum signing profile.
+
+Account v2 logout requires Redis **7.2 or newer**, AOF enabled on persistent
+storage, `maxmemory-policy=noeviction`, and permission to use `INFO`,
+`CONFIG GET`, `CLIENT ID`, `EVAL` and `WAITAOF`. The application only checks these
+requirements and never changes Redis configuration. A dedicated connection with
+reconnection disabled validates the prerequisites, atomically checks/applies the
+whole batch, then requires a local AOF persistence acknowledgement before issuing
+the signed completion receipt. An uncertain reply, timeout, reconnect or unavailable
+persistence produces a retryable response. Terminal fences and content digests
+remain until an explicit future retention/recovery policy is implemented.
+In v2 mode, `/healthz` runs the same configuration/persistence readiness probe
+without applying events: it returns `backchannel_ready: false` and a fixed 503
+error when the probe fails. This observation is not a peer-trust or fallback signal.
+
+Tests use disposable Redis 7.4 instances and synthetic sessions. Their tmpfs data
+does not establish physical power-loss durability; the deployment gate must also
+verify the real Redis volume and persistence configuration without changing it.
+
 ## Invitations
 
 Email changes keep the current address active until verification succeeds. Each

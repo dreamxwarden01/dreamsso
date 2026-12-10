@@ -1,6 +1,10 @@
 import type pg from 'pg';
 import { pool } from '../db.js';
 import { config } from '../config.js';
+import {getSigningKey} from '../keys.js';
+import {backchannelProtocol} from '../backchannel/protocolPolicy.js';
+import {signReceiptV2} from '../backchannel/protocolV2.js';
+import {bindEventWireV2} from '../backchannel/eventWireV2.js';
 import { clientKeySet } from '../clientKeys.js';
 import { kickDrain } from '../events.js';
 import { createEventReceiver, type EventClient } from '../backchannel/eventReceiver.js';
@@ -19,7 +23,11 @@ export const eventsRouter = createEventReceiver<RegisteredEventClient>({
     return rows[0] ?? null;
   },
   keySet: clientKeySet,
-  process: (clientId, time, events) => withRoleTransaction((db: pg.PoolClient) => processIncomingEvents(db, clientId, time, events,
-    { ensureRoleSyncState, publishRoleChanges })),
+  protocol:backchannelProtocol,
+  signReceipt:async(request,result,code)=>{const {kid,privateKey}=await getSigningKey();return signReceiptV2(request,{issuer:config.issuer,kid,key:privateKey},result,code);},
+  process: (clientId, time, events, protocol) => withRoleTransaction(async(db: pg.PoolClient) => {
+    if(protocol===2)await bindEventWireV2(db,clientId,events);
+    await processIncomingEvents(db,clientId,time,events,{ensureRoleSyncState,publishRoleChanges});
+  },pool,protocol===2),
   afterCommit: kickDrain,
 });

@@ -7,7 +7,7 @@ import ts from 'typescript';
 import * as jose from 'jose';
 
 test('Account assertions bind exact POST path while retaining the legacy issuer audience', async () => {
-  const {privateKey,publicKey}=await jose.generateKeyPair('EdDSA'),jwk=await jose.exportJWK(privateKey);jwk.kid='fixture-key';
+  const {privateKey,publicKey}=await jose.generateKeyPair('EdDSA',{extractable:true}),jwk=await jose.exportJWK(privateKey);jwk.kid='fixture-key';
   const issuer='https://sso.example.invalid',client='account',requests:{url:string;init:any}[]=[];
   function load(relative:string,dependencies:Record<string,any>){
     const source=fs.readFileSync(new URL('../account/server/src/'+relative,import.meta.url),'utf8');
@@ -18,7 +18,8 @@ test('Account assertions bind exact POST path while retaining the legacy issuer 
   const config={issuer,clientId:client,internal:'https://private-sso.example.invalid',redirectUri:'https://account.example.invalid/auth/callback',clientKeyFile:'unused-fixture'};
   const transport={s2sFetch:async(url:string,init:any)=>{requests.push({url,init});return Response.json({id_token:'fixture',access_token:'fixture',expires_in:900});}};
   const oidc=load('oidc.ts',{'node:crypto':crypto,jose,'./config.js':{config},'./s2sFetch.js':transport,
-    './client-key-state.js':{selectClientSigningKey:async()=>({kid:jwk.kid,jwk}),getClientKeyStatus(){},getClientPublicJwks(){},scheduleClientKeyRotation(){}}});
+    './sso-public-jwks.js':{createSsoPublicJwks(){throw Error('unexpected_public_key_fetch');}},
+    './client-key-store.js':{selectClientSigningKey:async()=>({kid:jwk.kid,jwk}),getClientKeyStatus(){},getClientPublicJwks(){},scheduleClientKeyRotation(){}}});
   async function verify(token:string,path:string){
     // This is the old verifier contract: added operation claims remain compatible.
     const {payload,protectedHeader}=await jose.jwtVerify(token,publicKey,{issuer:client,audience:issuer,algorithms:['EdDSA']});

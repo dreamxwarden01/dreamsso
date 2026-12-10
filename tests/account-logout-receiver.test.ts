@@ -13,6 +13,8 @@ function fixture() {
     let handler!:Function;
     const dependencies:Record<string,any>={express:{Router:()=>({post:(_path:string,fn:Function)=>{handler=fn;}})},
       jose:{jwtVerify:async()=>({payload:{events}}),createRemoteJWKSet:()=>()=>{}},
+      '../sso-public-jwks.js':{createSsoPublicJwks:()=>()=>{}},
+      '../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{},
       '../config.js':{config:{internal:'https://sso.invalid',issuer:'https://sso.invalid',clientId:'account'}},'../redis.js':{redis},
       '../session.js':{revokeBySsoSid:async(...args:any[])=>{calls.push(args);const work=pending.shift();if(work)await work;}}};
     const source=fs.readFileSync(new URL('../account/server/src/routes/backchannel.ts',import.meta.url),'utf8');

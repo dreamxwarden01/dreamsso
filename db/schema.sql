@@ -650,3 +650,13 @@ CREATE TABLE app_icon_jobs (
 );
 CREATE INDEX app_icon_jobs_pending ON app_icon_jobs(operation_id,client_id) WHERE state='queued';
 CREATE INDEX app_icon_jobs_client ON app_icon_jobs(client_id,generation);
+
+-- Persistent exact-wire identity for explicitly selected v2 notifications.
+-- Retention is independent of the older processed_events cache.
+CREATE TABLE IF NOT EXISTS processed_events_v2_wire (
+  source text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  id uuid NOT NULL,
+  payload_digest bytea NOT NULL CHECK (octet_length(payload_digest)=32),
+  accepted_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (source,id)
+);

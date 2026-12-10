@@ -1,0 +1,22 @@
+# Optional override only: adapt `account` to the actual Account service name.
+# A legacy-image rollback must omit the new private mount/environment while
+# retaining the read-only legacy file protection. The legacy path stays unchanged.
+services:
+  account:
+    environment:
+      OIDC_CLIENT_PRIVATE_STORE_FILE: /private-keys/account-signing.bin
+    volumes:
+      # Existing key, unchanged, explicitly present. Read-only also prevents an
+      # older image from generating/replacing this identity on a rollback.
+      - type: bind
+        source: ${ACCOUNT_LEGACY_CLIENT_KEY_FILE:?Set the existing legacy key file}
+        target: /config/.account-client-key.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ACCOUNT_PRIVATE_KEYS_DIR:?Set the explicitly provisioned private directory}
+        target: /private-keys
+        read_only: false
+        bind:
+          create_host_path: false

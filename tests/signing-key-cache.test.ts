@@ -24,10 +24,28 @@ test('public-key cache ages from read start, bounds delayed reads and never revi
   }finally{pool.query=originalQuery;invalidateJwksCache();Object.defineProperty(globalThis,'performance',{configurable:true,writable:true,value:originalPerformance});}
 });
 
+test('SSO public projections reject private members and never echo unknown stored metadata',async()=>{
+  const originalQuery=pool.query,pair=await generateKeyPair('EdDSA');
+  const public_jwk={...await exportJWK(pair.publicKey),kid:'fixture-projection',unknown:'synthetic-hidden'};
+  let value:unknown=public_jwk;
+  pool.query=(async()=>({rows:[{public_jwk:value}]})) as typeof pool.query;
+  try{
+    invalidateJwksCache();const published=await getJwks();
+    assert.deepEqual(Object.keys(published.keys[0]).sort(),['alg','crv','kid','kty','use','x']);
+    for(const member of ['d','p','q','dp','dq','qi','oth','k','priv']){
+      value={...public_jwk,[member]:'synthetic-private'};invalidateJwksCache();
+      await assert.rejects(getJwks(),/Signing-key state is unavailable/,member);
+    }
+    for(const invalid of [null,[],{...public_jwk,use:'enc'}]){
+      value=invalid;invalidateJwksCache();await assert.rejects(getJwks(),/Signing-key state is unavailable/);
+    }
+  }finally{pool.query=originalQuery;invalidateJwksCache();}
+});
+
 test('signer reads current authority on each request and keeps concurrent kid/private-key pairs consistent',async()=>{
   const originalQuery=pool.query;
   const rows=await Promise.all([1,2].map(async n=>{
-    const pair=await generateKeyPair('EdDSA',{extractable:true}),public_jwk={...await exportJWK(pair.publicKey),kid:'fixture-signer-'+n,alg:'EdDSA'};
+    const pair=await generateKeyPair('EdDSA',{extractable:true}),public_jwk={...await exportJWK(pair.publicKey),kid:'fixture-signer-'+n,alg:'EdDSA',unknown:'synthetic-hidden'};
     const iv=crypto.randomBytes(12),cipher=crypto.createCipheriv('aes-256-gcm',Buffer.from(process.env.KEY_ENCRYPTION_KEY!,'hex'),iv);
     const bytes=Buffer.concat([cipher.update(await exportPKCS8(pair.privateKey),'utf8'),cipher.final()]);
     return{kid:public_jwk.kid,public_jwk,private_key_enc:Buffer.concat([iv,cipher.getAuthTag(),bytes]),alg:'EdDSA',status:'current',
@@ -37,7 +55,7 @@ test('signer reads current authority on each request and keeps concurrent kid/pr
   pool.query=(async()=>({rows:[rows[selected++%2]]})) as typeof pool.query;
   try{
     const keys=await Promise.all([getSigningKey(),getSigningKey()]);assert.equal(selected,2);
-    for(const key of keys){const token=await new SignJWT({}).setProtectedHeader({alg:'EdDSA',kid:key.kid}).sign(key.privateKey);
+    for(const key of keys){assert.deepEqual(Object.keys(key.publicJwk).sort(),['alg','crv','kid','kty','use','x']);const token=await new SignJWT({}).setProtectedHeader({alg:'EdDSA',kid:key.kid}).sign(key.privateKey);
       const expected=rows.find(row=>row.kid===key.kid)!;await jwtVerify(token,expected.pair.publicKey);}
     assert.equal((await getSigningKey()).kid,rows[0].kid);assert.equal(selected,3);
     const broken={...rows[0],kid:'broken-key',public_jwk:{...rows[1].public_jwk,kid:'broken-key'}};

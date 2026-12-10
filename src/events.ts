@@ -6,6 +6,9 @@ import { redis } from './redis.js';
 import { getSigningKey } from './keys.js';
 import { s2sFetch } from './s2sFetch.js';
 import { config } from './config.js';
+import {clientKeySet} from './clientKeys.js';
+import {backchannelProtocol} from './backchannel/protocolPolicy.js';
+import {signEventsV2,verifyReceiptV2,receiptTokenFromResponse,ProtocolV2Error} from './backchannel/protocolV2.js';
 import {
   createLegacyImporter, drainDestination, insertEvents, insertLegacyEvent,
   OutboxError, PostgresOutboxStore, type OutboundEvent, type LegacyRedis,
@@ -18,13 +21,13 @@ export type { OutboundEvent } from './events/outboxStore.js';
 // wrapper does not make unrelated avatar/settings mutations atomic. Logout uses
 // the caller-owned sessionRevocation transaction instead.
 export async function enqueueEvents(clientId: string, events: OutboundEvent[]): Promise<void> {
-  const db = await pool.connect();
+  const db = await pool.connect();let discard=false;
   try {
     await db.query('BEGIN');
     await insertEvents(db, clientId, events);
-    await db.query('COMMIT');
-  } catch (error) { await db.query('ROLLBACK').catch(() => {}); throw error; }
-  finally { db.release(); }
+    if((await db.query('COMMIT')).command!=='COMMIT')throw new OutboxError('transaction_commit_unavailable');
+  } catch (error) { try{await db.query('ROLLBACK');}catch{discard=true;}throw error; }
+  finally { db.release(discard||undefined); }
   kickDrain();
 }
 
@@ -57,18 +60,29 @@ export async function drainAll(): Promise<void> {
       const results = await Promise.allSettled(destinations.slice(i, i + 4).map(clientId => drainDestination({
         store,
         stopping: () => stopping,
-        async sign(destination, events) {
+        protocol:backchannelProtocol,
+        permanentEncodingFailure:error=>error instanceof ProtocolV2Error&&['payload_bounds','invalid_json','invalid_events','invalid_token'].includes(error.code),
+        async sign(destination, events, protocol) {
           const { kid, privateKey } = await getSigningKey();
+          if(protocol===2)return signEventsV2(events,{issuer:config.issuer,kid,key:privateKey},destination);
           const now = Math.floor(Date.now() / 1000);
           return new SignJWT({ events }).setProtectedHeader({ alg: 'EdDSA', kid, typ: 'events+jwt' })
             .setIssuer(config.issuer).setAudience(destination).setIssuedAt(now)
             .setExpirationTime(now + 120).setJti(crypto.randomUUID()).sign(privateKey);
         },
-        async send(uri, token) {
+        async send(uri, token, clientId, protocol) {
           const response = await s2sFetch(uri, {
             method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({ event_token: token }), signal: AbortSignal.timeout(5000),
+            ...(protocol===2?{redirect:'manual' as const}:{}),
           });
+          if(protocol===2){
+            const receipt=await receiptTokenFromResponse(response);
+            const {rows:[client]}=await pool.query('SELECT client_id,jwks,jwks_uri,disabled_at FROM oauth_clients WHERE client_id=$1',[clientId]);
+            if(!client||client.disabled_at)throw Error('receipt_unavailable');
+            const keys=clientKeySet(client,{operation:'events'});if(!keys)throw Error('receipt_unavailable');
+            return verifyReceiptV2(receipt,token,keys,{issuer:clientId,audience:config.issuer});
+          }
           await response.body?.cancel().catch(() => {});
           return response.status;
         },

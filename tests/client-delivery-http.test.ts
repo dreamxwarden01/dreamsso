@@ -35,7 +35,7 @@ async function deliveryProjection() {
   const exports: Record<string, unknown> = {};
   runInNewContext(ts.transpileModule(selected.map(node => node.getText(source)).join('\n'),
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText,
-  { exports }, { timeout: 1000 });
+  { exports, backchannelProtocol:(id:string)=>{assert.equal(id,client);return 2;} }, { timeout: 1000 });
   return exports as { ClientDeliveryError: new (status: number, code: string) => Error;
     readClientDelivery: (db: unknown, client: string) => Promise<unknown> };
 }
@@ -158,7 +158,7 @@ test('valid admin recovery forwards verified actor, selected client and request 
   const f = await fixture();
   const res = await f.request('POST', base + '/recover', { request_id: requestId, requested_by: 'untrusted-body-actor', payload: f.privateMarker }, csrf);
   assert.equal(res.status, 200);assert.deepEqual(f.calls.recoveries, [{ client, actor, requestId }]);assert.equal(f.calls.transactions, 1);assert.equal(f.calls.kicks, 1);
-  assert.deepEqual(res.body, { recovery: f.safeRecovery, delivery: { state: 'ready', counts: { pending: 2, paused: 0, dead: 1, delivered: 7 },
+  assert.deepEqual(res.body, { recovery: f.safeRecovery, delivery: { state: 'ready', protocol:2, counts: { pending: 2, paused: 0, dead: 1, delivered: 7 },
     last_outcome: { code: 'unknown_error', at: '2026-01-01T00:00:00.000Z' }, can_recover: true } });
   const json = JSON.stringify(res.body);
   for (const value of [f.privateMarker, 'private-host', 'payload', 'event_token', 'untrusted-body-actor']) assert.ok(!json.includes(value));

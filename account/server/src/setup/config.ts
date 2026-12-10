@@ -5,6 +5,7 @@ import IORedis from 'ioredis';
 import { calculateJwkThumbprint, type JWK } from 'jose';
 import { applyConfig, config } from '../config.js';
 import { reconnectRedis } from '../redis.js';
+import {selectedClientKeyFile,getClientPublicJwks} from '../client-key-store.js';
 
 // Where the wizard writes the resolved .env. Overridable for tests so the real file
 // is never touched.
@@ -28,9 +29,15 @@ export const derived = (publicUrl: string) => ({
 export function readEnvState() {
   const p = process.env;
   const field = (raw: string | undefined) => (raw ? { present: true, value: raw } : { present: false as const });
+  let file:string|null=null,keyStorageError:string|null=null;
+  try{file=selectedClientKeyFile(config.clientKeyFile,config.clientPrivateStoreFile);}
+  catch{keyStorageError='client_key_storage_unavailable';}
+  const present=file!==null&&fs.existsSync(file);
+  if(config.clientPrivateStoreFile!==undefined&&!present)keyStorageError='client_key_storage_unavailable';
   return {
-    hasClientKey: fs.existsSync(config.clientKeyFile),
-    clientKeyFile: config.clientKeyFile,
+    hasClientKey: present,
+    clientKeyFile: file,
+    keyStorageError,
     clientId: config.clientId,
     fields: {
       publicUrl: field(p.PUBLIC_URL),
@@ -140,6 +147,10 @@ export async function probeSso(issuer: string): Promise<{
 // reads the PUBLIC half from our jwks_uri — so we mint it ourselves rather than
 // asking the operator for anything. Idempotent: an existing file is left alone.
 export async function ensureClientKey(): Promise<{ kid: string; created: boolean }> {
+  if(config.clientPrivateStoreFile!==undefined){
+    const publicKeys=await getClientPublicJwks(config.clientKeyFile,config.clientPrivateStoreFile);
+    return{kid:publicKeys.keys[0].kid,created:false};
+  }
   const file = config.clientKeyFile;
   if (fs.existsSync(file)) {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
@@ -199,6 +210,9 @@ export async function applyAndPersist(
   r: ResolvedConfig,
 ): Promise<{ kid: string; created: boolean; jwksUri: string }> {
   const d = derived(r.publicUrl);
+  // Validate a declared private source before any file, process.env, live-config
+  // or Redis mutation. This read cannot schedule/reconcile a key operation.
+  const preparedKey=config.clientPrivateStoreFile===undefined?null:await ensureClientKey();
 
   const managed: Record<string, string> = {
     PUBLIC_URL: r.publicUrl,
@@ -208,6 +222,7 @@ export async function applyAndPersist(
     OIDC_REDIRECT_URI: d.redirectUri,
     OIDC_POST_LOGOUT_REDIRECT: d.postLogoutRedirect,
     OIDC_CLIENT_KEY_FILE: config.clientKeyFile,
+    ...(config.clientPrivateStoreFile===undefined?{}:{OIDC_CLIENT_PRIVATE_STORE_FILE:config.clientPrivateStoreFile}),
   };
   upsertEnv(managed);
   Object.assign(process.env, managed); // keep a re-read of /setup/env accurate
@@ -223,6 +238,6 @@ export async function applyAndPersist(
 
   // Last, so a failure above leaves no key behind: the SSO registration reads this
   // key from our jwks_uri, so it must exist before the operator runs the SSO setup.
-  const key = await ensureClientKey();
+  const key = preparedKey??await ensureClientKey();
   return { ...key, jwksUri: d.jwksUri };
 }

@@ -219,3 +219,55 @@ accepting the request.
 Secrets (`.env`, private keys, certs, client keys, installer tokens) and real user data
 (`users.ndjson`, DB dumps) are git-ignored and must never be committed. Report anything sensitive that
 slips through by rotating the affected secret first.
+
+
+### Signed backchannel compatibility profile
+
+The optional v2 profile keeps the current Ed25519 identities and adds signed
+processing receipts. Set `SSO_BACKCHANNEL_V2_CLIENTS` to the exact comma-separated
+client IDs and select protocol `2` on those RPs only after coordinated readiness
+checks. Unlisted clients remain on v1; neither side falls back after a failed v2
+request. Stop old serving instances and allow their in-flight work to settle
+before changing a pair's effective protocol. Readiness metadata reports the
+configured version; it is not an authenticated key-discovery or trust signal.
+
+Event requests use the existing form endpoint. A v2 sender settles only a valid
+receipt bound to its own request token and ordered event batch. Signed permanent
+rejections of a multi-event batch are retried individually before one bad event
+is retained as a dead letter. Transient state conflicts, missing or invalid
+receipts, unsigned errors and HTTP 204 remain retries. Existing domain inbox
+digests and version fences are retained across v1/v2 transitions.
+
+Permission snapshots use `POST /backchannel/access-state/v2` with a bounded
+`application/jwt` body and signed complete response, including authority version.
+Review reverse-proxy, Cloudflare and mTLS path policies for this new route before
+enabling it. The v2 request is limited to 100 subjects and 64 KiB; responses are
+limited to 128 KiB. Existing authority-refresh intervals are unchanged.
+
+Account's v2 logout atomically records the event digest, revocation fence and
+session removals in Redis, then waits for local AOF persistence before signing a
+receipt. It requires Redis 7.2 or later, AOF and `noeviction`; a durability or
+binding failure produces no success receipt. This does not promise recovery from
+whole-store loss, asynchronous failover or operator rollback. The application
+does not provision or alter Redis persistence.
+
+This is compatibility preparation, not post-quantum enforcement. Independent PQ
+key profiles, authenticated key-directory bootstrap and rollback floors must be
+implemented before changing the operational signature algorithm. Never publish
+a PQ key on the current legacy JWKS endpoint.
+
+Operational limits before opting in: the sender retains its existing FIFO rule.
+A persistently unavailable head can delay later batches for the retry budget,
+even though receivers process every member of an already-received batch. Monitor
+oldest-pending age per destination and investigate persistent 503 responses;
+repair lineage/binding faults before explicit recovery. Automatic logout priority
+bypass is not part of this compatibility profile. Recovery may supersede old
+role/profile/settings facts with fresh authoritative snapshots; rows remain
+retained, while their last error describes the latest recovery disposition rather
+than an append-only error history.
+
+V2 event identities and terminal Account session fences are retained while
+manual retries remain possible. Do not independently expire these records.
+Monitor Redis memory/AOF capacity well before `noeviction` rejects writes; safe
+retirement requires coordinated issuer/client decommission or proof that the
+source retry horizon is closed. Automated archival is not implemented here.

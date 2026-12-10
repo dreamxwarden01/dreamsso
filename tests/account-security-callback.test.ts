@@ -6,8 +6,9 @@ import ts from 'typescript';
 
 // Complete callback source, synthetic verified claims and session store. No
 // runtime config, credentials, Redis, DB, network or listeners are imported.
-function callbackFixture(claims: Record<string, unknown>, options: { ttl?: number; advanceUserinfoMs?: number } = {}) {
+function callbackFixture(claims: Record<string, unknown>, options: { ttl?: number; advanceVerificationMs?: number } = {}) {
   let clock = 1_000_000_250;
+  let userinfoCalls = 0;
   const routes = new Map<string, Function>();
   const created: { data: any; ttl: number; sid: string }[] = [];
   const dependencies: Record<string, unknown> = {
@@ -16,8 +17,9 @@ function callbackFixture(claims: Record<string, unknown>, options: { ttl?: numbe
     '../config.js': { config: { sessionTtl: options.ttl ?? 86400 } },
     '../oidc.js': {
       exchangeCode: async () => ({ id_token: 'synthetic-id', access_token: 'synthetic-access', expires_in: 900 }),
-      verifyIdToken: async () => claims,
-      userinfo: async () => { clock += options.advanceUserinfoMs ?? 0; return { name: 'Fresh profile' }; },
+      verifyIdToken: async () => { clock += options.advanceVerificationMs ?? 0; return claims; },
+      userinfo: async () => { userinfoCalls++; return { name: 'Unsigned override', sub: 'wrong-subject', sid: 'wrong-master',
+        amr: ['passkey'], auth_time: 2_000_000, email: 'wrong@example.invalid' }; },
     },
     '../session.js': { createSession: async (data: any, ttl: number) => {
       assert.ok(Number.isSafeInteger(ttl) && ttl > 0, 'actual createSession contract');
@@ -36,16 +38,16 @@ function callbackFixture(claims: Record<string, unknown>, options: { ttl?: numbe
       cookies: { acct_flow: JSON.stringify({ verifier: 'fixture-verifier', state: 'fixture-state', nonce: 'fixture-nonce', returnTo: '/security?tab=mfa' }) } }, res);
     return { ...res, cookies };
   };
-  return { invoke, created, now: () => clock / 1000 };
+  return { invoke, created, now: () => clock / 1000, userinfoCalls: () => userinfoCalls };
 }
 
 test('Account callback accepts fractional transient and persistent NumericDate without extending the SSO expiry', async () => {
   for (const persistent of [false, true]) {
-    const fixture = callbackFixture({ sub: 'fixture', sid: 'master', sess_exp: 1_000_120.875, sess_persistent: persistent });
+    const fixture = callbackFixture({ sub: 'fixture', sid: 'master', name: 'Signed profile', sess_exp: 1_000_120.875, sess_persistent: persistent });
     const res = await fixture.invoke();
     assert.equal(res.destination, '/security?tab=mfa'); assert.equal(fixture.created[0].ttl, 120);
     assert.ok(fixture.now() + fixture.created[0].ttl <= 1_000_120.875);
-    assert.equal(fixture.created[0].data.ssoSid, 'master'); assert.equal(fixture.created[0].data.claims.name, 'Fresh profile');
+    assert.equal(fixture.created[0].data.ssoSid, 'master'); assert.equal(fixture.created[0].data.claims.name, 'Signed profile');
     const cookie = res.cookies.find(c => c.name === 'acct_sid')!;
     assert.equal(cookie.options.maxAge, persistent ? 120000 : undefined);
     assert.equal(cookie.options.httpOnly, true); assert.equal(cookie.options.secure, true); assert.equal(cookie.options.sameSite, 'lax');
@@ -75,8 +77,23 @@ test('Account callback rejects expired, subsecond and malformed supplied expirie
     assert.match(res.destination, /^\/auth\/error\?code=(session_expired|invalid_session_expiry)$/);
     assert.equal(fixture.created.length, 0); assert.equal(res.cookies.length, 0);
   }
-  const delayed = callbackFixture({ sub: 'fixture', sid: 'master', sess_exp: 1_000_002 }, { advanceUserinfoMs: 2500 });
+  const delayed = callbackFixture({ sub: 'fixture', sid: 'master', sess_exp: 1_000_002 }, { advanceVerificationMs: 2500 });
   assert.equal((await delayed.invoke()).destination, '/auth/error?code=session_expired'); assert.equal(delayed.created.length, 0);
+});
+
+test('Account callback preserves scoped signed profile and authentication claims without requesting userinfo',async()=>{
+  for(const picture of [undefined,'11111111-1111-4111-8111-111111111111-0123456789abcdef.webp']){
+    const claims={sub:'11111111-1111-4111-8111-111111111111',sid:'22222222-2222-4222-8222-222222222222',
+      name:'Signed name',preferred_username:'signed-user',email:picture?'signed@example.invalid':null,email_verified:!!picture,
+      ...(picture?{picture}:{}),amr:['pwd','otp'],acr:'urn:dreamsso:2fa',auth_time:1_000_000,sess_exp:1_000_120,sess_persistent:true};
+    const fixture=callbackFixture(claims),res=await fixture.invoke();
+    assert.equal(res.destination,'/security?tab=mfa');assert.equal(fixture.userinfoCalls(),0);
+    const session=fixture.created[0].data;
+    assert.deepEqual(session.claims,claims);assert.equal(session.sub,claims.sub);assert.equal(session.ssoSid,claims.sid);
+    assert.deepEqual(session.amr,claims.amr);assert.equal(session.acr,claims.acr);assert.equal(session.authTime,claims.auth_time);
+    assert.equal(Object.hasOwn(session,'idToken'),false);assert.equal(JSON.stringify(session).includes('synthetic-id'),false);
+    assert.equal(fixture.created[0].ttl,119);assert.equal(res.cookies[0].options.maxAge,119000);
+  }
 });
 
 test('same-SID successful callbacks still create new BFF sessions through atomic store rotation', async () => {

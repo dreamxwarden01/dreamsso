@@ -2,7 +2,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_AGE = 24 * 60 * 60 * 1000;
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const knownOutcomes = new Set(['delivered', 'http_rejected', 'delivery_failed', 'signing_failed',
-  'event_too_large', 'destination_unavailable', 'paused', 'recovered']);
+  'event_too_large', 'destination_unavailable', 'paused', 'recovered',
+  'peer_rejected_unsupported_event', 'peer_rejected_invalid_event', 'peer_rejected_event_conflict',
+  'peer_rejected_split', 'receipt_unavailable', 'protocol_changed', 'event_encoding_invalid', 'event_encoding_split']);
 
 // Copy only public summary fields. Never pass an arbitrary response/payload to
 // the view, even when a server response contains extra diagnostic properties.
@@ -35,7 +37,15 @@ export function recoverySummary(value) {
 }
 
 export function deliveryOutcome(code) {
-  const messages = { delivered: 'Notification delivered.', http_rejected: 'The app rejected a delivery.',
+  const messages = { event_encoding_invalid: 'A notification needs correction before delivery.',
+    event_encoding_split: 'Checking notifications separately before delivery.',
+    peer_rejected_unsupported_event: 'The app does not support this notification.',
+    peer_rejected_invalid_event: 'The app rejected the notification content.',
+    peer_rejected_event_conflict: 'The notification conflicts with an earlier delivery.',
+    peer_rejected_split: 'Retrying notifications separately to identify the rejected item.',
+    receipt_unavailable: 'A signed delivery receipt could not be confirmed.',
+    protocol_changed: 'Delivery will retry with the current protocol.',
+    delivered: 'Notification delivered.', http_rejected: 'The app rejected a delivery.',
     delivery_failed: 'A delivery could not reach the app.', signing_failed: 'A notification could not be signed.',
     event_too_large: 'A notification needs attention before delivery.', destination_unavailable: 'The delivery destination was unavailable.',
     paused: 'Notification delivery paused.', recovered: 'Access resynchronization queued.' };

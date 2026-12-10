@@ -1,10 +1,11 @@
 import type pg from 'pg';
+import {backchannelProtocol} from '../backchannel/protocolPolicy.js';
 import { insertEvents, lockEventDestinations, MAX_ATTEMPTS, type EventQuery } from './outboxStore.js';
 import { publishRoleChanges } from '../rbac/roleChanges.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUPERSEDED = 'superseded_by_reconcile';
-const OUTCOMES = new Set(['delivered','http_rejected','delivery_failed','signing_failed','event_too_large','destination_unavailable','paused','recovered']);
+const OUTCOMES = new Set(['delivered','http_rejected','delivery_failed','signing_failed','event_too_large','destination_unavailable','paused','recovered','peer_rejected_unsupported_event','peer_rejected_invalid_event','peer_rejected_event_conflict','peer_rejected_split','receipt_unavailable','protocol_changed','event_encoding_invalid','event_encoding_split']);
 export class ClientDeliveryError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code); }
 }
@@ -40,7 +41,7 @@ export async function readClientDelivery(db: EventQuery, clientId: string) {
   const state = row.disabled_at ? 'paused' : row.events_uri?.trim() ? 'ready' : 'unconfigured';
   const pending = count(row.pending);
   return {
-    state,
+    state, protocol:backchannelProtocol(clientId),
     counts: { pending: state === 'ready' ? pending : 0, paused: state === 'ready' ? 0 : pending,
       dead: count(row.dead), delivered: count(row.delivered) },
     last_outcome: row.last_outcome_code ? {
@@ -52,7 +53,7 @@ export async function readClientDelivery(db: EventQuery, clientId: string) {
 }
 
 /** Caller owns the role-write transaction. Reconcile truth, not historical grants. */
-async function reconcileClientDelivery(db: pg.PoolClient, client: Client): Promise<RecoveryResult> {
+async function reconcileClientDelivery(db: pg.PoolClient, client: Client, retryPeerRejected=false): Promise<RecoveryResult> {
   await lockEventDestinations(db, [client.client_id]);
   // Fence old worker settlement. A request already on the wire cannot be unsent;
   // the fresh role revision still orders any later replay at the receiver.
@@ -81,7 +82,10 @@ async function reconcileClientDelivery(db: pg.PoolClient, client: Client): Promi
     next_attempt_at=now(),last_error_code=NULL WHERE target_client_id=$1 AND kind='logout'
       AND status IN ('pending','dead') AND jsonb_typeof(payload->'sub')='string'
       AND jsonb_typeof(payload->'sid')='string'
-      AND payload->>'sub' ~* $2 AND payload->>'sid' ~* $2`, [client.client_id, UUID.source, MAX_ATTEMPTS - 3]);
+      AND payload->>'sub' ~* $2 AND payload->>'sid' ~* $2
+      AND ($4::boolean OR COALESCE(last_error_code,'') NOT IN
+        ('peer_rejected_unsupported_event','peer_rejected_invalid_event','peer_rejected_event_conflict','event_encoding_invalid'))`,
+    [client.client_id, UUID.source, MAX_ATTEMPTS - 3, retryPeerRejected]);
   // Refresh known display metadata from current storage, not from old payloads.
   // Restrict profile reconciliation to subjects already in this client's queue.
   const profiles = (await db.query<{ sub: string }>(`SELECT DISTINCT lower(payload->>'sub') AS sub
@@ -135,7 +139,7 @@ export async function recoverClientDelivery(db: pg.PoolClient, clientId: string,
   }
   if (client.disabled_at) throw new ClientDeliveryError(409, 'client_disabled');
   if (!endpointReady(client)) throw new ClientDeliveryError(409, 'no_events_endpoint');
-  const result = await reconcileClientDelivery(db, client);
+  const result = await reconcileClientDelivery(db, client, true);
   await db.query('INSERT INTO event_recoveries(client_id,request_id,requested_by,result) VALUES($1,$2,$3,$4)',
     [clientId, requestId, actor, JSON.stringify(result)]);
   return result;

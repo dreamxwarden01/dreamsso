@@ -25,6 +25,7 @@ export interface AccessStateSnapshot {
 }
 export interface AccessStateDependencies<Client extends RegisteredClient> {
   issuer: () => string;
+  protocol?: (clientId:string)=>1|2;
   loadClient: (id: string) => Promise<Client | null>;
   keySet: (client: Client, context?: ClientKeyContext) => JWTVerifyGetKey | null;
   readStates: (clientId: string, subjects: readonly string[]) => Promise<AccessState[]>;
@@ -106,6 +107,7 @@ export function createAccessStateRouter<Client extends RegisteredClient>(deps: A
       if (unavailable) diagnostic(!keySetupComplete ? 'key_config' : 'key_resolution', error);
       return res.status(unavailable ? 503 : 401).json({ error: unavailable ? 'access_state_unavailable' : 'invalid_signature' });
     }
+    if(deps.protocol?.(clientId)===2)return res.status(409).json({error:'protocol_unavailable'});
     try {
       const snapshot = deps.readSnapshot ? await deps.readSnapshot(client.client_id, subjects) : null;
       if (deps.readSnapshot && (!snapshot || !Array.isArray(snapshot.states))) {

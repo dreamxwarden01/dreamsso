@@ -78,7 +78,7 @@ export interface PendingRow extends WireEvent { attempts: number; due: boolean }
 export interface DestinationClaim {
   clientId: string; token: string; uri: string | null; disabled: boolean; failures: number; events: PendingRow[];
 }
-export type Settlement = { kind: 'delivered' } | { kind: 'retry'; code: string; delayMs: number } | { kind: 'dead'; code: string } | { kind: 'paused' };
+export type Settlement = { kind: 'delivered' } | { kind: 'retry'; code: string; delayMs: number } | { kind: 'dead'; code: string } | { kind: 'paused' } | {kind:'isolate';code:string};
 export interface DeliveryStore {
   destinations(limit: number): Promise<string[]>;
   claim(clientId: string): Promise<DestinationClaim | null>;
@@ -100,7 +100,7 @@ export class PostgresOutboxStore implements DeliveryStore {
   }
 
   async claim(clientId: string): Promise<DestinationClaim | null> {
-    const db = await this.database.connect();
+    const db = await this.database.connect();let discard=false;
     try {
       await db.query('BEGIN');
       await db.query("SET LOCAL lock_timeout='5s'");
@@ -110,7 +110,7 @@ export class PostgresOutboxStore implements DeliveryStore {
         `UPDATE event_destinations SET lease_token=$2,lease_until=clock_timestamp()+($3::int*interval '1 millisecond')
          WHERE client_id=$1 AND next_attempt_at<=now() AND (lease_until IS NULL OR lease_until<=clock_timestamp())
          RETURNING failures`, [clientId, token, LEASE_MS]);
-      if (!destination) { await db.query('COMMIT'); return null; }
+      if (!destination) { if((await db.query('COMMIT')).command!=='COMMIT')throw new OutboxError('transaction_commit_unavailable'); return null; }
       const { rows: [client] } = await db.query('SELECT events_uri,disabled_at FROM oauth_clients WHERE client_id=$1', [clientId]);
       const { rows } = await db.query(
         `SELECT id,kind AS type,payload,attempts,next_attempt_at<=now() AS due
@@ -118,14 +118,14 @@ export class PostgresOutboxStore implements DeliveryStore {
          ORDER BY sequence LIMIT $2`, [clientId, BATCH_MAX]);
       if (!rows.length || !rows[0].due) {
         await this.release(db, clientId, token, Number(destination.failures));
-        await db.query('COMMIT');
+        if((await db.query('COMMIT')).command!=='COMMIT')throw new OutboxError('transaction_commit_unavailable');
         return null;
       }
-      await db.query('COMMIT');
+      if((await db.query('COMMIT')).command!=='COMMIT')throw new OutboxError('transaction_commit_unavailable');
       return { clientId, token, uri: client?.events_uri ?? null, disabled: !client || client.disabled_at !== null,
         failures: Number(destination.failures), events: rows as PendingRow[] };
-    } catch (e) { await db.query('ROLLBACK').catch(() => {}); throw e; }
-    finally { db.release(); }
+    } catch (e) { try{await db.query('ROLLBACK');}catch{discard=true;}throw e; }
+    finally { db.release(discard||undefined); }
   }
 
   async renew(claim: DestinationClaim): Promise<boolean> {
@@ -140,7 +140,7 @@ export class PostgresOutboxStore implements DeliveryStore {
   }
 
   async settle(claim: DestinationClaim, ids: readonly string[], outcome: Settlement): Promise<boolean> {
-    const db = await this.database.connect();
+    const db = await this.database.connect();let discard=false;
     try {
       await db.query('BEGIN');
       await db.query("SET LOCAL lock_timeout='5s'");
@@ -157,6 +157,12 @@ export class PostgresOutboxStore implements DeliveryStore {
         await db.query(
           `UPDATE event_outbox SET status='dead',last_error_code=$3
            WHERE target_client_id=$1 AND id=ANY($2::uuid[]) AND status='pending'`, [claim.clientId, [...ids], outcome.code]);
+      } else if(outcome.kind==='isolate'){
+        // This is queue shaping after an authenticated batch rejection, not a
+        // failed delivery for every neighbour. Never consume their retry budget.
+        await db.query(`UPDATE event_outbox SET attempts=GREATEST(attempts,1),
+          next_attempt_at=now(),last_error_code=$3 WHERE target_client_id=$1
+          AND id=ANY($2::uuid[]) AND status='pending'`,[claim.clientId,[...ids],outcome.code]);
       } else if (outcome.kind === 'retry') {
         await db.query(
           `UPDATE event_outbox SET attempts=attempts+1,
@@ -167,11 +173,11 @@ export class PostgresOutboxStore implements DeliveryStore {
       }
       const code = outcome.kind === 'delivered' ? 'delivered' : outcome.kind === 'paused' ? 'paused' : outcome.code;
       await db.query('UPDATE event_destinations SET last_outcome_code=$2,last_outcome_at=clock_timestamp() WHERE client_id=$1', [claim.clientId, code]);
-      await this.release(db, claim.clientId, claim.token, outcome.kind === 'retry' ? Math.min(claim.failures + 1, MAX_ATTEMPTS) : 0);
-      await db.query('COMMIT');
+      await this.release(db, claim.clientId, claim.token, outcome.kind === 'retry' ? Math.min(claim.failures + 1, MAX_ATTEMPTS) : outcome.kind==='isolate'?claim.failures:0);
+      if((await db.query('COMMIT')).command!=='COMMIT')throw new OutboxError('transaction_commit_unavailable');
       return true;
-    } catch (e) { await db.query('ROLLBACK').catch(() => {}); throw e; }
-    finally { db.release(); }
+    } catch (e) { try{await db.query('ROLLBACK');}catch{discard=true;}throw e; }
+    finally { db.release(discard||undefined); }
   }
 
   private async release(db: pg.PoolClient, clientId: string, token: string, failures: number): Promise<void> {
@@ -188,8 +194,10 @@ export const backoffMs = (failures: number, random = Math.random): number =>
 
 export interface DeliveryDependencies {
   store: DeliveryStore;
-  sign(clientId: string, events: readonly WireEvent[]): Promise<string>;
-  send(uri: string, token: string): Promise<number>;
+  protocol?(clientId:string):1|2;
+  permanentEncodingFailure?(error:unknown):boolean;
+  sign(clientId: string, events: readonly WireEvent[], protocol:1|2): Promise<string>;
+  send(uri: string, token: string, clientId:string, protocol:1|2): Promise<number|{result:'completed'|'rejected';errorCode?:'unsupported_event'|'invalid_event'|'event_conflict'}>;
   random?: () => number;
   stopping?: () => boolean;
   report?(code: string): void;
@@ -223,20 +231,29 @@ export async function deliverDestination(deps: DeliveryDependencies, clientId: s
     return false;
   }
   const ids = batch.map(e => e.id);
+  const protocol=deps.protocol?.(clientId)??1;
   let token: string;
-  try { token = await deps.sign(clientId, batch); }
-  catch {
-    await deps.store.settle(claim, ids, { kind: 'retry', code: 'signing_failed', delayMs: backoffMs(claim.failures + 1, deps.random) });
+  try { token = await deps.sign(clientId, batch, protocol); }
+  catch (error) {
+    const malformed=protocol===2&&deps.permanentEncodingFailure?.(error)===true;
+    await deps.store.settle(claim,ids,malformed&&batch.length===1?{kind:'dead',code:'event_encoding_invalid'}
+      :malformed?{kind:'isolate',code:'event_encoding_split'}:{kind:'retry',code:'signing_failed',delayMs:backoffMs(claim.failures+1,deps.random)});
     return false;
   }
   if (!(await deps.store.renew(claim))) return false;
   let outcome: Settlement;
   try {
-    const status = await deps.send(claim.uri, token);
-    // All registered receiver implementations acknowledge completed events with
-    // 204. A 200 HTML edge response is not proof that an application received it.
-    outcome = status === 204 ? { kind: 'delivered' }
-      : { kind: 'retry', code: 'http_rejected', delayMs: backoffMs(claim.failures + 1, deps.random) };
+    const receipt = await deps.send(claim.uri, token, clientId, protocol);
+    if((deps.protocol?.(clientId)??1)!==protocol)outcome={kind:'retry',code:'protocol_changed',delayMs:backoffMs(claim.failures+1,deps.random)};
+    else if(protocol===2){
+      // Only the authenticated adapter can return a receipt. A bare 204/200 is
+      // never authority in v2. Isolate a rejected batch before terminalizing a
+      // single bad event, so healthy neighbours remain deliverable.
+      if(typeof receipt==='object'&&receipt.result==='completed')outcome={kind:'delivered'};
+      else if(typeof receipt==='object'&&receipt.result==='rejected'&&['unsupported_event','invalid_event','event_conflict'].includes(receipt.errorCode??''))
+        outcome=batch.length===1?{kind:'dead',code:'peer_rejected_'+receipt.errorCode}:{kind:'isolate',code:'peer_rejected_split'};
+      else outcome={kind:'retry',code:'receipt_unavailable',delayMs:backoffMs(claim.failures+1,deps.random)};
+    }else outcome=receipt===204?{kind:'delivered'}:{kind:'retry',code:'http_rejected',delayMs:backoffMs(claim.failures+1,deps.random)};
   } catch {
     outcome = { kind: 'retry', code: 'delivery_failed', delayMs: backoffMs(claim.failures + 1, deps.random) };
   }

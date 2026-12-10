@@ -17,7 +17,8 @@ export interface ClientKeyStatus {
   rotation:null|{id:string;kid:string;published_at:string|null;activate_after:string|null};
 }
 export class ClientKeyStateError extends Error {
-  constructor(readonly code:'client_key_state_invalid'|'client_key_storage_unavailable'|'client_key_rotation_unavailable') {super(code);}
+  constructor(readonly code:'client_key_state_invalid'|'client_key_storage_unavailable'|'client_key_rotation_unavailable'
+    |'client_key_legacy_rotation_pending'|'client_key_legacy_overlap_unstable'|'client_key_provision_conflict') {super(code);}
 }
 const invalid=():never=>{throw new ClientKeyStateError('client_key_state_invalid');};
 const uuid=(s:unknown):s is string=>typeof s==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(s);
@@ -101,45 +102,69 @@ function directory(file:string,write=false):string {
   if(write)fs.accessSync(parent,fs.constants.W_OK);
   return parent;
 }
-function read(file:string,at=Date.now()):{state:State;witness:fs.Stats} {
+export function readClientKeyBytes(file:string,maximum=MAX_BYTES,expectedLinks:1|2=1):{bytes:Buffer;witness:fs.Stats} {
   directory(file);const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
   try{
     const st=fs.fstatSync(fd),uid=process.getuid?.();
-    if(!st.isFile()||st.nlink!==1||(st.mode&0o777)!==0o600||uid!==undefined&&st.uid!==uid||st.size>MAX_BYTES||st.size===0)return invalid();
+    if(!st.isFile()||st.nlink!==expectedLinks||(st.mode&0o777)!==0o600||uid!==undefined&&st.uid!==uid||st.size>maximum||st.size===0)return invalid();
     const bytes=Buffer.alloc(st.size+1);let used=0;
     try{
       while(used<bytes.length){const count=fs.readSync(fd,bytes,used,bytes.length-used,null);if(!count)break;used+=count;}
       const after=fs.fstatSync(fd);
       if(after.size!==st.size||after.mtimeMs!==st.mtimeMs||used!==st.size)return invalid();
-      let raw:string;try{raw=new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,used));}catch{return invalid();}
-      return{state:decode(raw,at),witness:st};
+      return{bytes:Buffer.from(bytes.subarray(0,used)),witness:st};
     }finally{bytes.fill(0);}
   }finally{fs.closeSync(fd);}
 }
+function read(file:string,at=Date.now()):{state:State;witness:fs.Stats;retirementTimesStable:boolean} {
+  const record=readClientKeyBytes(file);
+  try{
+    let raw:string;try{raw=new TextDecoder('utf-8',{fatal:true}).decode(record.bytes);}catch{return invalid();}
+    const state=decode(raw,at);
+    return{state,witness:record.witness,retirementTimesStable:JSON.parse(raw).version===2||state.retired.length===0};
+  }finally{record.bytes.fill(0);}
+}
+/** Read-only projection for setup/provisioning. Unlike status(), this never
+ * reconciles an armed rotation or invents stable dates for legacy overlap keys. */
+export function inspectClientKeyState(file:string,now=Date.now) {
+  try{const at=now(),record=read(file,at);return{current:publicKey(record.state.current),
+    pending:record.state.pending?{id:record.state.pending.id,kid:record.state.pending.key.kid}:null,
+    retired:record.state.retired.map(entry=>({key:publicKey(entry.key),retired_at:entry.retired_at})),
+    retirementTimesStable:record.retirementTimesStable,observedAt:at};
+  }catch(error){if(error instanceof ClientKeyStateError)throw error;throw new ClientKeyStateError('client_key_storage_unavailable');}
+}
 function sameFile(a:fs.Stats,b:fs.Stats):boolean{return a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mtimeMs===b.mtimeMs;}
 function tempPrefix(file:string):string{return '.account-key-'+crypto.createHash('sha256').update(file).digest('hex').slice(0,24)+'-';}
-function cleanOrphans(file:string):void {
+function cleanOrphans(file:string,maximum=MAX_BYTES):void {
   const parent=directory(file,true),prefix=tempPrefix(file);let changed=false;
   // Every writer for this exact state file holds its persistent lock. A different
   // state file in the same directory has a different prefix and lock.
   for(const name of fs.readdirSync(parent)){
     if(!name.startsWith(prefix)||!name.endsWith('.tmp')||!uuid(name.slice(prefix.length,-4)))continue;
     const candidate=path.join(parent,name),st=fs.lstatSync(candidate);
-    if(!st.isFile()||st.nlink!==1||(st.mode&0o777)!==0o600||process.getuid&&st.uid!==process.getuid()||st.size>MAX_BYTES)continue;
+    if(!st.isFile()||st.nlink!==1||(st.mode&0o777)!==0o600||process.getuid&&st.uid!==process.getuid()||st.size>maximum)continue;
     fs.unlinkSync(candidate);changed=true;
   }
   if(changed){const fd=fs.openSync(parent,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
 }
 function publish(file:string,state:State,witness:fs.Stats):void {
-  const parent=directory(file,true),bytes=encode(state);if(Buffer.byteLength(bytes)>MAX_BYTES)return invalid();
+  const bytes=Buffer.from(encode(state));
+  try{publishClientKeyBytes(file,bytes,witness);}finally{bytes.fill(0);}
+}
+/** Caller owns the persistent lock for replacement. A null witness permits only
+ * exclusive first publication, never replacement or implicit migration. */
+export function publishClientKeyBytes(file:string,bytes:Buffer,witness:fs.Stats|null,maximum=MAX_BYTES):void {
+  const parent=directory(file,true);if(bytes.length>maximum||!bytes.length)return invalid();
   const temporary=path.join(parent,tempPrefix(file)+crypto.randomUUID()+'.tmp');
   const fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600);
   const owned=fs.fstatSync(fd);let closed=false,published=false;
   try{
     fs.fchmodSync(fd,0o600);
     fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);fs.closeSync(fd);closed=true;
-    if(!sameFile(fs.lstatSync(file),witness))throw new ClientKeyStateError('client_key_rotation_unavailable');
-    fs.renameSync(temporary,file);published=true;
+    if(witness){
+      if(!sameFile(fs.lstatSync(file),witness))throw new ClientKeyStateError('client_key_rotation_unavailable');
+      fs.renameSync(temporary,file);published=true;
+    }else{fs.linkSync(temporary,file);published=true;fs.unlinkSync(temporary);}
     const dir=fs.openSync(parent,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
     try{fs.fsyncSync(dir);}finally{fs.closeSync(dir);}
   }finally{
@@ -191,17 +216,23 @@ function lockFile(file:string):string {
   finally{fs.closeSync(fd);}
   return lock;
 }
-interface WorkerJob {operation:'schedule'|'reconcile';result:Promise<void>;closed:Promise<void>;kill?:()=>void}
+interface WorkerJob {operation:'schedule'|'reconcile'|'provision';result:Promise<void>;closed:Promise<void>;kill?:()=>void}
 const workers=new Map<string,WorkerJob>(),signingCooldown=new Map<string,number>();
 let stoppingWorkers=false;
 async function mutate(file:string,operation:'schedule'|'reconcile'):Promise<void> {
+  return runClientKeyWorker(file,operation,'legacy',()=>!!read(file).state.pending);
+}
+export async function runClientKeyWorker(file:string,operation:'schedule'|'reconcile'|'provision',kind:'legacy'|'private',hasPending:()=>boolean|Promise<boolean>,bindingFile?:string,payload?:Buffer):Promise<void> {
   if(stoppingWorkers)throw new ClientKeyStateError('client_key_rotation_unavailable');
-  const running=workers.get(file);
+  if(kind==='legacy'&&operation==='provision'||kind==='private'&&(!bindingFile||!path.isAbsolute(bindingFile))
+    ||operation==='provision'&&(!Buffer.isBuffer(payload)||!payload.length||payload.length>4*1024*1024)
+    ||operation!=='provision'&&payload!==undefined)throw new ClientKeyStateError('client_key_storage_unavailable');
+  const workerId=kind+'\0'+file,running=workers.get(workerId);
   if(running){
-    const hadPending=operation==='schedule'?!!read(file).state.pending:true;
+    const hadPending=operation==='schedule'?await hasPending():true;
     await running.result;
-    if(operation==='reconcile'||running.operation==='schedule'||hadPending)return;
-    return mutate(file,operation);
+    if(operation!=='provision'&&(operation==='reconcile'||running.operation==='schedule'||hadPending))return;
+    return runClientKeyWorker(file,operation,kind,hasPending,bindingFile,payload);
   }
   if(process.platform!=='linux')throw new ClientKeyStateError('client_key_storage_unavailable');
   const lock=lockFile(file);fs.accessSync('/usr/bin/flock',fs.constants.X_OK);
@@ -209,29 +240,40 @@ async function mutate(file:string,operation:'schedule'|'reconcile'):Promise<void
   // it from this module rather than cwd and never inherit arbitrary execArgv.
   // Compiled production never resolves or requires this development dependency.
   const source=fileURLToPath(import.meta.url).endsWith('.ts');
-  const worker=fileURLToPath(new URL(source?'./client-key-worker.ts':'./client-key-worker.js',import.meta.url));
+  const basename=kind==='legacy'?'client-key-worker':'client-private-key-worker';
+  const worker=fileURLToPath(new URL('./'+basename+(source?'.ts':'.js'),import.meta.url));
   const loader=source?['--import',import.meta.resolve('tsx')]:[];
   let resolve!:()=>void,reject!:(error:Error)=>void;
   let closed!:()=>void;const settledProcess=new Promise<void>(resolve=>{closed=resolve;});
   const result=new Promise<void>((yes,no)=>{resolve=yes;reject=no;}),job:WorkerJob={operation,result,closed:settledProcess};
-  workers.set(file,job);let settled=false,failed=false,bytes=0,output='';
-  const finish=(ok:boolean)=>{if(settled)return;settled=true;if(ok)resolve();else reject(new ClientKeyStateError('client_key_rotation_unavailable'));};
+  workers.set(workerId,job);let settled=false,failed=false,bytes=0,output='';
+  const finish=(ok:boolean,code:ClientKeyStateError['code']='client_key_rotation_unavailable')=>{if(settled)return;settled=true;if(ok)resolve();else reject(new ClientKeyStateError(code));};
   let child:ReturnType<typeof spawn>;
-  try{child=spawn('/usr/bin/flock',['--exclusive','--wait','5','--no-fork',lock,process.execPath,...loader,worker,operation,file],{stdio:['ignore','pipe','pipe'],shell:false});}
-  catch{workers.delete(file);closed();finish(false);return result;}
+  try{child=spawn('/usr/bin/flock',['--exclusive','--wait','5','--no-fork',lock,process.execPath,...loader,worker,operation,file,...(kind==='private'&&bindingFile!==undefined?[bindingFile]:[])],{stdio:[operation==='provision'?'pipe':'ignore','pipe','pipe'],shell:false});}
+  catch{workers.delete(workerId);closed();finish(false);return result;}
   const stop=()=>{failed=true;child.kill('SIGKILL');finish(false);};job.kill=stop;
   const timer=setTimeout(stop,12_000);timer.unref();
   // EMFILE/ENFILE may return a ChildProcess with null streams, then emit
   // error/close on the next tick. Install lifecycle handlers before touching IO.
   child.on('error',()=>{failed=true;finish(false);});
-  child.once('close',code=>{
-    clearTimeout(timer);if(workers.get(file)===job)workers.delete(file);
-    let ok=false;try{const value=JSON.parse(output);ok=value?.ok===true&&Object.keys(value).length===1;}catch{/* No raw child output is exposed. */}
-    finish(!failed&&code===0&&ok);closed();
+  child.once('close',exitCode=>{
+    clearTimeout(timer);if(workers.get(workerId)===job)workers.delete(workerId);
+    let ok=false,code:ClientKeyStateError['code']|undefined;
+    try{
+      const value=JSON.parse(output);ok=value?.ok===true&&Object.keys(value).length===1;
+      const allowed=['client_key_state_invalid','client_key_storage_unavailable','client_key_rotation_unavailable','client_key_legacy_rotation_pending','client_key_legacy_overlap_unstable','client_key_provision_conflict'];
+      if(kind==='private'&&!failed&&exitCode===1&&value?.ok===false&&Object.keys(value).length===2
+        &&Object.hasOwn(value,'code')&&allowed.includes(value.code))code=value.code;
+    }catch{/* No raw child output is exposed. */}
+    finish(!failed&&exitCode===0&&ok,code);closed();
   });
   if(!child.stdout||!child.stderr){failed=true;finish(false);return result;}
   child.stdout.on('data',(chunk:Buffer)=>{bytes+=chunk.length;if(bytes>16384)stop();else if(!failed)output+=chunk.toString('utf8');});
   child.stderr.on('data',(chunk:Buffer)=>{bytes+=chunk.length;if(bytes>16384)stop();});
+  if(operation==='provision'){
+    if(!child.stdin){stop();return result;}
+    child.stdin.on('error',stop);child.stdin.end(payload);
+  }
   // A timeout bounds the caller, but the entry remains until actual process exit.
   // This prevents new workers from piling up behind an unsettled writer.
   return result;
@@ -273,3 +315,5 @@ export async function stopClientKeyWorkers():Promise<void>{
 export function killClientKeyWorkers():void {
  stoppingWorkers=true;for(const job of workers.values())job.kill?.();
 }
+
+export {directory as checkClientKeyDirectory,cleanOrphans as cleanClientKeyOrphans,singleFileMount as isSingleClientKeyMount,tempPrefix as clientKeyTemporaryPrefix};

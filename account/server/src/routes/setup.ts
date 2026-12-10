@@ -1,7 +1,7 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import crypto from 'node:crypto';
-import { config, isConfigured } from '../config.js';
+import { config, isConfigured, isSetupSealed } from '../config.js';
 import { isSetupComplete, markComplete } from '../setup/state.js';
 import { verifySetupToken, clearSetupToken } from '../setup/token.js';
 import { renderUnavailablePage, AUTH_BG_SVG } from '../setup/views.js';
@@ -40,6 +40,12 @@ function serveUnavailable(res: Response): void {
 // /setup* and the whitelist pass; everything else gets the neutral 503.
 export function setupGate(req: Request, res: Response, next: NextFunction): void {
   const isSetupPath = req.path === '/setup' || req.path.startsWith('/setup/');
+  if(isSetupSealed()){
+    if(isSetupPath){res.status(404).type('text/plain').send('Not found');return;}
+    if(OPEN_PATHS.has(req.path))return next();
+    if(!isConfigured()){serveUnavailable(res);return;}
+    return next();
+  }
   if (isSetupComplete()) {
     if (isSetupPath) {
       res.status(404).type('text/plain').send('Not found');
@@ -140,7 +146,7 @@ setupRouter.get('/setup/mtls', (_req, res) => {
   res.json(mtls.getStatus());
 });
 
-// Generate an ECDSA P-256 key (kept here, never leaves) + the PKCS#10 CSR to paste
+// Generate an ECDSA P-384 key (kept here, never leaves) + the PKCS#10 CSR to paste
 // into Cloudflare. Re-callable: a fresh CSR simply supersedes the pending key.
 setupRouter.post('/setup/mtls/start', async (req, res) => {
   const cn = typeof (req.body ?? {}).cn === 'string' ? (req.body.cn as string) : undefined;

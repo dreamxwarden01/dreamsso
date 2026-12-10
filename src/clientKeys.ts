@@ -1,5 +1,7 @@
 import { createLocalJWKSet, errors, type JSONWebKeySet, type JWTVerifyGetKey } from 'jose';
 import { fetchClientJwks } from './clientJwksTransport.js';
+import {publicKeySet} from './publicJwkPolicy.js';
+export {publicKeySet} from './publicJwkPolicy.js';
 
 export interface ClientKeyRegistration {
   client_id: string;
@@ -76,8 +78,9 @@ function remoteSet(url: URL) {
   const reload = (): Promise<void> => {
     if (!pending) {
       pending = fetchClientJwks(url).then((document) => {
-        const next = createLocalJWKSet(document as JSONWebKeySet);
-        const nextSnapshot = structuredClone(document as JSONWebKeySet);
+        const publicDocument=publicKeySet(document);
+        const next = createLocalJWKSet(publicDocument);
+        const nextSnapshot = structuredClone(publicDocument);
         local = next;
         snapshot = nextSnapshot;
         fetchedAt = Date.now();
@@ -118,7 +121,7 @@ export class ClientKeyResolver {
         remote = this.remote.get(cacheKey);
         if (!remote) { remote = remoteSet(url);this.remote.set(cacheKey, remote); }
         set = remote;
-      } else if (client.jwks) set = createLocalJWKSet(client.jwks);
+      } else if (client.jwks) set = createLocalJWKSet(publicKeySet(client.jwks));
       else return null;
     } catch (error) {
       const detail = safeKeyError(error);

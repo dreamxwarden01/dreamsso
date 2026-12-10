@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { decodeJwt, jwtVerify, errors, type JWTVerifyGetKey } from 'jose';
 import type { ClientKeyContext } from '../clientKeys.js';
+import {verifyEventsV2,type EventBinding,type RejectCode} from './protocolV2.js';
 import { EVENT_PATH, eventToken } from './eventForm.js';
 import { EventError, assertEnvelopeCurrent, validateIncomingEvents, type EnvelopeTime, type IncomingEvent } from './rolesSync.js';
 
@@ -9,7 +10,9 @@ export interface EventReceiverDependencies<Client extends EventClient> {
   issuer: () => string;
   loadClient(id: string): Promise<Client | null>;
   keySet(client: Client, context?: ClientKeyContext): JWTVerifyGetKey | null;
-  process(clientId: string, time: EnvelopeTime, events: readonly IncomingEvent[]): Promise<void>;
+  protocol?(clientId:string):1|2;
+  signReceipt?(request:EventBinding,result:'completed'|'rejected',code?:RejectCode):Promise<string>;
+  process(clientId: string, time: EnvelopeTime, events: readonly IncomingEvent[],protocol?:1|2): Promise<void>;
   afterCommit?: () => void;
   now?: () => number;
 }
@@ -35,6 +38,12 @@ export function createEventReceiver<Client extends EventClient>(deps: EventRecei
     try { keys = deps.keySet(client, { operation: 'events' }); }
     catch { return res.status(503).json({ error: 'events_unavailable' }); }
     if (!keys) return res.status(401).json({ error: 'no_registered_key' });
+    const protocol=deps.protocol?.(clientId)??1;
+    let binding:EventBinding|undefined;
+    const reply=async(result:'completed'|'rejected',code?:RejectCode)=>{
+      try{if(!binding||!deps.signReceipt)throw Error();const receipt_token=await deps.signReceipt(binding,result,code);return res.status(200).json({receipt_token});}
+      catch{return res.status(503).json({error:'events_unavailable'});}
+    };
     let time: EnvelopeTime, events: IncomingEvent[], keyUnavailable = false;
     try {
       const resolveKeys: JWTVerifyGetKey = async (header, flattened) => {
@@ -44,27 +53,40 @@ export function createEventReceiver<Client extends EventClient>(deps: EventRecei
           throw error;
         }
       };
+      if(protocol===2){
+        binding=await verifyEventsV2(token,resolveKeys,{issuer:client.client_id,audience:deps.issuer(),now:deps.now?.()});
+        if(binding.events.some(event=>event.type!=='roles.sync'))return await reply('rejected','unsupported_event');
+        time=binding.time;events=validateIncomingEvents(binding.events);
+      }else{
       const { payload } = await jwtVerify(token, resolveKeys, {
-        issuer: client.client_id, audience: deps.issuer(), typ: 'events+jwt',
+        algorithms:['EdDSA'],issuer: client.client_id, audience: deps.issuer(), typ: 'events+jwt',
         requiredClaims: ['iss', 'aud', 'iat', 'exp'], clockTolerance: 10, maxTokenAge: '5 minutes',
         currentDate: new Date(deps.now?.() ?? Date.now()),
       });
       time = { iat: payload.iat!, exp: payload.exp! };
       assertEnvelopeCurrent(time, deps.now?.() ?? Date.now());
       events = validateIncomingEvents(payload.events);
+      }
     } catch (error) {
-      if (error instanceof EventError) return res.status(error.status).json({ error: error.code });
+      if (error instanceof EventError){
+        if(protocol===2&&binding&&error.status===400)return await reply('rejected','invalid_event');
+        return res.status(error.status).json({error:error.code});
+      }
       return res.status(keyUnavailable ? 503 : 401).json({ error: keyUnavailable ? 'events_unavailable' : 'invalid_token' });
     }
     try {
-      await deps.process(client.client_id, time, events);
+      await deps.process(client.client_id, time, events, protocol);
     } catch (error) {
-      if (error instanceof EventError) return res.status(error.status).json({ error: error.code });
+      if (error instanceof EventError){
+        if(protocol===2&&error.code==='event_identity_conflict')return await reply('rejected','event_conflict');
+        return res.status(protocol===2?503:error.status).json({error:protocol===2?'events_unavailable':error.code});
+      }
       // No SQL, signed payload, source-controlled name or remote error text in logs.
       console.warn('events: transaction unavailable');
       return res.status(503).json({ error: 'events_unavailable' });
     }
     try { deps.afterCommit?.(); } catch { /* SQL owns pending delivery; wakeup is optional. */ }
+    if(protocol===2)return await reply('completed');
     return res.status(204).end();
   });
   return router;

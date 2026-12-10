@@ -25,7 +25,7 @@ export async function lockRoleWrites(db: pg.PoolClient): Promise<void> {
 }
 
 /** Serialize role writers, including a first catalog racing a membership change. */
-export async function withRoleTransaction<T>(work: (db: pg.PoolClient) => Promise<T>, database: pg.Pool = pool): Promise<T> {
+export async function withRoleTransaction<T>(work: (db: pg.PoolClient) => Promise<T>, database: pg.Pool = pool, requireCommitTag=false): Promise<T> {
   const db = await database.connect();
   beginMailReservationScope(db);
   let commitAttempted = false, discard = false;
@@ -38,11 +38,12 @@ export async function withRoleTransaction<T>(work: (db: pg.PoolClient) => Promis
     commitAttempted = true;
     const commit = await db.query('COMMIT');
     if (commit.command === 'ROLLBACK') { outcome = 'rolled_back'; throw new Error('transaction_rolled_back'); }
+    if(requireCommitTag&&commit.command!=='COMMIT')throw new Error('transaction_commit_unavailable');
     outcome = 'committed';
     return result;
   } catch (error) {
     try { await db.query('ROLLBACK'); if (!commitAttempted) outcome = 'rolled_back'; }
-    catch { discard = true; }
+    catch { discard = true; if(requireCommitTag)throw new Error('transaction_rollback_unavailable'); }
     throw error;
   } finally {
     const cleanup = finishMailReservationScope(db, outcome);

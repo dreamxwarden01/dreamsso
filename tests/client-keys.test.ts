@@ -7,9 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import vm from 'node:vm';
+import ts from 'typescript';
 import type { AddressInfo } from 'node:net';
 import { SignJWT, generateKeyPair, exportJWK, jwtVerify, errors } from 'jose';
-import { ClientKeyResolver, safeKeyError, type KeyDiagnostic } from '../src/clientKeys.js';
+import { ClientKeyResolver, publicKeySet, safeKeyError, type KeyDiagnostic } from '../src/clientKeys.js';
+import * as normalization from '../src/clientNormalize.js';
+import { normalizeAppDisplay } from '../src/appDisplay.js';
 const pair = await generateKeyPair('EdDSA'), rotated = await generateKeyPair('EdDSA');
 const first = { ...await exportJWK(pair.publicKey), kid: 'synthetic-a', alg: 'EdDSA', use: 'sig' };
 const second = { ...await exportJWK(rotated.publicKey), kid: 'synthetic-b', alg: 'EdDSA', use: 'sig' };
@@ -81,6 +85,44 @@ test('inline keys, missing keys, and invalid key matching keep their authenticat
   await assert.rejects(jwtVerify(await signed(), resolver.keySet({ ...client, jwks: { keys: [first, { ...second, kid: 'synthetic-a' }] } })!), errors.JWKSMultipleMatchingKeys);
   assert.equal(diagnostics.length, 0);
   assert.equal(resolver.keySet({ ...client, jwks: null }), null);
+});
+
+test('inline and fetched public sets reject every private member, including AKP priv, without retaining or logging it',async()=>{
+  const f=await fixture(),events:KeyDiagnostic[]=[],token=await signed();
+  try{
+    for(const member of ['d','p','q','dp','dq','qi','oth','k','priv']){
+      const resolver=new ClientKeyResolver(event=>events.push(event)),secret='synthetic-private-'+member;
+      const jwks={keys:[first,{...second,[member]:secret}]};
+      assert.throws(()=>resolver.keySet({client_id:'synthetic-rp',jwks_uri:null,jwks}),errors.JWKInvalid,member);
+      f.body=JSON.stringify(jwks);
+      assert.ok((await resolver.verifyUri(f.url)).error,member);
+      const client={client_id:'synthetic-rp',jwks_uri:f.url,jwks:{keys:[first]}};
+      await assert.rejects(jwtVerify(token,resolver.keySet(client)!),errors.JWKInvalid,member);
+      f.body=JSON.stringify({keys:[first]});
+      await jwtVerify(token,resolver.keySet(client)!);
+      assert.ok(!JSON.stringify(events).includes(secret));
+    }
+  }finally{await f.close();}
+});
+
+test('admin inline registration validation rejects private members before create or update storage',async()=>{
+  const text=await readFile(new URL('../src/routes/admin.ts',import.meta.url),'utf8');
+  const source=ts.createSourceFile('admin.ts',text,ts.ScriptTarget.Latest,true);
+  const names=new Set(['SCOPES','isUrl','validateClientInput']);
+  const selected=source.statements.filter(statement=>ts.isFunctionDeclaration(statement)?names.has(statement.name?.text??''):
+    ts.isVariableStatement(statement)&&statement.declarationList.declarations.some(decl=>ts.isIdentifier(decl.name)&&names.has(decl.name.text)));
+  assert.equal(selected.length,3);
+  const code=ts.transpileModule(selected.map(node=>node.getText(source)).join('\n')+'\nglobalThis.validate=validateClientInput;',
+    {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+  const scope:Record<string,any>={...normalization,normalizeAppDisplay,publicKeySet,URL};vm.runInNewContext(code,scope);
+  const draft={name:'Synthetic RP',hostname:'rp.example.invalid',redirect_paths:['/callback'],events_path:'/events',
+    jwks_uri:null,jwks:{keys:[first]},allowed_scopes:['openid'],is_first_party:true,entry_policy:'opt_in'};
+  assert.equal(Object.keys(scope.validate(draft).errors).length,0);
+  for(const member of ['d','p','q','dp','dq','qi','oth','k','priv']){
+    const result=scope.validate({...draft,jwks:{keys:[{...first,[member]:'synthetic-private'}]}});
+    assert.equal(result.errors.jwks,'JWKS must contain only public keys.',member);
+    assert.ok(!JSON.stringify(result.errors).includes('synthetic-private'));
+  }
 });
 
 test('configuration and response diagnostics redact raw errors, URLs, bodies, tokens and untrusted codes', async () => {

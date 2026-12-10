@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "DreamSSO account console — backend-for-frontend (OIDC RP; holds tokens server-side).",
+  "description": "DreamSSO account console \u2014 backend-for-frontend (OIDC RP; holds tokens server-side).",
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
@@ -20,7 +20,7 @@
     "dotenv": "^16.4.7",
     "express": "^5.1.0",
     "ioredis": "^5.4.2",
-    "jose": "^5.9.6",
+    "jose": "6.3.1",
     "reflect-metadata": "^0.2.2",
     "undici": "^8.7.0"
   },

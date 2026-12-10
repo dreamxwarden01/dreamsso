@@ -12,6 +12,9 @@ import {createJwksRouter} from './routes/jwks.js';
 import { authorizeRouter } from './routes/authorize.js';
 import { tokenRouter } from './routes/token.js';
 import { clientKeySet } from './clientKeys.js';
+import {ACCESS_V2_PATH,accessV2Body,createAccessStateV2Router} from './backchannel/accessStateV2.js';
+import {backchannelProtocol,backchannelReadiness} from './backchannel/protocolPolicy.js';
+import {signAccessReplyV2} from './backchannel/protocolV2.js';
 import { createAccessStateRouter, type RegisteredClient } from './backchannel/accessState.js';
 import { readAccessStates, readAccessStateSnapshot } from './backchannel/accessStateStore.js';
 import { accountRouter } from './routes/account.js';
@@ -79,6 +82,7 @@ app.use(brandRouter);
 app.use(setupGate);
 app.use(createJwksRouter(()=>getJwks()));
 app.use(EVENT_PATH, eventForm);
+app.use(ACCESS_V2_PATH,accessV2Body);
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json()); // resource APIs (e.g. /account/*) take JSON bodies
 
@@ -129,11 +133,24 @@ app.use(eventsRouter);
 type AccessStateClient = RegisteredClient & Parameters<typeof clientKeySet>[0];
 app.use(createAccessStateRouter<AccessStateClient>({
   issuer: () => config.issuer,
+  protocol:backchannelProtocol,
   loadClient: async (clientId: string) => {
     const { rows } = await pool.query<AccessStateClient>('SELECT client_id, jwks, jwks_uri, disabled_at FROM oauth_clients WHERE client_id = $1', [clientId]);
     return rows[0] ?? null;
   },
   keySet: clientKeySet,
+  readStates: (clientId, subjects) => readAccessStates(pool, clientId, subjects),
+  readSnapshot: (clientId, subjects) => readAccessStateSnapshot(pool, clientId, subjects),
+}));
+app.use(createAccessStateV2Router<AccessStateClient>({
+  issuer: () => config.issuer,
+  protocol:backchannelProtocol,
+  loadClient: async (clientId: string) => {
+    const { rows } = await pool.query<AccessStateClient>('SELECT client_id, jwks, jwks_uri, disabled_at FROM oauth_clients WHERE client_id = $1', [clientId]);
+    return rows[0] ?? null;
+  },
+  keySet: clientKeySet,
+  signReply:async(request,snapshot)=>{const {kid,privateKey}=await getSigningKey();return signAccessReplyV2(request,snapshot,{issuer:config.issuer,kid,key:privateKey});},
   readStates: (clientId, subjects) => readAccessStates(pool, clientId, subjects),
   readSnapshot: (clientId, subjects) => readAccessStateSnapshot(pool, clientId, subjects),
 }));
@@ -144,7 +161,7 @@ app.get('/healthz', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
     await redis.ping();
-    res.json({ status: 'ok', db: 'up', redis: 'up', issuer: config.issuer });
+    res.json({ status: 'ok', db: 'up', redis: 'up', issuer: config.issuer, backchannel_protocol:backchannelReadiness() });
   } catch (err) {
     res.status(503).json({ status: 'degraded', error: (err as Error).message });
   }

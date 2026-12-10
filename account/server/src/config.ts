@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import fs from 'node:fs';
+import {protocolVersion} from './backchannel-v2.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,6 +13,7 @@ const issuer = process.env.SSO_ISSUER ?? '';
 
 export const config = {
   port: Number(process.env.PORT ?? 4000),
+  backchannelProtocol:protocolVersion(process.env.SSO_BACKCHANNEL_PROTOCOL),
   nodeEnv: process.env.NODE_ENV ?? 'development',
 
   // OpenID Provider
@@ -24,6 +26,8 @@ export const config = {
   postLogoutRedirect: process.env.OIDC_POST_LOGOUT_REDIRECT ?? '/',
   clientKeyFile:
     process.env.OIDC_CLIENT_KEY_FILE ?? path.resolve(process.cwd(), '.account-client-key.json'),
+  // Explicit opt-in only. Empty/invalid configured values never select legacy.
+  clientPrivateStoreFile: process.env.OIDC_CLIENT_PRIVATE_STORE_FILE,
 
   // The portal's own public origin — the base for its redirect_uri and for the
   // jwks_uri the SSO reads our client key from.
@@ -43,11 +47,13 @@ export const config = {
     : fileURLToPath(new URL('../../client/dist', import.meta.url)),
 };
 
-// Configured = we know the SSO, our own callback, and we hold a client key to sign
-// assertions with. Anything less and the wizard runs.
+// Intent seals setup; it is not permission to serve an incomplete configuration.
+export function isSetupSealed():boolean {return config.clientPrivateStoreFile!==undefined;}
 export function isConfigured(): boolean {
+  const file=isSetupSealed()?config.clientPrivateStoreFile:config.clientKeyFile;
+  if(isSetupSealed()&&(!file||!path.isAbsolute(file)||path.normalize(file)!==file))return false;
   return (
-    !!config.issuer && !!config.redirectUri && !!config.clientKeyFile && fs.existsSync(config.clientKeyFile)
+    !!config.issuer.trim() && !!config.redirectUri.trim() && !!file && fs.existsSync(file)
   );
 }
 
