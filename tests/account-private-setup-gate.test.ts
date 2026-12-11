@@ -43,20 +43,24 @@ test('declared private intent blocks actual auth, API, events and rotation route
       vm.runInNewContext(compiled(functions('config.ts',['isSetupSealed','isConfigured'])+'\n'+functions('routes/setup.ts',['serveUnavailable','setupGate'])+
         '\nglobalThis.early='+early+';\nglobalThis.health='+health+';'),scope);
       assert.equal(scope.isSetupSealed(),true);assert.equal(scope.isConfigured(),false);
-      const boot={tokens:0,listeners:0};
+      const boot={tokens:0,listeners:0,admissions:0};
       Object.assign(scope,{resolveSetupState(){},ensureSetupToken(){boot.tokens++;throw Error('Sealed setup must not generate a token.');},clearSetupToken(){},
+        // This fixture isolates the private-setup gate with migration admission
+        // released; migration hold behavior has its own dedicated tests.
+        serverListening:false,migrationAdmission:{held:()=>false,startBusiness:async(work:()=>unknown)=>{boot.admissions++;await work();}},
         console:{log(){}},lifecycle:{listen(start:()=>unknown){return start();}},app:{listen(_port:unknown,ready:()=>void){boot.listeners++;ready();return{};}}});
       vm.runInNewContext(compiled(functions('server.ts',['main'])+'\nglobalThis.main=main;'),scope);await scope.main();
-      assert.deepEqual(boot,{tokens:0,listeners:1},'the actual boot branch may listen degraded but never opens first-run setup');
+      assert.deepEqual(boot,{tokens:0,listeners:1,admissions:1},'the actual boot branch may listen degraded but never opens first-run setup');
       const app=express();app.use(scope.early);app.use(cookieParser());app.use(express.json());app.use(express.urlencoded({extended:false}));
       app.get('/healthz',(req,res)=>Promise.resolve(scope.health(req,res)));app.use((_req,_res,next)=>{calls.route++;next();});
       const auth=load('routes/auth.ts',{express,'../branding.js':{BRAND_HEAD:''},'../config.js':{config},'../oidc.js':{beginFlow:trap('key')},
+        '../login-flow.js':{loginFlows:{create:trap('session'),consume:trap('session')}},
         '../session.js':{createSession:trap('session'),destroySession:trap('session')}});app.use(auth.authRouter);
       const api=load('routes/api.ts',{express,'../session.js':{getSession:trap('session'),updateSession:trap('session'),destroySession:trap('session')},'../config.js':{config},
         '../oidc.js':{s2sAssertion:trap('key')},'../s2sFetch.js':{s2sFetch:trap('network')},'./auth.js':{SESSION_COOKIE:'acct_sid'},'../request-source.js':{isTrustedMutation:()=>true}});app.use(api.apiRouter);
       const back=load('routes/backchannel.ts',{express,jose:{jwtVerify:trap('key')},'../sso-public-jwks.js':{createSsoPublicJwks:trap('key')},'../config.js':{config},'../redis.js':{redis:{}},
         '../signature-policy.js':signaturePolicy,
-        '../session.js':{revokeBySsoSid:trap('session')},'../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{signEventReceipt:trap('key')}});app.use(back.backchannelRouter);
+        '../session.js':{revokeBySsoSid:trap('session')},'../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{signEventReceipt:trap('key'),accountVerification:trap('key')}});app.use(back.backchannelRouter);
       app.use(createClientKeyRouter({issuer:()=>config.issuer,audience:()=>config.clientId,verification:trap('key'),claimNonce:trap('session'),schedule:trap('key'),status:trap('key')}));
       const server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
       const url='http://127.0.0.1:'+(server.address() as AddressInfo).port;

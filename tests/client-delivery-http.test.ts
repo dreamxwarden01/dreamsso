@@ -80,6 +80,11 @@ async function fixture() {
     '../rbac/index.js': { hasPerm: async (sub: string, permission: string) => { assert.equal(sub, actor);assert.equal(permission, 'org.siteSettings.sso');return state.permitted; } },
     '../mfa.js': { countAuthenticators: unused }, '../webauthn.js': { countPasskeys: unused },
     '../keys.js': { getJwks: unused, rotateSigningKey: unused, getSigningKey: unused, getSigningKeyStatus: unused },
+    // Key-management dependencies belong to other admin routes. Keep them
+    // explicit and fail on use so delivery/icon guard tests cannot invoke them.
+    '../applicationTrust.js': { applicationTrust: unused }, '../signaturePolicy.js': { signSelected: unused },
+    '../pqcBootstrap.js': { currentPqRuntime: unused },
+    '../pqc/preparedRotation.js': { operationId: unused }, '../pqc/keyControlRelay.js': { relayKeyControl: unused },
     '../clientKeyStatus.js': { readClientKeyStatus: unused }, '../clientKeys.js': { verifyJwksUri: unused },
     jose: { SignJWT: class { constructor() { unused(); } } }, '../s2sFetch.js': { s2sFetch: unused }, '../mtls.js': {},
     '../views.js': { renderErrorPage: unused },
