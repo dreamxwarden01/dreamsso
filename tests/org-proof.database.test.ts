@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { SignJWT, generateKeyPair, exportJWK } from 'jose';
 import type { AuthedRequest } from '../src/resourceAuth.js';
+import { AccessTokenUnavailable } from '../src/accountResourceAuth.js';
 
 test('transactional org proof never needs a second pool connection and rechecks current proof', async t => {
   const connectionString = process.env.DREAMSSO_ROLE_SYNC_TEST_DATABASE_URL;
@@ -128,7 +129,13 @@ test('transactional org proof never needs a second pool connection and rechecks 
         await db.query("INSERT INTO settings(key,value) VALUES('proof-storage-mutation','changed')");
         await db.query('ALTER TABLE signing_keys RENAME TO signing_keys_unavailable');
         await assertOrgRoleProof(db, req);
-      }, database), (error: unknown) => !(error instanceof RoleAccessError) && (error as { code?: string }).code === '42P01');
+      }, database), (error: unknown) => {
+        assert.ok(error instanceof AccessTokenUnavailable, 'storage failure must remain unavailable, not invalid-token');
+        assert.ok(!(error instanceof RoleAccessError));
+        assert.equal(error.message, 'Access token verification unavailable.');
+        assert.equal('code' in error, false, 'the PostgreSQL diagnostic must not escape the boundary');
+        return true;
+      });
       assert.equal((await database.query("SELECT 1 FROM settings WHERE key='proof-storage-mutation'")).rowCount, 0);
       assert.equal((await database.query('SELECT 1 FROM signing_keys')).rowCount, 1);
       await proof(await request());assert.equal(escapedReads, 0);

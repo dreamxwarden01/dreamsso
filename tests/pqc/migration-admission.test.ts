@@ -50,3 +50,16 @@ test('stop or phase change before deferred release callback prevents all domain 
 test('required PQ profile cannot omit the operation barrier',()=>{
  assert.throws(()=>createMigrationAdmission('sso',{env:{PQC_REQUIRED:'1'}}));
 });
+
+test('a read fault before callback registration notifies shutdown exactly once and never starts work',async()=>{
+ for(const entry of ['handle','status'] as const){const f=fixture(entry==='handle'?'videosite':'dreamproxy');let faults=0,runs=0;
+  f.break();if(entry==='handle')assert.equal(f.request('GET','/healthz').status,503);else assert.equal(f.gate.status().failed,true);
+  await f.gate.startBusiness(()=>{runs++;},()=>faults++);assert.equal(faults,1);assert.equal(runs,0);
+  f.gate.status();f.request('GET','/healthz');await delay();assert.equal(faults,1);assert.equal(runs,0);await f.gate.settle();f.gate.stop();
+ }
+});
+test('a throwing late shutdown callback is surfaced and is never invoked twice',async()=>{
+ const f=fixture('videosite');f.break();f.request('GET','/healthz');let faults=0;
+ await assert.rejects(f.gate.startBusiness(()=>assert.fail('work must remain blocked'),()=>{faults++;throw Error('synthetic shutdown failure');}),/synthetic shutdown failure/);
+ assert.equal(faults,1);f.gate.status();f.request('GET','/healthz');assert.equal(faults,1);f.gate.stop();
+});

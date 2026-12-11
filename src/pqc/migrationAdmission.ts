@@ -21,17 +21,30 @@ export function validateMigrationAdmission(value:unknown,operationId:string):Mig
  return JSON.parse(canonicalJson(row)) as MigrationAdmissionRecord;
 }
 export function readMigrationAdmission(file:string,operationId:string):MigrationAdmissionRecord {
- need(path.isAbsolute(file)&&path.normalize(file)===file);const parent=path.dirname(file),dir=fs.lstatSync(parent);
- need(dir.isDirectory()&&!dir.isSymbolicLink()&&dir.uid===0&&!(dir.mode&0o022)&&fs.realpathSync(parent)===parent);
- const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
- try{
-  const before=fs.fstatSync(fd);need(before.isFile()&&before.uid===0&&before.nlink===1&&!(before.mode&0o222)&&before.size>0&&before.size<=8192);
-  const raw=Buffer.alloc(before.size+1);let used=0;while(used<raw.length){const size=fs.readSync(fd,raw,used,raw.length-used,null);if(!size)break;used+=size;}
-  const after=fs.fstatSync(fd),named=fs.lstatSync(file);
-  need(used===before.size&&after.size===before.size&&after.mtimeMs===before.mtimeMs&&after.ctimeMs===before.ctimeMs&&named.ino===before.ino&&named.dev===before.dev);
-  const text=new TextDecoder('utf8',{fatal:true}).decode(raw.subarray(0,used)),parsed=JSON.parse(text);need(canonicalJson(parsed)===text);
-  return validateMigrationAdmission(parsed,operationId);
- }finally{fs.closeSync(fd);}
+ need(path.isAbsolute(file)&&path.normalize(file)===file);const parent=path.dirname(file);
+ const validFile=(value:fs.Stats)=>value.isFile()&&value.uid===0&&!(value.mode&0o222)&&value.size>0&&value.size<=8192;
+ const same=(a:fs.Stats,b:fs.Stats)=>['dev','ino','size','uid','gid','mode','nlink','mtimeMs','ctimeMs'].every(key=>a[key as keyof fs.Stats]===b[key as keyof fs.Stats]);
+ for(let attempt=0;attempt<2;attempt++){
+  const dir=fs.lstatSync(parent);
+  need(dir.isDirectory()&&!dir.isSymbolicLink()&&dir.uid===0&&!(dir.mode&0o022)&&fs.realpathSync(parent)===parent);
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+  try{
+   const before=fs.fstatSync(fd);need(validFile(before)&&(before.nlink===1||before.nlink===0));
+   const raw=Buffer.alloc(before.size+1);let used=0;while(used<raw.length){const size=fs.readSync(fd,raw,used,raw.length-used,null);if(!size)break;used+=size;}
+   const after=fs.fstatSync(fd),named=fs.lstatSync(file),parentAfter=fs.lstatSync(parent);
+   need(parentAfter.isDirectory()&&!parentAfter.isSymbolicLink()&&parentAfter.dev===dir.dev&&parentAfter.ino===dir.ino&&parentAfter.uid===dir.uid&&parentAfter.gid===dir.gid&&parentAfter.mode===dir.mode&&fs.realpathSync(parent)===parent);
+   need(validFile(named)&&named.nlink===1);
+   if(named.ino!==before.ino||named.dev!==before.dev){
+    // Root publishes phases by atomic rename. Discard the old descriptor and
+    // validate the replacement from scratch once; never accept mixed snapshots.
+    need(attempt===0);continue;
+   }
+   need(before.nlink===1&&used===before.size&&same(before,after)&&same(before,named));
+   const text=new TextDecoder('utf8',{fatal:true}).decode(raw.subarray(0,used)),parsed=JSON.parse(text);need(canonicalJson(parsed)===text);
+   return validateMigrationAdmission(parsed,operationId);
+  }finally{fs.closeSync(fd);}
+ }
+ throw Error('migration_admission_unavailable');
 }
 
 /** One migration activation barrier. Root owns the mounted record. No timer,
@@ -46,9 +59,10 @@ export function createMigrationAdmission(service:ServiceProfile,options:{env?:No
  const operationId=env.PQC_MIGRATION_OPERATION??'';if(enabled)need(UUID.test(operationId));
  const read=options.read??readMigrationAdmission,pollMs=options.pollMs??250;need(Number.isSafeInteger(pollMs)&&pollMs>=50&&pollMs<=1000);
  let stopped=false,failed=false,started=false,ready=!enabled,starting:Promise<void>|undefined,timer:NodeJS.Timeout|undefined;
- let startWork:(()=>Promise<void>)|undefined,onFault:(()=>void)|undefined,released=false;
+ let startWork:(()=>Promise<void>)|undefined,onFault:(()=>void)|undefined,released=false,faultNotified=false;
  function current(){if(!enabled)return null;return read(file,operationId);}
- function fault(){if(failed)return;failed=true;ready=false;if(timer)clearInterval(timer);timer=undefined;onFault?.();}
+ function notifyFault(){if(!failed||faultNotified||!onFault)return;faultNotified=true;onFault();}
+ function fault(){if(!failed){failed=true;ready=false;if(timer)clearInterval(timer);timer=undefined;}notifyFault();}
  function phase(){try{return current()?.phase??'released';}catch{fault();return 'failed';}}
  function check(){if(stopped||failed)return;const value=phase();if(released&&value!=='released'){fault();return;}
   if(value==='released'&&startWork&&!started){released=true;started=true;ready=false;starting=Promise.resolve().then(async()=>{
@@ -68,6 +82,7 @@ export function createMigrationAdmission(service:ServiceProfile,options:{env?:No
   status(){const value=phase();return{enabled,operationId:enabled?operationId:null,phase:value,businessReady:ready&&!failed&&!stopped,failed};},
   async startBusiness(work:()=>Promise<void>|void,failedCallback:()=>void){
    need(!startWork&&!stopped);onFault=failedCallback;startWork=async()=>{await work();};ready=false;
+   if(failed){notifyFault();return;}
    check();if(enabled&&!failed){timer=setInterval(check,pollMs);timer.unref();}
    if(starting)await starting;
   },

@@ -29,7 +29,7 @@ async function fixture() {
   const keys=jose.createLocalJWKSet({keys:[{...await jose.exportJWK(ed.publicKey),kid:'ed'}, {...await jose.exportJWK(ec.publicKey),kid:'ec'}]});
   const signing={...jose,createRemoteJWKSet:()=>keys};
   const publicReader=load('account/server/src/sso-public-jwks.ts',{jose:signing});
-  const policy=load('account/server/src/signature-policy.ts',{'./pqc/runtime.js':accountRuntime});
+  const policy=load('account/server/src/signature-policy.ts',{'node:crypto':crypto,'./pqc/runtime.js':accountRuntime});
   const oidcCrypto=load('account/server/src/oidc-crypto.ts',{'node:crypto':crypto,jose:signing,
     './signature-policy.js':policy,'./backchannel-v2.js':{}});
   const oidc=load('account/server/src/oidc.ts',{'node:crypto':crypto,jose:signing,'./config.js':{config},

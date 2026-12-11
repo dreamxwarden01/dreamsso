@@ -29,3 +29,23 @@ test('Account ID provenance uses the installed runtime artifact verifier after a
   fake = true; await assert.rejects(client.verifyIdTokenWithEvidence(token, 'bound'));
   assert.equal(artifactCalls, 3, 'failed installed verifier never falls back to direct JOSE');
 });
+
+test('Account refuses a genuine runtime artifact for a different token, peer or signing purpose',async t=>{
+ const f=await runtimePair(AccountRuntime as any);t.after(f.close);f.clock.value.wallTimeMs=Date.now();
+ const {verifiedArtifactEvidence}=await import('../../account/server/src/signature-policy.js');
+ const legacyKeys=async()=>{throw Error('Legacy must not run');};
+ const policy=await f.b.runtime.verification(f.a.issuer,'oidc-id-token',{legacyKeys});
+ const now=Math.floor(Date.now()/1000),claims={nonce:'bound',azp:f.b.issuer,sid:randomUUID()};
+ const sign=(typ:string,jti:string)=>new SignJWT(claims).setSubject(randomUUID()).setJti(jti).setProtectedHeader({alg:'ML-DSA-65',kid:f.a.keys.operationalPublic.kid,typ})
+  .setIssuer(f.a.issuer).setAudience(f.b.issuer).setIssuedAt(now).setExpirationTime(now+60).sign(f.a.keys.operational.privateKey);
+ const token=await sign('JWT','first'),different=await sign('JWT','second');
+ const artifact=await policy.verifyArtifact(token,{audience:f.b.issuer,typ:'JWT'},()=>{});
+ assert.equal(verifiedArtifactEvidence(artifact,f.a.issuer,f.b.issuer).kid,f.a.keys.operationalPublic.kid);
+ assert.throws(()=>verifiedArtifactEvidence(artifact,f.a.issuer,'different-client'),/invalid_verified_provenance/);
+ const replaced=verificationPolicy({...policy,verifyArtifact:async()=>artifact});
+ await assert.rejects(replaced.verifyArtifact!(different,{audience:f.b.issuer,typ:'JWT'},()=>{}),/invalid_verified_provenance/);
+ assert.equal(await replaced.verifyArtifact!(token,{audience:f.b.issuer,typ:'JWT'},()=>{}),artifact);
+ const events=await f.b.runtime.verification(f.a.issuer,'event-envelope',{legacyKeys}),eventToken=await sign('events-v2+jwt','event');
+ const eventArtifact=await events.verifyArtifact(eventToken,{audience:f.b.issuer,typ:'events-v2+jwt'},()=>{});
+ assert.throws(()=>verifiedArtifactEvidence(eventArtifact,f.a.issuer,f.b.issuer),/invalid_verified_provenance/);
+});

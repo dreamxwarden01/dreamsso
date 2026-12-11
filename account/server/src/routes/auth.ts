@@ -68,9 +68,10 @@ ${BRAND_HEAD}<body style="font-family:var(--font-ui,Inter,system-ui,sans-serif);
 authRouter.get('/auth/login', async (req, res) => {
   const returnTo = sanitizeReturnTo(req.query.returnTo);
   const { verifier, challenge, state, nonce } = oidc.beginFlow();
-  let handle:string;
-  try{handle=await loginFlows.create({verifier,state,nonce,returnTo});}
+  let handle:string|null;
+  try{handle=await loginFlows.create({verifier,state,nonce,returnTo},req.ip);}
   catch{return res.status(503).type('html').send(renderAuthErrorPage('temporarily_unavailable'));}
+  if(handle===null){res.setHeader('Cache-Control','no-store');res.setHeader('Retry-After','60');return res.status(429).type('html').send(renderAuthErrorPage('too_many_attempts'));}
   res.cookie(FLOW_COOKIE, handle, cookieOpts(req, 10 * 60 * 1000));
   res.redirect(oidc.authorizeUrl({ challenge, state, nonce }));
 });

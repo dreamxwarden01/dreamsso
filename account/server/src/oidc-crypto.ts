@@ -31,7 +31,7 @@ export function createAccountOidcCrypto(deps:AccountOidcCryptoDependencies) {
     };
     if(policy.verifyArtifact){
       const artifact=await policy.verifyArtifact(idToken,{audience:clientId,typ:'JWT'},validateClaims);
-      return{payload:artifact.payload,evidence:verifiedArtifactEvidence(artifact,issuer)};
+      return{payload:artifact.payload,evidence:verifiedArtifactEvidence(artifact,issuer,clientId)};
     }
     // Explicit compatibility providers keep their complete original JOSE and
     // flow checks. A failing installed PQ verifier is never caught/fallen back.

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { Redis } from 'ioredis';
+import * as sessionSignaturePolicy from '../account/server/src/session-signature-policy.js';
 
 // This file is run only by the disposable-database fixture runner. Never import
 // Account's config/redis modules: they load real environment and connect eagerly.
@@ -27,10 +28,22 @@ test('Account session Lua preserves expiry and index integrity across late write
   };
   const source = fs.readFileSync(new URL('../account/server/src/session.ts', import.meta.url), 'utf8');
   const output = ts.transpileModule(source, { compilerOptions: { esModuleInterop: true, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const policyRuntimeSource = fs.readFileSync(new URL('../account/server/src/session-signature-runtime.ts', import.meta.url), 'utf8');
+  const policyRuntimeCode = ts.transpileModule(policyRuntimeSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   function loadSession() {
+  // Use the real gate/runtime with an explicit legacy fixture issuer, without
+  // importing Account's eager configuration or Redis connection modules.
+  const signatureRuntime: any = {};
+  vm.runInNewContext(policyRuntimeCode, { exports: signatureRuntime, require: (id: string) => {
+    if (id === './session-signature-policy.js') return sessionSignaturePolicy;
+    if (id === './config.js') return { config: { issuer: 'https://sso.example.invalid' } };
+    throw Error('unexpected signature dependency: ' + id);
+  } });
   const exported: any = {};
   vm.runInNewContext(output, { exports: exported, require: (id: string) => {
     if (id === 'node:crypto') return crypto;
+    if (id === './session-signature-policy.js') return sessionSignaturePolicy;
+    if (id === './session-signature-runtime.js') return signatureRuntime;
     if (id === './redis.js') return { redis: injectedRedis };
     if (id === './config.js') return { config: { sessionTtl: 60 } };
     throw Error('unexpected dependency: ' + id);

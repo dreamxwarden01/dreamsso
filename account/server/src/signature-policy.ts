@@ -1,4 +1,5 @@
 import type {JWTVerifyGetKey,SignJWT} from 'jose';
+import {createHash} from 'node:crypto';
 import type {SignatureAlgorithm} from './backchannel-v2.js';
 import {requireVerifiedJwtArtifact,type RuntimeVerificationPolicy,type VerifiedJwtArtifact} from './pqc/runtime.js';
 
@@ -47,7 +48,8 @@ export function verificationPolicy(value:AccountVerificationPolicy):{keys:JWTVer
   return{keys,algorithms:algorithms.map(selectedAlgorithm),assertCurrent:header=>current.call(value,header),...(metadata?{metadata}: {}),
     ...(value.artifactRequired?{artifactRequired:true as const}:{}),
     ...(verifyArtifact?{verifyArtifact:async(token,options,validateClaims)=>{
-      const artifact=await verifyArtifact.call(value,token,options,validateClaims);requireVerifiedJwtArtifact(artifact);return artifact;
+      const artifact=await verifyArtifact.call(value,token,options,validateClaims);requireVerifiedJwtArtifact(artifact);
+      if(artifact.tokenDigest!==createHash('sha256').update(token).digest('hex'))throw Error('invalid_verified_provenance');return artifact;
     }}:{}),
     ...(metadataFor?{metadataFor:async(header:VerifiedSignatureHeader)=>{
       const result=await metadataFor.call(value,header);if(result===null)return null;
@@ -55,9 +57,10 @@ export function verificationPolicy(value:AccountVerificationPolicy):{keys:JWTVer
       return{revision:result.revision,policy:result.policy};
     }}:{})};
 }
-export function verifiedArtifactEvidence(value:VerifiedJwtArtifact,issuer:string):VerificationEvidence {
+export function verifiedArtifactEvidence(value:VerifiedJwtArtifact,issuer:string,clientId:string):VerificationEvidence {
   requireVerifiedJwtArtifact(value);
-  if(value.metadata.issuer!==issuer||value.metadata.kid!==value.protectedHeader.kid||value.metadata.algorithm!==value.protectedHeader.alg)
+  if(value.metadata.issuer!==issuer||value.metadata.peer!==clientId||value.metadata.purpose!=='oidc-id-token'
+    ||value.metadata.kid!==value.protectedHeader.kid||value.metadata.algorithm!==value.protectedHeader.alg)
     throw Error('invalid_verified_provenance');
   return{issuer,algorithm:value.metadata.algorithm,kid:value.metadata.kid,revision:value.metadata.revision,policy:value.metadata.policy};
 }
