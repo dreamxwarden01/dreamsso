@@ -1,3 +1,6 @@
+import {createMigrationAdmission} from './pqc/migrationAdmission.js';
+import {initializePqTrust,currentPqRuntime,handlePqHttp,pqConfigurationDeclared,closePqTrust,forceClosePqTrust,startPqRotationScheduler,quiescePqRotationScheduler} from './pqcBootstrap.js';
+import {applicationTrust} from './applicationTrust.js';
 import { brandRouter } from './branding.js';
 import {ServiceLifecycle,installShutdownSignals,safeLifecycleError} from './lifecycle.js';
 import {closeS2SFetch,destroyS2SFetch} from './s2sFetch.js';
@@ -51,15 +54,18 @@ import { runMigrations } from './db/migrations.js';
 import crypto from 'node:crypto';
 import { render404Page } from './views.js';
 
+const migrationAdmission=createMigrationAdmission('sso');
+let serverListening=false;
 const lifecycle=new ServiceLifecycle({
- quiesce:()=>{stopEventPump();stopInvitationMail();appIcons.stop();},
- drain:async()=>{await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);await settleMailReservationCleanup();},
+ quiesce:()=>{migrationAdmission.stop();quiescePqRotationScheduler();stopEventPump();stopInvitationMail();appIcons.stop();},
+ drain:async()=>{await migrationAdmission.settle();await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);await settleMailReservationCleanup();await closePqTrust();},
  close:async()=>{const results=await Promise.allSettled([closeS2SFetch(),pool.end(),redis.quit()]);if(results.some(result=>result.status==='rejected'))throw Error('Client cleanup failed.');},
- force:()=>{redis.disconnect();destroyS2SFetch();},
+ force:()=>{forceClosePqTrust();redis.disconnect();destroyS2SFetch();},
  exit:code=>process.exit(code),report:code=>console.warn('DreamSSO lifecycle: '+code),
 });
 installShutdownSignals(lifecycle);
 const app = express();
+app.use((req,res,next)=>{if(!migrationAdmission.handle(req,res))next();});
 app.use((_req,res,next)=>{if(lifecycle.stopping){res.set({'Connection':'close','Cache-Control':'no-store'}).status(503).json({error:'service_stopping'});return;}next();});
 app.set('trust proxy', 1); // behind Caddy (dev) / OpenResty (prod)
 app.disable('x-powered-by');
@@ -79,6 +85,7 @@ app.use(securityHeaders);
 app.use(cookieParser());
 // The setup gate still protects the event channel before any body is parsed.
 app.use(brandRouter);
+app.use((req,res,next)=>{void handlePqHttp(req,res).then(handled=>{if(!handled)next();},()=>{if(!res.headersSent)res.status(503).json({error:'trust_unavailable'});});});
 app.use(setupGate);
 app.use(createJwksRouter(()=>getJwks()));
 app.use(EVENT_PATH, eventForm);
@@ -138,7 +145,7 @@ app.use(createAccessStateRouter<AccessStateClient>({
     const { rows } = await pool.query<AccessStateClient>('SELECT client_id, jwks, jwks_uri, disabled_at FROM oauth_clients WHERE client_id = $1', [clientId]);
     return rows[0] ?? null;
   },
-  keySet: clientKeySet,
+  verification: (client,context)=>applicationTrust().clientVerification(client,'access-state-query',context??{operation:'access_state'}),
   readStates: (clientId, subjects) => readAccessStates(pool, clientId, subjects),
   readSnapshot: (clientId, subjects) => readAccessStateSnapshot(pool, clientId, subjects),
 }));
@@ -149,8 +156,8 @@ app.use(createAccessStateV2Router<AccessStateClient>({
     const { rows } = await pool.query<AccessStateClient>('SELECT client_id, jwks, jwks_uri, disabled_at FROM oauth_clients WHERE client_id = $1', [clientId]);
     return rows[0] ?? null;
   },
-  keySet: clientKeySet,
-  signReply:async(request,snapshot)=>{const {kid,privateKey}=await getSigningKey();return signAccessReplyV2(request,snapshot,{issuer:config.issuer,kid,key:privateKey});},
+  verification: (client,context)=>applicationTrust().clientVerification(client,'access-state-query',context??{operation:'access_state'}),
+  signReply:async(request,snapshot)=>{const signer=await applicationTrust().signer(request.issuer,'access-state-reply');const token=await signAccessReplyV2(request,snapshot,{issuer:config.issuer,...signer});await signer.assertCurrent();return token;},
   readStates: (clientId, subjects) => readAccessStates(pool, clientId, subjects),
   readSnapshot: (clientId, subjects) => readAccessStateSnapshot(pool, clientId, subjects),
 }));
@@ -161,9 +168,12 @@ app.get('/healthz', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
     await redis.ping();
-    res.json({ status: 'ok', db: 'up', redis: 'up', issuer: config.issuer, backchannel_protocol:backchannelReadiness() });
+    const pq = currentPqRuntime();
+    await pq?.initializeLocal();
+    res.json({ status: 'ok', db: 'up', redis: 'up', issuer: config.issuer, backchannel_protocol:backchannelReadiness(),
+      ...(pq ? {pqc:{local_state:'ready',serving:pq.serving}} : {}) });
   } catch (err) {
-    res.status(503).json({ status: 'degraded', error: (err as Error).message });
+    res.status(503).json({ status: 'degraded', error: currentPqRuntime() ? 'service_unavailable' : (err as Error).message });
   }
 });
 
@@ -189,7 +199,9 @@ app.use(async (req, res) => {
 });
 
 async function main() {
+  await initializePqTrust();
   await resolveSetupState();
+  if(pqConfigurationDeclared()&&!isSetupComplete())throw Error('pqc_setup_unavailable');
   if(lifecycle.stopping)return;
 
   // First-run: boot in setup mode (no DB writes, no pumps) and serve only /setup.
@@ -208,13 +220,14 @@ async function main() {
   // The unconfigured installer branch above still starts without a database.
   await runMigrations({ strict: true });
   await assertEmailChangeSchema();
+  const signingStatus = currentPqRuntime() ? 'pinned directory trust' : 'signing kid ' + (await getSigningKey()).kid;
+  await migrationAdmission.startBusiness(async()=>{
   await appIcons.initialize();
   if(lifecycle.stopping)return;
   // Apply current creator/role eligibility to legacy invitations before serving requests.
   await withRoleTransaction(async()=>{});
   if(lifecycle.stopping)return;
 
-  const { kid } = await getSigningKey();
   if(lifecycle.stopping)return;
   // DB backstop: prune sessions past the idle/absolute windows (hourly + at boot).
   lifecycle.every(cleanExpiredSessions, 60 * 60 * 1000);
@@ -224,8 +237,12 @@ async function main() {
   let mailRunning=false;
   lifecycle.every(async()=>{if(mailRunning)return;mailRunning=true;try{await drainInvitationMail();}finally{mailRunning=false;}}, 2000);
   startEventPump(); // boot drain + 60s retry sweep + archive pruning
+  if(serverListening&&!lifecycle.stopping)startPqRotationScheduler();
+  },()=>{void lifecycle.stop(1);});
   lifecycle.listen(()=>app.listen(config.port, () => {
-    console.log(`DreamSSO listening on :${config.port} — issuer ${config.issuer} — signing kid ${kid}`);
+    serverListening=true;
+    if(!lifecycle.stopping&&!migrationAdmission.held())startPqRotationScheduler();
+    console.log(`DreamSSO listening on :${config.port} — issuer ${config.issuer} — ${signingStatus}`);
   }));
 }
 

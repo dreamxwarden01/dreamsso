@@ -1,3 +1,5 @@
+import { applicationTrust } from '../applicationTrust.js';
+import { signSelected } from '../signaturePolicy.js';
 import crypto from 'node:crypto';
 import { adminReturnPath } from '../adminReturnPath.js';
 import path from 'node:path';
@@ -12,8 +14,11 @@ import { createTxn } from '../oidc/transactions.js';
 import { hasPerm } from '../rbac/index.js';
 import { countAuthenticators } from '../mfa.js';
 import { countPasskeys } from '../webauthn.js';
-import { getJwks, rotateSigningKey, getSigningKey, getSigningKeyStatus } from '../keys.js';
+import { getJwks, rotateSigningKey, getSigningKeyStatus } from '../keys.js';
 import {readClientKeyStatus} from '../clientKeyStatus.js';
+import {currentPqRuntime} from '../pqcBootstrap.js';
+import {operationId} from '../pqc/preparedRotation.js';
+import {relayKeyControl} from '../pqc/keyControlRelay.js';
 import { verifyJwksUri, publicKeySet } from '../clientKeys.js';
 import { SignJWT } from 'jose';
 import { s2sFetch } from '../s2sFetch.js';
@@ -570,6 +575,8 @@ adminRouter.delete('/admin/api/clients/:id', requireCsrf, async (req: AdminReque
 
 // --- signing keys ---
 adminRouter.get('/admin/api/keys', async (_req: AdminRequest, res: Response) => {
+  const pq=currentPqRuntime();
+  if(pq){try{return res.json(await pq.keyStatus());}catch{return res.status(503).json({error:'key_status_unavailable'});}}
   const rotation=await getSigningKeyStatus();
   const { rows } = await pool.query(
     `SELECT kid, alg, status, created_at, activated_at, retired_at, published_at, activate_after
@@ -592,7 +599,13 @@ adminRouter.get('/admin/api/keys', async (_req: AdminRequest, res: Response) => 
 
 // Publication precedes activation. Repeated requests while pending keep the
 // existing operation; resolve an uncertain response through GET status first.
-adminRouter.post('/admin/api/keys/rotate', requireCsrf, async (_req: AdminRequest, res: Response) => {
+adminRouter.post('/admin/api/keys/rotate', requireCsrf, async (req: AdminRequest, res: Response) => {
+  const pq=currentPqRuntime();
+  if(pq){
+    let id:string;try{id=operationId(req.body?.operation_id);}catch{return res.status(400).json({error:'invalid_rotation_operation'});}
+    try{await pq.startRotation(id);return res.status(202).json(await pq.keyStatus(id));}
+    catch{return res.status(503).json({error:'key_rotation_unavailable'});}
+  }
   const status=await rotateSigningKey();
   res.status(status.state==='pending'?202:200).json(status);
 });
@@ -601,18 +614,23 @@ adminRouter.post('/admin/api/keys/rotate', requireCsrf, async (_req: AdminReques
 // with it), so this relays a short-lived SSO-signed request to the portal's
 // internal endpoint; the portal generates + publishes the new key itself and
 // we pick it up via its jwks_uri on the next unknown kid.
-adminRouter.post('/admin/api/account-portal/rotate-client-key', requireCsrf, async (_req: AdminRequest, res: Response) => {
+adminRouter.post('/admin/api/account-portal/rotate-client-key', requireCsrf, async (req: AdminRequest, res: Response) => {
+  if(currentPqRuntime()){
+    let id:string;try{id=operationId(req.body?.operation_id);}catch{return res.status(400).json({error:'invalid_rotation_operation'});}
+    try{return res.status(202).json(await pqPortalKeyControl('rotate',id));}
+    catch{return res.status(502).json({error:'portal_status_unavailable'});}
+  }
   const portal = ((await getSetting('account_portal_url', config.accountPortalUrl))!).replace(/\/+$/, '');
-  const { kid, privateKey } = await getSigningKey();
+  const signer = await applicationTrust().signer(config.accountClientId, 'key-control');
   const now = Math.floor(Date.now() / 1000);
-  const token = await new SignJWT({})
-    .setProtectedHeader({ alg: 'EdDSA', kid, typ: 'rotate+jwt' })
+  const token = await signSelected(new SignJWT({})
+    .setProtectedHeader({ alg: signer.algorithm, kid: signer.kid, typ: 'rotate+jwt' })
     .setIssuer(config.issuer)
     .setAudience(config.accountClientId)
     .setIssuedAt(now)
     .setExpirationTime(now + 60)
     .setJti(crypto.randomUUID())
-    .sign(privateKey);
+    , signer);
   let r: globalThis.Response;
   try {
     r = await s2sFetch(portal + '/internal/rotate-client-key', {
@@ -630,11 +648,15 @@ adminRouter.post('/admin/api/account-portal/rotate-client-key', requireCsrf, asy
 });
 
 adminRouter.get('/admin/api/account-portal/client-key',async(_req:AdminRequest,res:Response)=>{
+  if(currentPqRuntime()){
+    try{return res.json(await pqPortalKeyControl('status'));}
+    catch{return res.status(502).json({error:'portal_status_unavailable'});}
+  }
   const portal=((await getSetting('account_portal_url',config.accountPortalUrl))!).replace(/\/+$/,'');
-  const {kid,privateKey}=await getSigningKey(),now=Math.floor(Date.now()/1000);
-  const token=await new SignJWT({method:'GET',path:'/internal/rotate-client-key'})
-    .setProtectedHeader({alg:'EdDSA',kid,typ:'client-key-status+jwt'}).setIssuer(config.issuer)
-    .setAudience(config.accountClientId).setIssuedAt(now).setExpirationTime(now+60).setJti(crypto.randomUUID()).sign(privateKey);
+  const signer=await applicationTrust().signer(config.accountClientId,'key-control'),now=Math.floor(Date.now()/1000);
+  const token=await signSelected(new SignJWT({method:'GET',path:'/internal/rotate-client-key'})
+    .setProtectedHeader({alg:signer.algorithm,kid:signer.kid,typ:'client-key-status+jwt'}).setIssuer(config.issuer)
+    .setAudience(config.accountClientId).setIssuedAt(now).setExpirationTime(now+60).setJti(crypto.randomUUID()),signer);
   try{
     const result=await s2sFetch(portal+'/internal/rotate-client-key',{
       method:'GET',redirect:'error',headers:{Authorization:'Bearer '+token,Accept:'application/json'},signal:AbortSignal.timeout(5000)});
@@ -642,6 +664,19 @@ adminRouter.get('/admin/api/account-portal/client-key',async(_req:AdminRequest,r
     return res.json(await readClientKeyStatus(result));
   }catch{return res.status(502).json({error:'portal_status_unavailable'});}
 });
+
+async function pqPortalKeyControl(action:'status'|'rotate',id?:string){
+  const pq=currentPqRuntime();if(!pq)throw Error('pq_unavailable');
+  return relayKeyControl({issuer:config.issuer,audience:config.accountClientId,origin:pq.peerOrigin(config.accountClientId),
+    path:'/internal/rotate-client-key',action,...(id?{operationId:id}:{}),
+    signer:await applicationTrust().signer(config.accountClientId,'key-control'),transport:s2sFetch,
+    verification:async()=>{
+      const {rows}=await pool.query('SELECT client_id,jwks_uri,jwks FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL',[config.accountClientId]);
+      if(!rows[0])throw Error('portal_unavailable');
+      const policy=await applicationTrust().clientVerification(rows[0],'key-control',{operation:'client_assertion'});
+      if(!policy)throw Error('portal_unavailable');return policy;
+    }});
+}
 
 // --- service-to-service mTLS (client certificate presented at the CF edge) ---
 adminRouter.get('/admin/api/mtls', async (_req: AdminRequest, res: Response) => {

@@ -1,3 +1,4 @@
+import * as sessionSignaturePolicy from '../account/server/src/session-signature-policy.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,12 +11,13 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import ts from 'typescript';
 import {createClientKeyRouter} from '../account/server/src/routes/client-key.js';
+import * as signaturePolicy from '../account/server/src/signature-policy.js';
 
 const read=(name:string)=>fs.readFileSync(new URL('../account/server/src/'+name,import.meta.url),'utf8');
 function compiled(source:string){return ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;}
 function functions(name:string,names:string[]){const text=read(name),tree=ts.createSourceFile(name,text,ts.ScriptTarget.Latest,true);return tree.statements
   .filter(node=>ts.isFunctionDeclaration(node)&&names.includes(node.name?.text??'')).map(node=>node.getText(tree).replace('export ','')).join('\n');}
-function load(name:string,dependencies:Record<string,unknown>){const exports:Record<string,any>={};vm.runInNewContext(compiled(read(name)),{exports,URL,URLSearchParams,Buffer,Date,AbortSignal,
+function load(name:string,dependencies:Record<string,unknown>){dependencies={'../session-signature-policy.js':sessionSignaturePolicy,...dependencies};const exports:Record<string,any>={};vm.runInNewContext(compiled(read(name)),{exports,URL,URLSearchParams,Buffer,Date,AbortSignal,
   console:{error(){},log(){}},require(id:string){assert.ok(Object.hasOwn(dependencies,id),id);return dependencies[id];}});return exports;}
 
 test('declared private intent blocks actual auth, API, events and rotation routes until required config and source presence are ready',async()=>{
@@ -36,7 +38,7 @@ test('declared private intent blocks actual auth, API, events and rotation route
       const config={issuer:'https://sso.invalid',internal:'https://sso.invalid',redirectUri:'https://account.invalid/auth/callback',clientId:'account',clientKeyFile:path.join(root,'legacy.json'),
         clientPrivateStoreFile:source,backchannelProtocol:2,redisUrl:'redis://must-not-connect.invalid',...patch};
       const calls={route:0,network:0,key:0,session:0};const trap=(kind:keyof typeof calls)=>()=>{calls[kind]++;throw Error('Gate bypassed.');};
-      const scope:Record<string,any>={config,fs,path,crypto,OPEN_PATHS:new Set(['/healthz']),isSetupComplete:()=>false,
+      const scope:Record<string,any>={pq:null,startAccountPq:async()=>null,legacyAccountTrust:{},requirePqClientKeyManagement(){},config,fs,path,crypto,OPEN_PATHS:new Set(['/healthz']),isSetupComplete:()=>false,
         renderUnavailablePage:()=>'<h1>Temporarily unavailable</h1>',publicClientJwks:trap('key'),redis:{ping:trap('network')},checkLogoutV2Readiness:trap('network')};
       vm.runInNewContext(compiled(functions('config.ts',['isSetupSealed','isConfigured'])+'\n'+functions('routes/setup.ts',['serveUnavailable','setupGate'])+
         '\nglobalThis.early='+early+';\nglobalThis.health='+health+';'),scope);
@@ -44,7 +46,7 @@ test('declared private intent blocks actual auth, API, events and rotation route
       const boot={tokens:0,listeners:0};
       Object.assign(scope,{resolveSetupState(){},ensureSetupToken(){boot.tokens++;throw Error('Sealed setup must not generate a token.');},clearSetupToken(){},
         console:{log(){}},lifecycle:{listen(start:()=>unknown){return start();}},app:{listen(_port:unknown,ready:()=>void){boot.listeners++;ready();return{};}}});
-      vm.runInNewContext(compiled(functions('server.ts',['main'])+'\nglobalThis.main=main;'),scope);scope.main();
+      vm.runInNewContext(compiled(functions('server.ts',['main'])+'\nglobalThis.main=main;'),scope);await scope.main();
       assert.deepEqual(boot,{tokens:0,listeners:1},'the actual boot branch may listen degraded but never opens first-run setup');
       const app=express();app.use(scope.early);app.use(cookieParser());app.use(express.json());app.use(express.urlencoded({extended:false}));
       app.get('/healthz',(req,res)=>Promise.resolve(scope.health(req,res)));app.use((_req,_res,next)=>{calls.route++;next();});
@@ -53,8 +55,9 @@ test('declared private intent blocks actual auth, API, events and rotation route
       const api=load('routes/api.ts',{express,'../session.js':{getSession:trap('session'),updateSession:trap('session'),destroySession:trap('session')},'../config.js':{config},
         '../oidc.js':{s2sAssertion:trap('key')},'../s2sFetch.js':{s2sFetch:trap('network')},'./auth.js':{SESSION_COOKIE:'acct_sid'},'../request-source.js':{isTrustedMutation:()=>true}});app.use(api.apiRouter);
       const back=load('routes/backchannel.ts',{express,jose:{jwtVerify:trap('key')},'../sso-public-jwks.js':{createSsoPublicJwks:trap('key')},'../config.js':{config},'../redis.js':{redis:{}},
-        '../session.js':{revokeBySsoSid:trap('session')},'../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{}});app.use(back.backchannelRouter);
-      app.use(createClientKeyRouter({issuer:()=>config.issuer,audience:()=>config.clientId,verificationKey:trap('key'),claimNonce:trap('session'),schedule:trap('key'),status:trap('key')}));
+        '../signature-policy.js':signaturePolicy,
+        '../session.js':{revokeBySsoSid:trap('session')},'../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{signEventReceipt:trap('key')}});app.use(back.backchannelRouter);
+      app.use(createClientKeyRouter({issuer:()=>config.issuer,audience:()=>config.clientId,verification:trap('key'),claimNonce:trap('session'),schedule:trap('key'),status:trap('key')}));
       const server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
       const url='http://127.0.0.1:'+(server.address() as AddressInfo).port;
       try{

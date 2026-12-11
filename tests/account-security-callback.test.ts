@@ -1,3 +1,4 @@
+import * as sessionSignaturePolicy from '../account/server/src/session-signature-policy.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -13,11 +14,13 @@ function callbackFixture(claims: Record<string, unknown>, options: { ttl?: numbe
   const created: { data: any; ttl: number; sid: string }[] = [];
   const dependencies: Record<string, unknown> = {
     express: { Router: () => ({ get: (path: string, handler: Function) => routes.set(path, handler) }) },
+    '../login-flow.js':{loginFlows:{consume:async(id:string,state:string)=>id==='f'.repeat(43)&&state==='fixture-state'?{verifier:'fixture-verifier',state:'fixture-state',nonce:'fixture-nonce',returnTo:'/security?tab=mfa'}:null}},
+    '../session-signature-policy.js':sessionSignaturePolicy,
     '../branding.js': { BRAND_HEAD: '' }, // Presentation-only import; callback assertions remain isolated.
     '../config.js': { config: { sessionTtl: options.ttl ?? 86400 } },
     '../oidc.js': {
       exchangeCode: async () => ({ id_token: 'synthetic-id', access_token: 'synthetic-access', expires_in: 900 }),
-      verifyIdToken: async () => { clock += options.advanceVerificationMs ?? 0; return claims; },
+      verifyIdTokenWithEvidence: async () => { clock += options.advanceVerificationMs ?? 0; return {payload:claims,evidence:null}; },
       userinfo: async () => { userinfoCalls++; return { name: 'Unsigned override', sub: 'wrong-subject', sid: 'wrong-master',
         amr: ['passkey'], auth_time: 2_000_000, email: 'wrong@example.invalid' }; },
     },
@@ -35,7 +38,7 @@ function callbackFixture(claims: Record<string, unknown>, options: { ttl?: numbe
     const res = { destination: '', cleared: [] as string[], cookie: (name: string, value: string, opts: any) => { cookies.push({ name, value, options: opts }); },
       clearCookie(name: string) { this.cleared.push(name); }, redirect(path: string) { this.destination = path; } };
     await routes.get('/auth/callback')!({ secure: true, query: { code: 'synthetic-code', state: 'fixture-state' },
-      cookies: { acct_flow: JSON.stringify({ verifier: 'fixture-verifier', state: 'fixture-state', nonce: 'fixture-nonce', returnTo: '/security?tab=mfa' }) } }, res);
+      cookies: { acct_flow: 'f'.repeat(43) } }, res);
     return { ...res, cookies };
   };
   return { invoke, created, now: () => clock / 1000, userinfoCalls: () => userinfoCalls };

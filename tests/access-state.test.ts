@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import crypto from 'node:crypto';
@@ -25,7 +26,7 @@ test('signed GET validation, client scoping, read-only failures and legacy routi
   app.post('/backchannel/events', (_req, res) => res.status(204).end());
   app.use(createAccessStateRouter({ issuer: () => ISSUER,
     loadClient: async id => missing || id !== RP ? null : { client_id: RP, disabled_at: disabled ? 'synthetic-date' : null },
-    keySet: () => failKey ? async () => { throw new Error('synthetic key host failure'); } : createLocalJWKSet({ keys: multipleKeys ? [jwk, otherJwk] : rotatedKeys ? [jwk, { ...otherJwk, kid: 'old-key' }] : [jwk] }),
+    verification: () => legacyVerificationPolicy(failKey ? async () => { throw new Error('synthetic key host failure'); } : createLocalJWKSet({ keys: multipleKeys ? [jwk, otherJwk] : rotatedKeys ? [jwk, { ...otherJwk, kid: 'old-key' }] : [jwk] })),
     readStates: async (id, subjects) => { reads++;assert.equal(id, RP);assert.deepEqual(subjects, [SUBJECT]);if (failRead) throw new Error('synthetic failure');return incomplete ? [] : [state]; },
   }));
   const server = app.listen(0, '127.0.0.1');await new Promise<void>(resolve => server.once('listening', resolve));
@@ -66,12 +67,12 @@ test('unavailability diagnostics correlate stages without exposing credentials o
   const app = express();
   app.use(createAccessStateRouter({ issuer: () => ISSUER,
     loadClient: async () => { if (fault === 'load_client') throw Object.assign(new Error(secret), { code: '08006' });return { client_id: RP, disabled_at: null }; },
-    keySet: (_client, context) => {
+    verification: (_client, context) => {
       assert.equal(context?.operation, 'access_state');assert.match(context?.requestId ?? '', /^[0-9a-f-]{36}$/);
       if (fault === 'key_config') throw new Error(secret);
       if (fault === 'missing_key') return null;
-      if (fault === 'key_resolution') return async () => { throw Object.assign(new Error(secret), { code: 'EPERM' }); };
-      return createLocalJWKSet({ keys: [jwk] });
+      if (fault === 'key_resolution') return legacyVerificationPolicy(async () => { throw Object.assign(new Error(secret), { code: 'EPERM' }); });
+      return legacyVerificationPolicy(createLocalJWKSet({ keys: [jwk] }));
     },
     readStates: async () => { if (fault === 'read_states') throw Object.assign(new Error(secret), { code: '42703' });return fault === 'read_shape' ? [] : [state]; },
     diagnostic: event => diagnostics.push(event),

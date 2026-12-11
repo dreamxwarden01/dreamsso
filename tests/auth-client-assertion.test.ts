@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { generateKeyPair, exportJWK, SignJWT, createLocalJWKSet, errors } from 'jose';
@@ -18,7 +19,7 @@ function fixture(options: { unavailable?: boolean; disabled?: boolean; unknown?:
   const claimed = new Set<string>(), ttlValues: number[] = [];
   const verifyOperation = createClientAssertionVerifier({ issuer: () => issuer, now: () => now * 1000,
     loadClient: async id => options.unknown ? null : { client_id: id, disabled_at: options.disabled ? 'disabled' : null },
-    keySet: () => keySet,
+    verification: () => legacyVerificationPolicy(keySet),
     claimNonce: async (key, ttl) => { if (options.unavailable) throw Error('synthetic outage');ttlValues.push(ttl);if (claimed.has(key)) return false;claimed.add(key);return true; },
   });
   const verify = (body: Record<string, unknown>, context = operation, expectedClientId?: string) => verifyOperation(body, context, expectedClientId);
@@ -71,11 +72,11 @@ test('signed operation is required and enforced without a legacy fallback', asyn
 test('replay storage and key storage unavailability fail closed rather than authenticating', async () => {
   await assert.rejects(fixture({ unavailable: true }).verify(await assertion()), ClientAssertionUnavailable);
   const verify = createClientAssertionVerifier({ issuer: () => issuer, now: () => now * 1000,
-    loadClient: async () => { throw Error('synthetic private details'); }, keySet: () => keySet, claimNonce: async () => true });
+    loadClient: async () => { throw Error('synthetic private details'); }, verification: () => legacyVerificationPolicy(keySet), claimNonce: async () => true });
   await assert.rejects(verify(await assertion(), operation), ClientAssertionUnavailable);
   const resolver = (unavailable: boolean) => createClientAssertionVerifier({ issuer: () => issuer, now: () => now * 1000,
     loadClient: async () => ({ client_id: clientId, disabled_at: null }),
-    keySet: () => async () => { if (unavailable) throw Error('synthetic key transport unavailable');throw new errors.JWKSNoMatchingKey(); },
+    verification: () => legacyVerificationPolicy(async () => { if (unavailable) throw Error('synthetic key transport unavailable');throw new errors.JWKSNoMatchingKey(); }),
     claimNonce: async () => { throw Error('Invalid proof must not claim a nonce'); } });
   await assert.rejects(resolver(true)(await assertion(), operation), ClientAssertionUnavailable);
   assert.equal(await resolver(false)(await assertion(), operation), null);
@@ -88,9 +89,9 @@ test('delayed key resolution rechecks current expiry, age and future iat before 
     const ttlValues: number[] = [];
     const verify = createClientAssertionVerifier({ issuer: () => issuer, now: () => clock,
       loadClient: async () => ({ client_id: clientId, disabled_at: null }),
-      keySet: () => async (header, flattened) => {
+      verification: () => legacyVerificationPolicy(async (header, flattened) => {
         const key = await keySet(header, flattened);clock += delaySeconds * 1000;return key;
-      },
+      }),
       claimNonce: async (_key, ttl) => { claims++;ttlValues.push(ttl);return true; },
     });
     assert.equal(await verify(await assertion({ exp: now + lifetime }), operation), expected);
@@ -104,7 +105,7 @@ test('delayed successful nonce claim cannot admit an expired proof and never rel
     let clock = now * 1000;
     const consumed = new Set<string>();
     const verify = createClientAssertionVerifier({ issuer: () => issuer, now: () => clock,
-      loadClient: async () => ({ client_id: clientId, disabled_at: null }), keySet: () => keySet,
+      loadClient: async () => ({ client_id: clientId, disabled_at: null }), verification: () => legacyVerificationPolicy(keySet),
       claimNonce: async key => { await Promise.resolve();consumed.add(key);clock += delaySeconds * 1000;return true; },
     });
     assert.equal(await verify(await assertion(), operation), expected);
@@ -112,7 +113,7 @@ test('delayed successful nonce claim cannot admit an expired proof and never rel
   }
   let clock = now * 1000;
   const verify = createClientAssertionVerifier({ issuer: () => issuer, now: () => clock,
-    loadClient: async () => ({ client_id: clientId, disabled_at: null }), keySet: () => keySet,
+    loadClient: async () => ({ client_id: clientId, disabled_at: null }), verification: () => legacyVerificationPolicy(keySet),
     claimNonce: async () => { clock += 70_000;throw Error('synthetic storage outage'); },
   });
   await assert.rejects(verify(await assertion(), operation), ClientAssertionUnavailable);

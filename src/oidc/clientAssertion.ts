@@ -1,7 +1,8 @@
 import { pool } from '../db.js';
 import { redis } from '../redis.js';
 import { config } from '../config.js';
-import { clientKeySet, type ClientKeyRegistration } from '../clientKeys.js';
+import type { ClientKeyRegistration } from '../clientKeys.js';
+import { applicationTrust } from '../applicationTrust.js';
 import { createClientAssertionVerifier, type AssertionClient, type AssertionOperation } from './clientAssertionValidation.js';
 
 type RegisteredClient = AssertionClient & ClientKeyRegistration;
@@ -12,7 +13,7 @@ const verify = createClientAssertionVerifier<RegisteredClient>({
       'SELECT client_id, jwks, jwks_uri, disabled_at FROM oauth_clients WHERE client_id = $1', [clientId]);
     return rows[0] ?? null;
   },
-  keySet: (client, operation) => clientKeySet(client, { operation: operation.path === '/token' ? 'token' : 'client_assertion' }),
+  verification: (client, operation) => applicationTrust().clientVerification(client, 'client-assertion', { operation: operation.path === '/token' ? 'token' : 'client_assertion' }),
   claimNonce: async (key, ttl) => (await redis.set(key, '1', 'EX', ttl, 'NX')) === 'OK',
 });
 

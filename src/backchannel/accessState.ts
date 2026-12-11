@@ -2,6 +2,7 @@ import { decodeJwt, jwtVerify, errors, type JWTVerifyGetKey } from 'jose';
 import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { safeKeyError, type ClientKeyContext } from '../clientKeys.js';
+import { checkVerificationPolicy, type VerificationPolicy } from '../signaturePolicy.js';
 
 export const ACCESS_STATE_PATH = '/backchannel/access-state';
 export const ACCESS_QUERY_TYPE = 'backchannel-query+jwt';
@@ -27,7 +28,7 @@ export interface AccessStateDependencies<Client extends RegisteredClient> {
   issuer: () => string;
   protocol?: (clientId:string)=>1|2;
   loadClient: (id: string) => Promise<Client | null>;
-  keySet: (client: Client, context?: ClientKeyContext) => JWTVerifyGetKey | null;
+  verification: (client: Client, context?: ClientKeyContext) => VerificationPolicy | null | Promise<VerificationPolicy | null>;
   readStates: (clientId: string, subjects: readonly string[]) => Promise<AccessState[]>;
   readSnapshot?: (clientId: string, subjects: readonly string[]) => Promise<AccessStateSnapshot>;
   now?: () => Date;
@@ -77,14 +78,16 @@ export function createAccessStateRouter<Client extends RegisteredClient>(deps: A
     const now = deps.now?.() ?? new Date();let subjects: string[], requestId: string, keyResolutionFailed = false;
     let keySetupComplete = false;
     try {
-      const keys = deps.keySet(client, { operation: 'access_state', requestId: correlationId });
-      keySetupComplete = true;if (!keys) throw new Error();
+      const selected = await deps.verification(client, { operation: 'access_state', requestId: correlationId });
+      keySetupComplete = true;if (!selected) throw new Error();
+      const policy = checkVerificationPolicy(selected), keys = policy.keys;
+      if (!policy.algorithms.includes('EdDSA')) return res.status(409).json({error:'protocol_unavailable'});
       const audience = deps.issuer().replace(/\/$/, '') + ACCESS_STATE_PATH;
       const resolveKeys: JWTVerifyGetKey = async (header, payload) => {
         try { return await keys(header, payload); }
         catch (error) { if (!(error instanceof errors.JWKSNoMatchingKey) && !(error instanceof errors.JWKSMultipleMatchingKeys)) keyResolutionFailed = true;throw error; }
       };
-      const { payload } = await jwtVerify(token, resolveKeys, {
+      const { payload, protectedHeader } = await jwtVerify(token, resolveKeys, {
         algorithms: ['EdDSA'], typ: ACCESS_QUERY_TYPE, issuer: client.client_id,
         subject: client.client_id, audience, requiredClaims: ['iss', 'sub', 'aud', 'iat', 'exp', 'jti'],
         maxTokenAge: '120 seconds', clockTolerance: 10, currentDate: now,
@@ -101,6 +104,9 @@ export function createAccessStateRouter<Client extends RegisteredClient>(deps: A
       }
       subjects = (payload.subjects as string[]).map(value => value.toLowerCase());
       if (new Set(subjects).size !== subjects.length) return res.status(400).json({ error: 'invalid_subjects' });
+      keyResolutionFailed = true;
+      await policy.assertCurrent(protectedHeader);
+      keyResolutionFailed = false;
       requestId = payload.jti;
     } catch (error) {
       const unavailable = !keySetupComplete || keyResolutionFailed;

@@ -2,9 +2,8 @@
 // videosite's lib/oidc.js. Same DreamSSO OP, same private_key_jwt (RFC 7523,
 // EdDSA) client auth; here jose is a normal import (the BFF is ESM).
 import crypto from 'node:crypto';
+import {accountApplicationTrust,type AccountApplicationTrust} from './account-trust.js';
 import {
-  SignJWT,
-  jwtVerify,
   importJWK,
   type JWTPayload,
 } from 'jose';
@@ -12,18 +11,23 @@ import { config } from './config.js';
 import { s2sFetch } from './s2sFetch.js';
 import { createSsoPublicJwks } from './sso-public-jwks.js';
 import {selectClientSigningKey,getClientKeyStatus,getClientPublicJwks,scheduleClientKeyRotation} from './client-key-store.js';
+import {createAccountOidcCrypto} from './oidc-crypto.js';
+import {LEGACY_ACCOUNT_ALGORITHMS,legacyNoopAssertCurrent,type AccountSigner} from './signature-policy.js';
+export {createAccountOidcCrypto,type AccountOidcCryptoDependencies} from './oidc-crypto.js';
 
 // Each selection reads the durable current identity; only its imported key caches.
-let cachedSigner:{kid:string;key:Awaited<ReturnType<typeof importJWK>>}|undefined;
-async function clientKey() {
+let cachedSigner:AccountSigner|undefined;
+async function clientKey():Promise<AccountSigner> {
   const selected=await selectClientSigningKey(config.clientKeyFile,config.clientPrivateStoreFile);
   // The separate store already returns a freshly validated imported key. Its
   // kid is metadata, not a cache identity; never substitute a previous key.
-  if('key' in selected)return{kid:selected.kid,key:selected.key};
+  if('key' in selected)return{kid:selected.kid,key:selected.key,algorithm:'EdDSA',assertCurrent:legacyNoopAssertCurrent};
   if(cachedSigner?.kid===selected.kid)return cachedSigner;
-  const result={kid:selected.kid,key:await importJWK(selected.jwk,'EdDSA')};cachedSigner=result;return result;
+  const result:AccountSigner={kid:selected.kid,key:await importJWK(selected.jwk,'EdDSA'),algorithm:'EdDSA',assertCurrent:legacyNoopAssertCurrent};cachedSigner=result;return result;
 }
-export const rotateClientKey=()=>scheduleClientKeyRotation(config.clientKeyFile,config.clientPrivateStoreFile);
+let pqRequired=false;
+export function requirePqClientKeyManagement():void{pqRequired=true;}
+export const rotateClientKey=()=>{if(pqRequired)throw Error('pq_rotation_requires_operator');return scheduleClientKeyRotation(config.clientKeyFile,config.clientPrivateStoreFile);};
 export const clientKeyStatus=()=>getClientKeyStatus(config.clientKeyFile,config.clientPrivateStoreFile);
 export const publicClientJwks=()=>getClientPublicJwks(config.clientKeyFile,config.clientPrivateStoreFile);
 
@@ -31,6 +35,13 @@ let _jwks: ReturnType<typeof createSsoPublicJwks> | undefined;
 function jwks() {
   return (_jwks ??= createSsoPublicJwks(new URL(config.internal + '/jwks')));
 }
+// Legacy remains a named source. Required PQ startup installs one complete
+// trusted adapter before requests; failures never fall back to this source.
+export const legacyAccountTrust:AccountApplicationTrust={signer:clientKey,verification:async()=>({keys:jwks(),algorithms:LEGACY_ACCOUNT_ALGORITHMS,assertCurrent:legacyNoopAssertCurrent})};
+export const accountVerification=(purpose:import('./signature-policy.js').AccountVerificationPurpose)=>accountApplicationTrust(legacyAccountTrust).verification(purpose);
+export const accountKeyControlSigner=()=>accountApplicationTrust(legacyAccountTrust).signer('key-control');
+const cryptoClient=createAccountOidcCrypto({context:()=>({issuer:config.issuer,clientId:config.clientId}),
+  selectSigner:purpose=>accountApplicationTrust(legacyAccountTrust).signer(purpose),verification:accountVerification});
 
 export interface Flow {
   verifier: string;
@@ -75,18 +86,7 @@ export function authorizeUrl(p: {
 // verifies it against this client's registered key and pins iss/sub to the
 // account portal's client_id.
 export async function s2sAssertion(path: string): Promise<string> {
-  if (!/^\/[A-Za-z0-9_/-]+$/.test(path) || path.includes('//')) throw new Error('invalid_assertion_path');
-  const {kid,key} = await clientKey();
-  const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({ method: 'POST', path })
-    .setProtectedHeader({ alg: 'EdDSA', kid })
-    .setIssuer(config.clientId)
-    .setSubject(config.clientId)
-    .setAudience(config.issuer)
-    .setIssuedAt(now)
-    .setExpirationTime(now + 60)
-    .setJti(crypto.randomUUID())
-    .sign(key);
+  return cryptoClient.s2sAssertion(path);
 }
 
 export interface TokenResponse {
@@ -124,16 +124,9 @@ export async function exchangeCode(code: string, verifier: string): Promise<Toke
 
 // Verify the id_token signature + iss/aud, and bind the nonce.
 export async function verifyIdToken(idToken: string, expectedNonce: string): Promise<JWTPayload> {
-  if (typeof expectedNonce !== 'string' || !expectedNonce) throw new Error('nonce_mismatch');
-  const { payload } = await jwtVerify(idToken, jwks(), {
-    issuer: config.issuer,
-    audience: config.clientId,
-    algorithms: ['EdDSA'],
-    typ: 'JWT',
-  });
-  if (payload.nonce !== expectedNonce) throw new Error('nonce_mismatch');
-  return payload;
+  return cryptoClient.verifyIdToken(idToken,expectedNonce);
 }
+export const verifyIdTokenWithEvidence=(idToken:string,expectedNonce:string)=>cryptoClient.verifyIdTokenWithEvidence(idToken,expectedNonce);
 
 export async function userinfo(accessToken: string): Promise<Record<string, unknown> | null> {
   const r = await s2sFetch(config.internal + '/userinfo', {
@@ -155,6 +148,5 @@ export function endSessionUrl(): string {
 
 // Called only after an authenticated event request and completed store effects.
 export async function signEventReceipt(request:import('./backchannel-v2.js').EventBinding,result:'completed'|'rejected',code?:import('./backchannel-v2.js').RejectCode):Promise<string>{
- const {signReceiptV2}=await import('./backchannel-v2.js');const {kid,key}=await clientKey();
- return signReceiptV2(request,{issuer:config.clientId,kid,key},result,code);
+ return cryptoClient.signEventReceipt(request,result,code);
 }

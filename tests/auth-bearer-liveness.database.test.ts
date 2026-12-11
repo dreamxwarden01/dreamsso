@@ -1,3 +1,5 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
+import { createLocalJWKSet as legacyLocalKeys } from 'jose';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID, randomBytes } from 'node:crypto';
@@ -20,7 +22,7 @@ test('Account and ordinary userinfo immediately honor current PostgreSQL bearer 
     options: `-c search_path=${schema},public`, application_name: schema });
   const sub = randomUUID(), otherSub = randomUUID(), sid = randomUUID(), otherSid = randomUUID(), issuer = 'https://issuer.example.invalid';
   const keys = await generateKeyPair('EdDSA'), jwk = await exportJWK(keys.publicKey);jwk.kid = 'generated-bearer-state-key';
-  const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', jwks: async () => ({ keys: [jwk] }),
+  const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', verification: async () => legacyVerificationPolicy(legacyLocalKeys({ keys: [jwk] })),
     readState: async (identity, connection) => { const db = connection ?? database;return readAccessTokenState(db, identity, await readSessionWindows(db)); } });
   const userinfo = createUserinfoHandler({ verifyAccessToken: auth.verifyAccessToken, profile: async subject => {
     const { rows } = await database.query('SELECT sub,username,display_name,email,email_verified,avatar FROM identities WHERE sub=$1', [subject]);return rows[0];

@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import express from 'express';
@@ -26,7 +27,7 @@ test('actual signed event route uses its bounded form parser before the global p
   app.use(EVENT_PATH, eventForm);app.use(express.urlencoded({ extended: false }));app.use(express.json());
   app.use(createEventReceiver({ issuer: () => ISSUER, now: () => now,
     loadClient: async id => { clientLoads++;return id === CLIENT ? { client_id: id, disabled_at: null } : null; },
-    keySet: () => createLocalJWKSet({ keys: [jwk] }),
+    verification: () => legacyVerificationPolicy(createLocalJWKSet({ keys: [jwk] })),
     process: async (clientId, time, events) => { assert.equal(clientId, CLIENT);assert.equal(time.iat, now / 1000);assert.ok(events.length);calls++;if (failure) throw failure; },
   }));
   app.post('/ordinary', (_req, res) => res.status(204).end());

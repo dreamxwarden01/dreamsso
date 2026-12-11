@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -16,7 +17,7 @@ test('Redis atomically claims each client assertion across authentication endpoi
   const keys = await generateKeyPair('EdDSA'), jwk = await exportJWK(keys.publicKey);jwk.kid = 'generated-assertion-key';
   const verify = createClientAssertionVerifier({ issuer: () => issuer, now: () => clock,
     loadClient: async id => id === client ? { client_id: client, disabled_at: null } : null,
-    keySet: () => createLocalJWKSet({ keys: [jwk] }),
+    verification: () => legacyVerificationPolicy(createLocalJWKSet({ keys: [jwk] })),
     claimNonce: async (key, ttl) => { stored.add(prefix + key);const result = await redis.set(prefix + key, '1', 'EX', ttl, 'NX');
       if (result === 'OK') clock += delayAfterClaim;return result === 'OK'; },
   });

@@ -1,3 +1,5 @@
+import * as accountTrust from '../account/server/src/account-trust.js';
+import * as sessionSignaturePolicy from '../account/server/src/session-signature-policy.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -5,10 +7,14 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 import ts from 'typescript';
 import * as jose from 'jose';
+import * as rootSignaturePolicy from '../src/signaturePolicy.js';
+import * as accountRuntime from '../account/server/src/pqc/runtime.js';
 
 // Actual BFF modules and actual cryptography with synthetic keys. Only transport,
 // configuration and durable stores are replaced; no real identity or endpoint.
 function load(relative:string,dependencies:Record<string,unknown>) {
+  dependencies={'../login-flow.js':{loginFlows:{consume:()=>{throw Error('unexpected_flow_read');}}},'./session-signature-policy.js':sessionSignaturePolicy,'../session-signature-policy.js':sessionSignaturePolicy,
+    './session-signature-runtime.js':{checkSessionSignature:sessionSignaturePolicy.createSessionSignatureGate(()=>({issuer:'https://sso.example.invalid',algorithms:['EdDSA'],revokedKids:[],assertCurrent:()=>{}}))},...dependencies};
   const source=fs.readFileSync(new URL('../'+relative,import.meta.url),'utf8');
   const output=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;
   const exports:Record<string,any>={};
@@ -23,20 +29,26 @@ async function fixture() {
   const keys=jose.createLocalJWKSet({keys:[{...await jose.exportJWK(ed.publicKey),kid:'ed'}, {...await jose.exportJWK(ec.publicKey),kid:'ec'}]});
   const signing={...jose,createRemoteJWKSet:()=>keys};
   const publicReader=load('account/server/src/sso-public-jwks.ts',{jose:signing});
+  const policy=load('account/server/src/signature-policy.ts',{'./pqc/runtime.js':accountRuntime});
+  const oidcCrypto=load('account/server/src/oidc-crypto.ts',{'node:crypto':crypto,jose:signing,
+    './signature-policy.js':policy,'./backchannel-v2.js':{}});
   const oidc=load('account/server/src/oidc.ts',{'node:crypto':crypto,jose:signing,'./config.js':{config},
     './sso-public-jwks.js':publicReader,
+    './account-trust.js':accountTrust,'./oidc-crypto.js':oidcCrypto,'./signature-policy.js':policy,
     './s2sFetch.js':{s2sFetch(){throw Error('unexpected_transport');}},'./client-key-store.js':{}});
   const mint=async(payload:Record<string,unknown>,typ:string|undefined='JWT',alg='EdDSA',overrides:{issuer?:string;audience?:string}={})=>{
     const key=alg==='EdDSA'?ed.privateKey:ec.privateKey;
     return new jose.SignJWT(payload).setProtectedHeader({alg,kid:alg==='EdDSA'?'ed':'ec',...(typ?{typ}:{})})
       .setIssuer(overrides.issuer??issuer).setAudience(overrides.audience??clientId).setIssuedAt().setExpirationTime('120s').sign(key);
   };
-  return{oidc,mint,signing,ed,publicReader};
+  return{oidc,mint,signing,ed,publicReader,policy};
 }
 
 test('Account ID verification accepts the real SSO token shape and enforces nonce, issuer, audience, algorithm and purpose',async()=>{
   const f=await fixture();
-  const sender=load('src/oidc/tokens.ts',{jose,'../keys.js':{getSigningKey:async()=>({kid:'ed',privateKey:f.ed.privateKey})},'../config.js':{config}});
+  const sender=load('src/oidc/tokens.ts',{jose,'../keys.js':{getSigningKey:async()=>({kid:'ed',privateKey:f.ed.privateKey,algorithm:'EdDSA'})},
+    '../applicationTrust.js':{applicationTrust:()=>({signer:async()=>({kid:'ed',key:f.ed.privateKey,algorithm:'EdDSA',assertCurrent:()=>{}})})},
+    '../signaturePolicy.js':rootSignaturePolicy,'../config.js':{config}});
   const token=await sender.mintIdToken({sub:crypto.randomUUID(),clientId,nonce,amr:['pwd'],authTime:Math.floor(Date.now()/1000),extra:{}});
   assert.equal((await f.oidc.verifyIdToken(token,nonce)).nonce,nonce);
   await assert.rejects(f.oidc.verifyIdToken(token,'wrong-nonce'),/nonce_mismatch/);
@@ -60,7 +72,8 @@ test('Account ID verification accepts the real SSO token shape and enforces nonc
 test('Account event verification rejects other valid signed purposes and algorithms before durable effects',async()=>{
   const f=await fixture(),completed=new Map<string,string>();let handler!:Function,effects=0;
   load('account/server/src/routes/backchannel.ts',{express:{Router:()=>({post:(_path:string,fn:Function)=>{handler=fn;}})},jose:f.signing,
-    '../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{},
+    '../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{accountVerification:f.oidc.accountVerification,signEventReceipt(){throw Error('unexpected_v2_receipt');}},
+    '../signature-policy.js':f.policy,
     '../sso-public-jwks.js':f.publicReader,
     '../config.js':{config},'../redis.js':{redis:{get:async(key:string)=>completed.get(key),set:async(key:string,value:string)=>{completed.set(key,value);}}},
     '../session.js':{revokeBySsoSid:async()=>{effects++;}}});
@@ -79,7 +92,8 @@ test('Account event verification rejects other valid signed purposes and algorit
   // Only its durable queue and transport are replaced by this synthetic fixture.
   let valid='',destinationReads=0;
   const sender=load('src/events.ts',{'node:crypto':crypto,jose,'./lifecycle.js':{ActiveTasks:class{}},
-    './db.js':{pool:{}},'./redis.js':{redis:{}},'./keys.js':{getSigningKey:async()=>({kid:'ed',privateKey:f.ed.privateKey})},
+    './applicationTrust.js':{applicationTrust:()=>({signer:async()=>({kid:'ed',key:f.ed.privateKey,algorithm:'EdDSA',assertCurrent:()=>{}})})},'./signaturePolicy.js':rootSignaturePolicy,
+    './db.js':{pool:{}},'./redis.js':{redis:{}},'./keys.js':{getSigningKey:async()=>({kid:'ed',privateKey:f.ed.privateKey,algorithm:'EdDSA'})},
     './s2sFetch.js':{s2sFetch(){throw Error('unexpected_transport');}},'./config.js':{config},
     './clientKeys.js':{},'./backchannel/protocolPolicy.js':{backchannelProtocol:()=>1},'./backchannel/protocolV2.js':{},
     './events/outboxStore.js':{createLegacyImporter:()=>async()=>{},PostgresOutboxStore:class{async destinations(){return destinationReads++===0?[clientId]:[];}},

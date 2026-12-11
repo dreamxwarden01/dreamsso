@@ -1,3 +1,5 @@
+import { sessionSignatureEvidence, type SessionSignatureEvidence } from './session-signature-policy.js';
+import { checkSessionSignature } from './session-signature-runtime.js';
 import crypto from 'node:crypto';
 import { redis } from './redis.js';
 import { config } from './config.js';
@@ -6,6 +8,7 @@ import { config } from './config.js';
 // opaque cookie (acct_sid). OIDC tokens never reach client JS — that's the
 // whole point of the backend-for-frontend.
 export interface SessionData {
+  signatureEvidence?: SessionSignatureEvidence | null;
   sub: string;
   ssoSid?: string; // the SSO master session id (id_token `sid`) — for rotate + back-channel logout
   claims: Record<string, unknown>; // verified ID token claims; profile edits update presentation fields
@@ -36,6 +39,8 @@ function canonicalId(value: string): string {
 // (`sess_exp` claim) — a BFF session never outlives the SSO session behind it.
 export async function createSession(data: SessionData, ttlSeconds = config.sessionTtl): Promise<string> {
   if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0) throw new Error('invalid_session_ttl');
+  data = {...data, signatureEvidence: sessionSignatureEvidence(data.signatureEvidence)};
+  if (await checkSessionSignature(data.signatureEvidence) !== 'allow') throw new Error('signature_reauthentication_required');
   const sid = crypto.randomBytes(32).toString('base64url');
   if (data.ssoSid) {
     data = { ...data, sub: canonicalId(data.sub), ssoSid: canonicalId(data.ssoSid) };
@@ -114,6 +119,14 @@ export async function getSession(sid: string | undefined): Promise<SessionData |
       await destroySession(sid).catch(() => {}); return null;
     }
   }
+  try {
+    if (await checkSessionSignature(data.signatureEvidence) === 'fresh-login') {
+      // Only this local session ends. Do not revoke the master SSO SID: a fresh
+      // ordinary SSO login must be able to establish a new PQ-verified session.
+      await destroySession(sid);
+      return null;
+    }
+  } catch { throw new SessionStateUnavailable(); }
   return data;
 }
 
@@ -127,6 +140,23 @@ export async function updateSession(sid: string, data: SessionData): Promise<boo
     local ok, old = pcall(cjson.decode, redis.call('GET', KEYS[1]))
     local updated = cjson.decode(ARGV[1])
     if not ok or type(old) ~= 'table' or old.sub ~= updated.sub or old.ssoSid ~= updated.ssoSid then return 0 end
+    local previous_proof = old.signatureEvidence
+    local next_proof = updated.signatureEvidence
+    local previous_empty = previous_proof == nil or previous_proof == cjson.null
+    local next_empty = next_proof == nil or next_proof == cjson.null
+    if previous_empty ~= next_empty then return 0 end
+    if not previous_empty then
+      if type(previous_proof) ~= 'table' or type(next_proof) ~= 'table' then return 0 end
+      local fields = {'algorithm', 'kid', 'issuer', 'revision', 'policy'}
+      for _, field in ipairs(fields) do
+        if previous_proof[field] ~= next_proof[field] then return 0 end
+      end
+      local previous_count = 0
+      local next_count = 0
+      for _ in pairs(previous_proof) do previous_count = previous_count + 1 end
+      for _ in pairs(next_proof) do next_count = next_count + 1 end
+      if previous_count ~= 5 or next_count ~= 5 then return 0 end
+    end
     redis.call('SET', KEYS[1], ARGV[1], 'XX', 'KEEPTTL')
     return 1
   `, 2, KEY(sid), REVOKED(data.ssoSid ? canonicalId(data.ssoSid) : 'unbound'), JSON.stringify(data))) === 1;

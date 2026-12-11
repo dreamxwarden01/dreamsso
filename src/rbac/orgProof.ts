@@ -7,7 +7,7 @@ import { RoleAccessError } from './roleAdministration.js';
 
 /** Recheck the same proof on the caller's connection, without caches or pool waits. */
 export async function assertOrgRoleProof(db: pg.PoolClient, req: AuthedRequest): Promise<void> {
-  const current = await verifyAccessToken(req, db);
+  const current = await verifyAccessToken(req, db, config.accountClientId);
   if (!current || current.sub !== req.auth?.sub) throw new RoleAccessError(401, { error: 'invalid_token' });
   const denied = accountResourceError(current, 'profile', config.accountClientId);
   if (denied) throw new RoleAccessError(403, { error: denied });

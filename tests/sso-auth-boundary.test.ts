@@ -1,3 +1,5 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
+import { createLocalJWKSet as legacyLocalKeys } from 'jose';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Request, Response } from 'express';
@@ -10,7 +12,7 @@ const issuer = 'https://sso.example.invalid', sub = '11111111-1111-4111-8111-111
 const sid = '22222222-2222-4222-8222-222222222222';
 const keys = await generateKeyPair('EdDSA'), jwk = await exportJWK(keys.publicKey);jwk.kid = 'generated-fixture';
 const jwks = { keys: [jwk] };
-const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', jwks: async () => jwks, readState: async () => 'active' });
+const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', verification: async () => legacyVerificationPolicy(legacyLocalKeys(jwks)), readState: async () => 'active' });
 async function sign(client: string | null, options: { scope?: string; typ?: string; expired?: boolean } = {}) {
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({ sid, scope: options.scope ?? 'openid profile email', ...(client === null ? {} : { client_id: client }) })
@@ -84,9 +86,11 @@ test('actual portal renewal route and minter issue tokens accepted by the config
   }
   let mintCalls = 0;
   const actualTokens = await isolatedModule('oidc/tokens.ts', {
-    jose, '../config.js': { config }, '../keys.js': { getSigningKey: async () => {
-      mintCalls++;return { kid: jwk.kid, privateKey: keys.privateKey, publicJwk: jwk };
-    } },
+    jose, '../config.js': { config }, '../signaturePolicy.js': await import('../src/signaturePolicy.js'),
+    '../applicationTrust.js': { applicationTrust: () => ({ signer: async (peer:string,purpose:string) => {
+      assert.equal(peer,config.accountClientId);assert.equal(purpose,'oidc-access-token');
+      mintCalls++;return { kid: jwk.kid, key: keys.privateKey, algorithm:'EdDSA', assertCurrent:()=>{} };
+    } }) },
   });
   let handler: ((req: Request, res: Response) => Promise<unknown>) | undefined;
   let validClient = true, live = true;
@@ -109,7 +113,7 @@ test('actual portal renewal route and minter issue tokens accepted by the config
   const verified = await jose.jwtVerify(body.access_token, jose.createLocalJWKSet(jwks), { issuer, audience: issuer, typ: 'at+jwt' });
   assert.equal(verified.payload.client_id, config.accountClientId);
   assert.equal(verified.payload.exp! - verified.payload.iat!, 900);
-  const gate = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => config.accountClientId, jwks: async () => jwks, readState: async () => 'active' });
+  const gate = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => config.accountClientId, verification: async () => legacyVerificationPolicy(legacyLocalKeys(jwks)), readState: async () => 'active' });
   let next = false;const res = response();
   await gate.requireScope('profile')({ headers: { authorization: 'Bearer ' + body.access_token } } as AuthedRequest,
     res as unknown as Response, () => { next = true; });

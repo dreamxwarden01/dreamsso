@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -32,7 +33,7 @@ test('authority headers pair with the unchanged strict JSON response, while lega
   const app = express();app.set('etag', false);
   const dependencies = { issuer: () => ISSUER, now: () => now,
     loadClient: async () => ({ client_id: CLIENT, disabled_at: null }),
-    keySet: () => createLocalJWKSet({ keys: [publicJwk] }),
+    verification: () => legacyVerificationPolicy(createLocalJWKSet({ keys: [publicJwk] })),
     readStates: async () => { fallbackReads++;return managed; },
     diagnostic: (event: unknown) => diagnostics.push(event),
   };

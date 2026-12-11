@@ -1,3 +1,4 @@
+import * as accountTrust from '../account/server/src/account-trust.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -5,6 +6,8 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 import ts from 'typescript';
 import * as jose from 'jose';
+import {createAccountOidcCrypto} from '../account/server/src/oidc-crypto.js';
+import * as signaturePolicy from '../account/server/src/signature-policy.js';
 
 test('Account assertions bind exact POST path while retaining the legacy issuer audience', async () => {
   const {privateKey,publicKey}=await jose.generateKeyPair('EdDSA',{extractable:true}),jwk=await jose.exportJWK(privateKey);jwk.kid='fixture-key';
@@ -18,6 +21,7 @@ test('Account assertions bind exact POST path while retaining the legacy issuer 
   const config={issuer,clientId:client,internal:'https://private-sso.example.invalid',redirectUri:'https://account.example.invalid/auth/callback',clientKeyFile:'unused-fixture'};
   const transport={s2sFetch:async(url:string,init:any)=>{requests.push({url,init});return Response.json({id_token:'fixture',access_token:'fixture',expires_in:900});}};
   const oidc=load('oidc.ts',{'node:crypto':crypto,jose,'./config.js':{config},'./s2sFetch.js':transport,
+    './account-trust.js':accountTrust,'./oidc-crypto.js':{createAccountOidcCrypto},'./signature-policy.js':signaturePolicy,
     './sso-public-jwks.js':{createSsoPublicJwks(){throw Error('unexpected_public_key_fetch');}},
     './client-key-store.js':{selectClientSigningKey:async()=>({kid:jwk.kid,jwk}),getClientKeyStatus(){},getClientPublicJwks(){},scheduleClientKeyRotation(){}}});
   async function verify(token:string,path:string){

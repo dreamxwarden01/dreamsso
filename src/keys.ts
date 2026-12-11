@@ -56,6 +56,23 @@ export async function getSigningKey() {
   }catch{throw new SigningKeyStateError();}
 }
 
+/** PQ compatibility may use only an existing legacy identity. It must not
+ * initialize an empty legacy table or advance its unrelated rotation schedule.
+ */
+export async function getExistingSigningKey() {
+  const {rows} = await pool.query('SELECT kid,alg,public_jwk,private_key_enc FROM signing_keys WHERE status=\'current\'');
+  if (rows.length !== 1) throw new SigningKeyStateError();
+  const row = rows[0];
+  try {
+    const publicJwk = publicSigningJwk(row.public_jwk);
+    if (row.alg !== ALG || publicJwk.kid !== row.kid || !Buffer.isBuffer(row.private_key_enc)) throw new SigningKeyStateError();
+    const privateKey = await importPKCS8(decrypt(row.private_key_enc), ALG);
+    const proof = await new SignJWT({purpose:'existing-signer-pair-check'}).setProtectedHeader({alg:ALG,kid:row.kid}).sign(privateKey);
+    await jwtVerify(proof,await importJWK(publicJwk,ALG),{algorithms:[ALG]});
+    return {kid:row.kid as string,privateKey,publicJwk};
+  } catch { throw new SigningKeyStateError(); }
+}
+
 // Public JWKS — current + next + still-trusted retired keys (for verification).
 // Called on every token/userinfo/resource-auth verification, so cached briefly
 // in-process; rotation invalidates via invalidateJwksCache().

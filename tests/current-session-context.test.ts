@@ -1,3 +1,5 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
+import { createLocalJWKSet as legacyLocalKeys } from 'jose';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -13,7 +15,7 @@ const issuer = 'https://issuer.example.invalid', sub = '11111111-1111-4111-8111-
 const current = '22222222-2222-4222-8222-222222222222', sameUser = '33333333-3333-4333-8333-333333333333', foreign = '44444444-4444-4444-8444-444444444444';
 const keys = await generateKeyPair('EdDSA'), jwk = await exportJWK(keys.publicKey);jwk.kid = 'generated-context-key';
 let live = true;
-const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', jwks: async () => ({ keys: [jwk] }),
+const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', verification: async () => legacyVerificationPolicy(legacyLocalKeys({ keys: [jwk] })),
   readState: async identity => { assert.equal(identity.sid, current);return live ? 'active' : 'session_gone'; } });
 async function token(expired = false) {
   const now = Math.floor(Date.now() / 1000);

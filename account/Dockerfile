@@ -4,7 +4,7 @@
 # /config volume so they survive container recreates. Config comes from the env.
 
 # ---- build the portal SPA (account/client/dist) ----
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS client
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS client
 WORKDIR /client
 COPY client/package*.json ./
 RUN npm ci
@@ -12,7 +12,7 @@ COPY client/ ./
 RUN npm run build
 
 # ---- compile the BFF server (server/src -> server/dist) ----
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS server
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS server
 WORKDIR /server
 COPY server/package*.json server/tsconfig.json ./
 RUN npm ci
@@ -20,13 +20,16 @@ COPY server/src/ ./src/
 RUN npm run build
 
 # ---- production dependencies only ----
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS deps
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS deps
 WORKDIR /server
 COPY server/package*.json ./
 RUN npm ci --omit=dev
 
 # ---- runtime ----
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS runtime
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS runtime
+ARG PQC_BUILD_ID=""
+ENV PQC_BUILD_ID=${PQC_BUILD_ID}
+LABEL org.dreamsso.pq-reader="1" org.dreamsso.backchannel="2" org.opencontainers.image.revision="${PQC_BUILD_ID}"
 RUN test -x /usr/bin/flock && /usr/bin/flock --version
 WORKDIR /app/server
 ENV NODE_ENV=production \

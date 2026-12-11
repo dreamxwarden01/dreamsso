@@ -8,11 +8,9 @@ import type { AddressInfo } from 'node:net';
 import crypto from 'node:crypto';
 import { publicSsoJwks, fetchSsoPublicJwks, createSsoPublicJwks } from '../account/server/src/sso-public-jwks.js';
 
-test('all three Account resolver sites use the bounded factory and retain lazy per-site caching', () => {
+test('Account shared legacy resolver uses the bounded factory and retains lazy caching', () => {
     for (const [relative, names, importPath] of [
         ['account/server/src/oidc.ts', ['_jwks', 'jwks'], './sso-public-jwks.js'],
-        ['account/server/src/routes/backchannel.ts', ['_jwks', 'jwks'], '../sso-public-jwks.js'],
-        ['account/server/src/server.ts', ['_ssoJwks', 'ssoJwks'], './sso-public-jwks.js'],
     ] as const) {
         const text = fs.readFileSync(new URL('../' + relative, import.meta.url), 'utf8');
         const source = ts.createSourceFile(relative, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -43,6 +41,15 @@ test('all three Account resolver sites use the bounded factory and retain lazy p
         assert.equal(context.expose(), first); assert.equal(calls.length, 1);
         assert.equal(calls[0].href, config.internal + '/jwks');
     }
+});
+
+
+test('Account event and key-control production routes resolve the shared trusted policy, not another legacy resolver',()=>{
+ for(const relative of ['account/server/src/routes/backchannel.ts','account/server/src/server.ts']){
+  const source=fs.readFileSync(new URL('../'+relative,import.meta.url),'utf8');
+  assert(source.includes('verification:purpose=>accountVerification(purpose)'));
+  assert.equal(source.includes('createSsoPublicJwks(')||source.includes('createRemoteJWKSet('),false);
+ }
 });
 
 test('Account factory refuses missing or incompatible customFetch rather than using an unbounded default', () => {

@@ -8,6 +8,8 @@ import { Router, type Request } from 'express';
 import * as oidc from '../oidc.js';
 import { config } from '../config.js';
 import { createSession, destroySession } from '../session.js';
+import {sessionSignatureEvidence} from '../session-signature-policy.js';
+import {loginFlows} from '../login-flow.js';
 
 export const authRouter = Router();
 
@@ -63,21 +65,23 @@ ${BRAND_HEAD}<body style="font-family:var(--font-ui,Inter,system-ui,sans-serif);
 }
 
 // GET /auth/login -> bounce to the SSO.
-authRouter.get('/auth/login', (req, res) => {
+authRouter.get('/auth/login', async (req, res) => {
   const returnTo = sanitizeReturnTo(req.query.returnTo);
   const { verifier, challenge, state, nonce } = oidc.beginFlow();
-  res.cookie(FLOW_COOKIE, JSON.stringify({ verifier, state, nonce, returnTo }), cookieOpts(req, 10 * 60 * 1000));
+  let handle:string;
+  try{handle=await loginFlows.create({verifier,state,nonce,returnTo});}
+  catch{return res.status(503).type('html').send(renderAuthErrorPage('temporarily_unavailable'));}
+  res.cookie(FLOW_COOKIE, handle, cookieOpts(req, 10 * 60 * 1000));
   res.redirect(oidc.authorizeUrl({ challenge, state, nonce }));
 });
 
 // GET /auth/callback -> exchange the code, establish the server session.
 authRouter.get('/auth/callback', async (req, res) => {
-  let flow: { verifier?: string; state?: string; nonce?: string; returnTo?: string } = {};
-  try {
-    flow = JSON.parse(req.cookies[FLOW_COOKIE] || '{}');
-  } catch {
-    /* malformed flow cookie -> treated as bad_state below */
-  }
+  let flow;
+  try { flow = await loginFlows.consume(req.cookies[FLOW_COOKIE], req.query.state); }
+  catch { return res.status(503).type('html').send(renderAuthErrorPage('temporarily_unavailable')); }
+  // A mismatched/old callback must not erase another valid flow's cookie.
+  if (!flow) return res.redirect('/auth/error?code=bad_state');
   res.clearCookie(FLOW_COOKIE, { path: '/' });
 
   if (req.query.error) {
@@ -87,13 +91,15 @@ authRouter.get('/auth/callback', async (req, res) => {
       (req.query.error_description ? '&detail=' + encodeURIComponent(String(req.query.error_description)) : '');
     return res.redirect('/auth/error' + q);
   }
-  if (!req.query.code || !flow.state || req.query.state !== flow.state) {
+  if (!req.query.code || req.query.state !== flow.state) {
     return res.redirect('/auth/error?code=bad_state');
   }
 
   try {
     const tok = await oidc.exchangeCode(String(req.query.code), flow.verifier!);
-    const claims = await oidc.verifyIdToken(tok.id_token, flow.nonce!);
+    const verified = await oidc.verifyIdTokenWithEvidence(tok.id_token, flow.nonce!);
+    const claims = verified.payload;
+    const signatureEvidence = sessionSignatureEvidence(verified.evidence);
     // Our DreamSSO issuer includes the requested profile/email fields in this
     // verified token. Do not overlay them with an unsigned userinfo response.
 
@@ -114,6 +120,7 @@ authRouter.get('/auth/callback', async (req, res) => {
     const ttl = Math.floor(Math.min(config.sessionTtl, sessExp === undefined ? config.sessionTtl : sessExp - Date.now() / 1000));
     if (!Number.isSafeInteger(ttl) || ttl <= 0) throw new Error('session_expired');
     const sid = await createSession({
+      signatureEvidence,
       sub: String(claims.sub),
       ssoSid,
       claims,
@@ -128,9 +135,13 @@ authRouter.get('/auth/callback', async (req, res) => {
     return res.redirect(sanitizeReturnTo(flow.returnTo));
   } catch (err) {
     const e = err as Error & { detail?: { error?: string } };
-    const detail =
-      e.message === 'token_endpoint_error' ? e.detail?.error || 'token_exchange_failed' : e.message;
-    console.error('OIDC callback failed:', e.message, e.detail || '');
+    const known = new Set(['invalid_grant', 'access_denied', 'temporarily_unavailable', 'nonce_mismatch',
+      'invalid_session_expiry', 'session_expired', 'signature_reauthentication_required',
+      'sso_session_revoked', 'sso_session_binding_mismatch']);
+    const candidate = e.message === 'token_endpoint_error' ? e.detail?.error : e.message;
+    const detail = candidate && known.has(candidate) ? candidate : 'callback_failed';
+    // Upstream error bodies and crypto exceptions can carry token/key material.
+    console.error('OIDC callback failed:', detail);
     return res.redirect('/auth/error?code=' + encodeURIComponent(detail || 'callback_failed'));
   }
 });

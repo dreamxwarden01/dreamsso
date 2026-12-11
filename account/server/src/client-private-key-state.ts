@@ -204,3 +204,13 @@ export async function schedulePrivateClientKeyRotation(file:string,expectedLegac
     try{return status(requiredRing(record.state,'EdDSA'));}finally{clearPrivateStore(record.state);}
   });
 }
+
+
+/** The unified PQ purpose store must be the sole ML signing authority. This
+ * check reads the existing legacy store and never migrates or generates keys. */
+export async function assertPrivateClientLegacyOnly(file:string,expectedLegacyFile:string):Promise<void> {
+ return checked(async()=>{const record=await read(file,expectedLegacyFile);
+  try{if(Object.keys(record.state.rings).some(algorithm=>algorithm!=='EdDSA'))throw new ClientKeyStateError('client_key_state_invalid');}
+  finally{clearPrivateStore(record.state);}
+ });
+}

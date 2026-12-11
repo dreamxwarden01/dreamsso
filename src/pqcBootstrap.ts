@@ -1,0 +1,86 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createLocalJWKSet } from 'jose';
+import { config } from './config.js';
+import { getExistingSigningKey, getJwks } from './keys.js';
+import { clientKeySet } from './clientKeys.js';
+import { backchannelProtocol } from './backchannel/protocolPolicy.js';
+import { s2sFetch } from './s2sFetch.js';
+import { installApplicationTrust } from './applicationTrust.js';
+import { configuredTrustPaths, loadRuntimeTrustConfig } from './pqc/runtimeConfig.js';
+import { openPqRuntime, type PqRuntime } from './pqc/runtime.js';
+import { createDirectoryHttpHandler } from './pqc/http.js';
+import { createRotationScheduler } from './pqc/rotationScheduler.js';
+import { killStateWriters, stopStateWriters } from './pqc/stateFile.js';
+import type { SignatureContext, SignaturePurpose } from './pqc/types.js';
+
+let runtime: PqRuntime | null = null;
+let handler: ReturnType<typeof createDirectoryHttpHandler> | null = null;
+let initialized = false;
+let rotationScheduler: ReturnType<typeof createRotationScheduler> | null = null;
+export function currentPqRuntime(): PqRuntime | null { return runtime; }
+export function pqConfigurationDeclared(): boolean { return configuredTrustPaths() !== null; }
+
+const channelForPurpose = (purpose: SignaturePurpose): SignatureContext['channel'] => {
+  if (purpose === 'key-readiness') return 'readiness';
+  if (['event-envelope', 'event-receipt', 'access-state-query', 'access-state-reply'].includes(purpose)) return 'backchannel-v2';
+  return 'oidc';
+};
+
+/** Required PQ configuration is checked before first-run setup can mint a new
+ * legacy identity. Initialization uses local state only; peer HTTP is lazy.
+ */
+export async function initializePqTrust(): Promise<void> {
+  if (initialized) throw new Error('pqc_already_initialized');
+  initialized = true;
+  const paths = configuredTrustPaths();
+  if (!paths) return;
+  const pins = loadRuntimeTrustConfig(paths.file);
+  if (pins.issuer !== config.issuer || pins.privateSealing !== 'aes-256-gcm'
+    || pins.peers.some(peer => backchannelProtocol(peer.issuer) !== 2)
+    || !/^[a-f0-9]{64}$/i.test(config.keyEncryptionKey)) throw new Error('pqc_configuration_unavailable');
+  const key = Buffer.from(config.keyEncryptionKey, 'hex');
+  try {
+    runtime = await openPqRuntime({ serviceProfile:'sso', paths, expectedIssuer: config.issuer, origin: new URL(config.issuer).origin,
+      build: process.env.PQC_BUILD_ID ?? '', privateSealing: { mode: 'aes-256-gcm', key },
+      transport: s2sFetch, channelForPurpose });
+  } finally { key.fill(0); }
+  const selected = runtime;
+  installApplicationTrust({
+    async signer(peer, purpose) {
+      const choice = await selected.signer(peer, purpose);
+      if (choice.kind === 'pq') return choice;
+      // This branch requires the pinned publisher policy to explicitly permit
+      // Ed; a missing or unusable PQ store never selects this fallback.
+      const legacy = await getExistingSigningKey();
+      await choice.assertCurrent();
+      return { algorithm: 'EdDSA', kid: legacy.kid, key: legacy.privateKey, assertCurrent: choice.assertCurrent };
+    },
+    async clientVerification(client, purpose, context) {
+      return selected.verification(client.client_id, purpose, { channel: channelForPurpose(purpose),
+        legacyKeys: async (header, flattened) => {
+          const keys = clientKeySet(client, context);
+          if (!keys) throw new Error('legacy_key_unavailable');
+          return keys(header, flattened);
+        } });
+    },
+    async ownVerification(peer, purpose, db) {
+      return selected.verification(config.issuer, purpose, { peer, channel: channelForPurpose(purpose),
+        legacyKeys: async (header, flattened) => createLocalJWKSet(await getJwks(db))(header, flattened) });
+    },
+  });
+  handler = createDirectoryHttpHandler({ runtime: selected });
+  rotationScheduler = createRotationScheduler(selected);
+}
+
+export function startPqRotationScheduler(): void { rotationScheduler?.start(); }
+export function quiescePqRotationScheduler(): void { rotationScheduler?.quiesce(); }
+
+export async function handlePqHttp(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
+  return handler ? handler(request, response) : false;
+}
+export async function closePqTrust(): Promise<void> {
+  await rotationScheduler?.settle();
+  await runtime?.close();
+  await stopStateWriters();
+}
+export function forceClosePqTrust(): void { killStateWriters(); }

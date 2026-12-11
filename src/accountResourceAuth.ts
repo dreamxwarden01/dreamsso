@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import type pg from 'pg';
-import { jwtVerify, createLocalJWKSet, type JSONWebKeySet } from 'jose';
+import { jwtVerify, decodeJwt, errors, type JWTVerifyGetKey } from 'jose';
+import { checkVerificationPolicy, verifySelected, type VerificationPolicy } from './signaturePolicy.js';
 import type { AccessTokenState, BearerIdentity } from './oidc/accessTokenState.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -28,34 +29,61 @@ export function accountResourceError(auth: ResourceAuth, scope: string, accountC
 export interface AccountResourceDependencies {
   issuer(): string;
   accountClientId(): string;
-  jwks(db?: pg.PoolClient): Promise<JSONWebKeySet>;
+  verification(peer: string, db?: pg.PoolClient): Promise<VerificationPolicy>;
   readState(auth: BearerIdentity, db?: pg.PoolClient): Promise<AccessTokenState>;
 }
 
 /** Injectable key storage keeps verification testable without runtime services. */
 export function createAccountResourceAuth(deps: AccountResourceDependencies) {
-  async function verifyAccessToken(req: Request, db?: pg.PoolClient): Promise<ResourceAuth | null> {
+  async function verifyAccessToken(req: Request, db?: pg.PoolClient, expectedClientId?: string): Promise<ResourceAuth | null> {
     const match = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
     if (!match) return null;
-    // Transaction-owned key-storage failures remain unavailability, not invalid auth.
-    const transactionKeys = db ? await deps.jwks(db) : undefined;
-    let document: JSONWebKeySet;
-    try { document = transactionKeys ?? await deps.jwks(); }
+    if (Buffer.byteLength(match[1]) > 32768) return null;
+    let claimedPeer: string;
+    try {
+      const untrusted = decodeJwt(match[1]);
+      if (typeof untrusted.client_id !== 'string' || !untrusted.client_id || untrusted.client_id.length > 200) return null;
+      claimedPeer = untrusted.client_id;
+    } catch { return null; }
+    // Account resource routes choose Account's policy from trusted routing,
+    // rather than allowing an untrusted client_id to select a weaker peer.
+    let policy: VerificationPolicy;
+    try { policy = checkVerificationPolicy(await deps.verification(expectedClientId ?? claimedPeer, db)); }
     catch { throw new AccessTokenUnavailable(); }
+    let unavailable = false;
+    const keys: JWTVerifyGetKey = async (header, flattened) => {
+      try { return await policy.keys(header, flattened); }
+      catch (error) {
+        if (!(error instanceof errors.JWKSNoMatchingKey) && !(error instanceof errors.JWKSMultipleMatchingKeys)) unavailable = true;
+        throw error;
+      }
+    };
     let auth: ResourceAuth & BearerIdentity;
     try {
-      const { payload } = await jwtVerify(match[1], createLocalJWKSet(document), {
-        issuer: deps.issuer(), audience: deps.issuer(), typ: 'at+jwt', algorithms: ['EdDSA'],
-        requiredClaims: ['sub', 'client_id', 'sid', 'iat', 'exp'], maxTokenAge: '900 seconds',
-      });
-      if (typeof payload.sub !== 'string' || !UUID.test(payload.sub)
-        || typeof payload.sid !== 'string' || !UUID.test(payload.sid)
-        || typeof payload.client_id !== 'string' || !payload.client_id || payload.client_id.length > 200
-        || !Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp)
-        || payload.exp! <= payload.iat! || payload.exp! - payload.iat! > 900) return null;
-      auth = { sub: payload.sub, clientId: payload.client_id, sid: payload.sid,
+      const options={issuer:deps.issuer(),audience:deps.issuer(),typ:'at+jwt',
+        requiredClaims:['sub','client_id','sid','iat','exp'],maxTokenAge:'900 seconds'};
+      const validate:Parameters<typeof verifySelected>[3]=(payload)=>{
+        const seconds=Math.floor(Date.now()/1000);
+        if(typeof payload.sub!=='string'||!UUID.test(payload.sub)||typeof payload.sid!=='string'||!UUID.test(payload.sid)
+          ||typeof payload.client_id!=='string'||!payload.client_id||payload.client_id.length>200
+          ||!Number.isSafeInteger(payload.iat)||!Number.isSafeInteger(payload.exp)
+          ||payload.exp!<=payload.iat!||payload.exp!-payload.iat!>900||payload.exp!<=seconds
+          ||payload.iat!>seconds||seconds-payload.iat!>900)throw Error('invalid_access_claims');
+      };
+      let verified;
+      if(policy.verifyArtifact){
+        try{verified=await verifySelected(match[1],policy,options,validate);}
+        catch(error){if(!(error instanceof errors.JOSEError)&&(error as Error)?.message!=='invalid_access_claims')unavailable=true;throw error;}
+      }else{
+        verified=await jwtVerify(match[1],keys,{...options,algorithms:[...policy.algorithms]});
+        validate(verified.payload,verified.protectedHeader);
+        unavailable=true;await policy.assertCurrent(verified.protectedHeader);unavailable=false;
+        validate(verified.payload,verified.protectedHeader);
+      }
+      const {payload}=verified;
+      auth = { sub: payload.sub as string, clientId: payload.client_id as string, sid: payload.sid as string,
         scopes: String(payload.scope ?? '').split(' ').filter(Boolean) };
-    } catch { return null; }
+    } catch { if (unavailable) throw new AccessTokenUnavailable();return null; }
     let state: AccessTokenState;
     try { state = await deps.readState(auth, db); }
     catch { throw new AccessTokenUnavailable(); }
@@ -67,7 +95,7 @@ export function createAccountResourceAuth(deps: AccountResourceDependencies) {
   function requireScope(scope: string) {
     return async (req: AuthedRequest, res: Response, next: NextFunction): Promise<void> => {
       let auth: ResourceAuth | null;
-      try { auth = await verifyAccessToken(req); }
+      try { auth = await verifyAccessToken(req, undefined, deps.accountClientId()); }
       catch { res.status(503).json({ error: 'authentication_unavailable' });return; }
       if (!auth) {
         res.status(401).set('WWW-Authenticate', 'Bearer error="invalid_token"').json({ error: 'invalid_token' });

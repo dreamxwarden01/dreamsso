@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {generateKeyPair,exportJWK,createLocalJWKSet,SignJWT} from 'jose';
 import {randomUUID} from 'node:crypto';
@@ -11,7 +12,7 @@ import {deliverDestination,type DestinationClaim,type Settlement} from '../src/e
 const issuer='https://sso.invalid',client='rp-fixture';
 async function fixture(){
  const a=await generateKeyPair('EdDSA'),b=await generateKeyPair('EdDSA');
- return{sso:{issuer,kid:'sso-fixture',key:a.privateKey},rp:{issuer:client,kid:'rp-fixture',key:b.privateKey},
+ return{sso:{algorithm:'EdDSA',issuer,kid:'sso-fixture',key:a.privateKey},rp:{algorithm:'EdDSA',issuer:client,kid:'rp-fixture',key:b.privateKey},
  ssoKeys:createLocalJWKSet({keys:[{...await exportJWK(a.publicKey),kid:'sso-fixture'}]}),
  rpKeys:createLocalJWKSet({keys:[{...await exportJWK(b.publicKey),kid:'rp-fixture'}]})};
 }
@@ -31,49 +32,49 @@ test('v2 canonical transport digest is stable, bounded, and cannot replace per-e
 test('real signatures bind receipts to the exact request, batch, audience, time and purpose',async()=>{
  const f=await fixture(),batch=events(),now=Date.now();
  const token=await signEventsV2(batch,f.sso,client,now);
- const request=await verifyEventsV2(token,f.ssoKeys,{issuer,audience:client,now});
+ const request=await verifyEventsV2(token,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client,now});
  const ack=await signReceiptV2(request,f.rp,'completed',undefined,now);
- assert.deepEqual(await verifyReceiptV2(ack,token,f.rpKeys,{issuer:client,audience:issuer,now}),{result:'completed'});
+ assert.deepEqual(await verifyReceiptV2(ack,token,f.rpKeys,{algorithms:['EdDSA'],issuer:client,audience:issuer,now}),{result:'completed'});
  const retry=await signEventsV2(batch,f.sso,client,now);
- await assert.rejects(verifyReceiptV2(ack,retry,f.rpKeys,{issuer:client,audience:issuer,now}));
- await assert.rejects(verifyReceiptV2(token,token,f.ssoKeys,{issuer,audience:client,now}));
- await assert.rejects(verifyReceiptV2(ack,token,f.rpKeys,{issuer:'other',audience:issuer,now}));
- await assert.rejects(verifyReceiptV2(ack,token,f.rpKeys,{issuer:client,audience:issuer,now:now+72000}));
+ await assert.rejects(verifyReceiptV2(ack,retry,f.rpKeys,{algorithms:['EdDSA'],issuer:client,audience:issuer,now}));
+ await assert.rejects(verifyReceiptV2(token,token,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client,now}));
+ await assert.rejects(verifyReceiptV2(ack,token,f.rpKeys,{algorithms:['EdDSA'],issuer:'other',audience:issuer,now}));
+ await assert.rejects(verifyReceiptV2(ack,token,f.rpKeys,{algorithms:['EdDSA'],issuer:client,audience:issuer,now:now+72000}));
  assert.throws(()=>signReceiptV2(request,f.rp,'completed',undefined,now+132000));
  const rejected=await signReceiptV2(request,f.rp,'rejected','unsupported_event',now);
- assert.equal((await verifyReceiptV2(rejected,token,f.rpKeys,{issuer:client,audience:issuer,now})).errorCode,'unsupported_event');
+ assert.equal((await verifyReceiptV2(rejected,token,f.rpKeys,{algorithms:['EdDSA'],issuer:client,audience:issuer,now})).errorCode,'unsupported_event');
  for(const response of [new Response(null,{status:204}),new Response('<html>challenge</html>',{status:200,headers:{'content-type':'text/html'}}),Response.json({receipt_token:ack,other:true})])await assert.rejects(receiptTokenFromResponse(response));
 });
 test('100-subject signed snapshot is complete and bounded; altered query/authority cannot be substituted',async()=>{
  const f=await fixture(),ids=Array.from({length:100},()=>randomUUID());
  const query=await signAccessQueryV2(ids,f.rp,issuer);
- const binding=await verifyAccessQueryV2(query,f.rpKeys,{issuer:client,audience:issuer+ACCESS_V2_PATH});
+ const binding=await verifyAccessQueryV2(query,f.rpKeys,{algorithms:['EdDSA'],issuer:client,audience:issuer+ACCESS_V2_PATH});
  const snapshot={client_id:client,request_id:binding.requestJti,checked_at:new Date().toISOString(),complete:true,
   subjects:ids.map(sub=>({sub,account:{status:'active'},rp:{catalog_synced:true,role_id:2147483647,role_source:'override',access:'allowed'},allowed:true})),
   authority:{epoch:randomUUID(),revision:'9223372036854775807'}};
  const reply=await signAccessReplyV2(binding,snapshot,f.sso);assert.ok(Buffer.byteLength(reply)<65536);
- assert.deepEqual(await verifyAccessReplyV2(reply,query,f.ssoKeys,{issuer,audience:client}),snapshot);
- const other=await signAccessQueryV2(ids,f.rp,issuer);await assert.rejects(verifyAccessReplyV2(reply,other,f.ssoKeys,{issuer,audience:client}));
+ assert.deepEqual(await verifyAccessReplyV2(reply,query,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client}),snapshot);
+ const other=await signAccessQueryV2(ids,f.rp,issuer);await assert.rejects(verifyAccessReplyV2(reply,other,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client}));
  for(const patch of [{authority:null},{complete:false},{subjects:snapshot.subjects.slice(1)},{subjects:[...snapshot.subjects].reverse()}])assert.throws(()=>signAccessReplyV2(binding,{...snapshot,...patch},f.sso));
- await assert.rejects(verifyAccessQueryV2(query,f.rpKeys,{issuer:client,audience:issuer}));
+ await assert.rejects(verifyAccessQueryV2(query,f.rpKeys,{algorithms:['EdDSA'],issuer:client,audience:issuer}));
 });
 test('actual event HTTP receiver signs only after completion and distinguishes permanent from state conflicts',async()=>{
  const f=await fixture();let calls=0,fail:string|undefined;
  const app=express();app.use(EVENT_PATH,eventForm);app.use(createEventReceiver({issuer:()=>issuer,protocol:()=>2,
-  loadClient:async id=>id===client?{client_id:id,disabled_at:null}:null,keySet:()=>f.rpKeys,
+  loadClient:async id=>id===client?{client_id:id,disabled_at:null}:null,verification:()=>legacyVerificationPolicy(f.rpKeys),
   process:async()=>{calls++;if(fail)throw fail==='unknown_commit'?Error():new EventError(fail,409);},
   signReceipt:(request,result,code)=>signReceiptV2(request,f.sso,result,code)}));
  await serve(app,async origin=>{
   const token=await signEventsV2(events(),f.rp,issuer);
   const send=()=>fetch(origin+EVENT_PATH,{method:'POST',body:new URLSearchParams({event_token:token})});
   const response=await send();assert.equal(response.status,200);
-  assert.equal((await verifyReceiptV2(await receiptTokenFromResponse(response),token,f.ssoKeys,{issuer,audience:client})).result,'completed');
+  assert.equal((await verifyReceiptV2(await receiptTokenFromResponse(response),token,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client})).result,'completed');
   fail='catalog_epoch_conflict';assert.equal((await send()).status,503);
   fail='unknown_commit';assert.equal((await send()).status,503);
-  fail='event_identity_conflict';const rejected=await send();assert.equal((await verifyReceiptV2(await receiptTokenFromResponse(rejected),token,f.ssoKeys,{issuer,audience:client})).errorCode,'event_conflict');
+  fail='event_identity_conflict';const rejected=await send();assert.equal((await verifyReceiptV2(await receiptTokenFromResponse(rejected),token,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client})).errorCode,'event_conflict');
   const count=calls,unsupported=await signEventsV2([{id:randomUUID(),type:'unknown',payload:{}}],f.rp,issuer);
   const unknown=await fetch(origin+EVENT_PATH,{method:'POST',body:new URLSearchParams({event_token:unsupported})});
-  assert.equal((await verifyReceiptV2(await receiptTokenFromResponse(unknown),unsupported,f.ssoKeys,{issuer,audience:client})).errorCode,'unsupported_event');assert.equal(calls,count);
+  assert.equal((await verifyReceiptV2(await receiptTokenFromResponse(unknown),unsupported,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client})).errorCode,'unsupported_event');assert.equal(calls,count);
   const legacy=await new SignJWT({events:events()}).setProtectedHeader({alg:'EdDSA',kid:f.rp.kid,typ:'events+jwt'}).setIssuer(client).setAudience(issuer).setIssuedAt().setExpirationTime('2m').sign(f.rp.key);
   assert.equal((await fetch(origin+EVENT_PATH,{method:'POST',body:new URLSearchParams({event_token:legacy})})).status,401);assert.equal(calls,count);
  });
@@ -81,14 +82,14 @@ test('actual event HTTP receiver signs only after completion and distinguishes p
 test('v2 HTTP query consumes a bounded POST body and signs the full authority instead of headers',async()=>{
  const f=await fixture(),id=randomUUID();let reads=0;
  const app=express();app.use(ACCESS_V2_PATH,accessV2Body);app.use(createAccessStateV2Router({issuer:()=>issuer,protocol:()=>2,
- loadClient:async value=>value===client?{client_id:client,disabled_at:null}:null,keySet:()=>f.rpKeys,readStates:async()=>[],
+ loadClient:async value=>value===client?{client_id:client,disabled_at:null}:null,verification:()=>legacyVerificationPolicy(f.rpKeys),readStates:async()=>[],
  readSnapshot:async(_c,ids)=>{reads++;return{states:ids.map(sub=>({sub,account:{status:'not_found' as const},rp:{catalog_synced:false,role_id:null,role_source:'none' as const,access:'no_access' as const},allowed:false})),authority:null};},
  signReply:(q,s)=>signAccessReplyV2(q,s,f.sso)}));
  await serve(app,async origin=>{
  const query=await signAccessQueryV2([id],f.rp,issuer);
  const response=await fetch(origin+ACCESS_V2_PATH,{method:'POST',headers:{'content-type':'application/jwt'},body:query});
  assert.equal(response.status,200);assert.equal(response.headers.get('X-DreamSSO-Authority-Epoch'),null);
- assert.equal((await verifyAccessReplyV2(await response.text(),query,f.ssoKeys,{issuer,audience:client})).complete,true);
+ assert.equal((await verifyAccessReplyV2(await response.text(),query,f.ssoKeys,{algorithms:['EdDSA'],issuer,audience:client})).complete,true);
  assert.equal((await fetch(origin+ACCESS_V2_PATH)).status,405);
  assert.equal((await fetch(origin+ACCESS_V2_PATH,{method:'POST',headers:{'content-type':'application/jwt'},body:'x'.repeat(65537)})).status,413);assert.equal(reads,1);
  });

@@ -1,3 +1,4 @@
+import * as accountTrust from '../account/server/src/account-trust.js';
 import test,{before,after,beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -7,6 +8,9 @@ import ts from 'typescript';
 import {Redis} from 'ioredis';
 import * as jose from 'jose';
 import * as protocol from '../account/server/src/backchannel-v2.js';
+import * as signaturePolicy from '../account/server/src/signature-policy.js';
+import * as sessionSignaturePolicy from '../account/server/src/session-signature-policy.js';
+import {createLoginFlowStore} from '../account/server/src/login-flow-store.js';
 import {processLogoutV2,checkLogoutV2Readiness,logoutV2Jobs,LogoutV2Error,ACCOUNT_V2_NOOP_TYPES} from '../account/server/src/logout-v2.js';
 
 if(process.env.DREAMSSO_ACCOUNT_V2_TEST_ONLY!=='owned')throw Error('Run through the owned Account v2 fixture runner.');
@@ -77,23 +81,26 @@ async function receiver(settings:{faults?:Faults;url?:string;receiptNow?:()=>num
   const config={issuer,clientId,internal:issuer,redisUrl:settings.url??urls.AOF,backchannelProtocol:2,clientKeyFile:'unused'};
   const wire={...protocol,signReceiptV2:(request:protocol.EventBinding,signer:protocol.Signer,result:'completed'|'rejected',error?:protocol.RejectCode)=>
     protocol.signReceiptV2(request,signer,result,error,settings.receiptNow?.()??Date.now())};
+  const oidcCrypto=load('oidc-crypto.ts',{'node:crypto':crypto,jose,'./signature-policy.js':signaturePolicy,'./backchannel-v2.js':wire});
   const oidc=load('oidc.ts',{'node:crypto':crypto,jose,'./config.js':{config},'./s2sFetch.js':{},'./sso-public-jwks.js':{createSsoPublicJwks:()=>ssoKeys},
+    './account-trust.js':accountTrust,'./oidc-crypto.js':oidcCrypto,'./signature-policy.js':signaturePolicy,
     './client-key-store.js':{selectClientSigningKey:async()=>({kid:rpJwk.kid,key:rp.privateKey})},'./backchannel-v2.js':wire});
   const connection=connector(config.redisUrl,settings.faults),state={processed:0,signed:0,completedSigned:0,durable:false};let handler!:Function;
   load('routes/backchannel.ts',{express:{Router:()=>({post(_path:string,fn:Function){handler=fn;}})},jose,'../config.js':{config},
+    '../signature-policy.js':signaturePolicy,
     '../redis.js':{redis:{get(){throw Error('v1_effect_used');}}},'../session.js':{revokeBySsoSid(){throw Error('v1_effect_used');}},
     '../sso-public-jwks.js':{createSsoPublicJwks:()=>ssoKeys},'../backchannel-v2.js':protocol,
     '../logout-v2.js':{LogoutV2Error,ACCOUNT_V2_NOOP_TYPES,processLogoutV2:async(events:protocol.WireEvent[],from:string,exp:number,url:string)=>{
       state.processed++;state.durable=false;await(settings.process??processLogoutV2)(events,from,exp,url,connection.connect);state.durable=true;
-    }},'../oidc.js':{signEventReceipt:async(request:protocol.EventBinding,result:'completed'|'rejected',error?:protocol.RejectCode)=>{
+    }},'../oidc.js':{accountVerification:oidc.accountVerification,signEventReceipt:async(request:protocol.EventBinding,result:'completed'|'rejected',error?:protocol.RejectCode)=>{
       state.signed++;if(result==='completed'){assert.equal(state.durable,true);state.completedSigned++;}return oidc.signEventReceipt(request,result,error);
     }}});
   async function send(token:string,contentType=true,extra:Record<string,unknown>={}){
     const res={code:200,body:undefined as any,setHeader(){return this;},status(code:number){this.code=code;return this;},json(value:unknown){this.body=value;return this;},end(){return this;}};
     await handler({body:{event_token:token,...extra},is:()=>contentType},res);return res;
   }
-  const sign=(events:unknown,now=Date.now())=>protocol.signEventsV2(events,{issuer,kid:ssoJwk.kid,key:sso.privateKey},clientId,now);
-  const verify=(receipt:string,request:string)=>protocol.verifyReceiptV2(receipt,request,rpKeys,{issuer:clientId,audience:issuer});
+  const sign=(events:unknown,now=Date.now())=>protocol.signEventsV2(events,{issuer,kid:ssoJwk.kid,key:sso.privateKey,algorithm:'EdDSA'},clientId,now);
+  const verify=(receipt:string,request:string)=>protocol.verifyReceiptV2(receipt,request,rpKeys,{issuer:clientId,audience:issuer,algorithms:['EdDSA']});
   return{send,sign,verify,state,stats:connection.stats,sso,rp};
 }
 
@@ -136,8 +143,8 @@ test('known metadata no-ops are durably completed without changing local claims 
 
 test('actual singleton Account createSession and getSession share the real v2 revocation keyspace',async()=>{
   assert.equal(process.env.DOTENV_CONFIG_PATH,'/dev/null');
-  const previous={REDIS_URL:process.env.REDIS_URL,SSO_BACKCHANNEL_PROTOCOL:process.env.SSO_BACKCHANNEL_PROTOCOL,OIDC_CLIENT_PRIVATE_STORE_FILE:process.env.OIDC_CLIENT_PRIVATE_STORE_FILE};
-  process.env.REDIS_URL=urls.AOF;process.env.SSO_BACKCHANNEL_PROTOCOL='1';delete process.env.OIDC_CLIENT_PRIVATE_STORE_FILE;
+  const previous={SSO_ISSUER:process.env.SSO_ISSUER,REDIS_URL:process.env.REDIS_URL,SSO_BACKCHANNEL_PROTOCOL:process.env.SSO_BACKCHANNEL_PROTOCOL,OIDC_CLIENT_PRIVATE_STORE_FILE:process.env.OIDC_CLIENT_PRIVATE_STORE_FILE};
+  process.env.SSO_ISSUER=issuer;process.env.REDIS_URL=urls.AOF;process.env.SSO_BACKCHANNEL_PROTOCOL='1';delete process.env.OIDC_CLIENT_PRIVATE_STORE_FILE;
   const singleton=await import('../account/server/src/redis.js');
   try{
     await singleton.redis.ping();assert.equal(/^run_id:([^\r\n]+)\r?$/m.exec(await singleton.redis.info('server'))?.[1],process.env.ACCOUNT_V2_AOF_RUN_ID);
@@ -153,6 +160,40 @@ test('actual singleton Account createSession and getSession share the real v2 re
     singleton.redis.disconnect();
     for(const [key,value] of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;
   }
+});
+
+
+
+test('server-owned login flow consumes once by exact state and byte CAS on real Redis',async()=>{
+ const store=createLoginFlowStore({get:key=>admins.AOF.get(key),set:(key,value,ex,ttl,nx)=>admins.AOF.set(key,value,ex,ttl,nx),eval:(script,count,...args)=>admins.AOF.eval(script,count,...args)});
+ const data={verifier:'v'.repeat(43),state:'s'.repeat(22),nonce:'n'.repeat(22),returnTo:'/profile'},id=await store.create(data),key='acct:login-flow:'+id;
+ const ttl=await admins.AOF.ttl(key);assert.ok(ttl>590&&ttl<=600);
+ assert.equal(await store.consume(id,'x'.repeat(22)),null);assert.equal(await admins.AOF.exists(key),1);
+ const results=await Promise.all(Array.from({length:16},()=>store.consume(id,data.state)));assert.equal(results.filter(Boolean).length,1);
+ assert.equal(await admins.AOF.exists(key),0);assert.equal(await store.consume(JSON.stringify(data),data.state),null);
+ const broken=await store.create(data);await admins.AOF.set('acct:login-flow:'+broken,JSON.stringify({...data,nonce:'invalid'}),'EX',600);
+ await assert.rejects(store.consume(broken,data.state));assert.equal(await admins.AOF.exists('acct:login-flow:'+broken),1);
+});
+
+test('PQ-only session refresh preserves master SID and immutable evidence through actual Redis Lua',async()=>{
+  let algorithms:('EdDSA'|'ML-DSA-65')[]=['EdDSA','ML-DSA-65'],unavailable=false;
+  const policy=()=>({issuer,algorithms,revokedKids:[],assertCurrent:()=>{if(unavailable)throw Error('synthetic_policy_unavailable');}});
+  const session=load('session.ts',{'node:crypto':crypto,'./redis.js':{redis:admins.AOF},'./config.js':{config:{sessionTtl:300}},
+    './session-signature-policy.js':sessionSignaturePolicy,'./session-signature-runtime.js':{checkSessionSignature:sessionSignaturePolicy.createSessionSignatureGate(policy)}});
+  const event=makeEvent(),now=Math.floor(Date.now()/1000);
+  const data={sub:event.payload.sub,ssoSid:event.payload.sid,claims:{},accessToken:'synthetic-access',accessExpiresAt:now+120,amr:['pwd'],createdAt:now};
+  const evidence={algorithm:'ML-DSA-65',kid:'synthetic-pq-key',issuer,revision:'2',policy:'both'};
+  const local=await session.createSession(data,300);
+  assert.equal(await session.updateSession(local,{...data,signatureEvidence:evidence}),false,'renewal cannot promote legacy evidence');
+  algorithms=['ML-DSA-65'];assert.equal(await session.getSession(local),null);
+  assert.equal(await admins.AOF.exists('acct:sess:'+local),0);
+  assert.equal(await admins.AOF.exists('acct:ssorevoked:'+data.ssoSid),0,'local reauthentication must not revoke the master SID');
+  const next=await session.createSession({...data,signatureEvidence:evidence},300);
+  assert.equal((await session.getSession(next)).signatureEvidence.algorithm,'ML-DSA-65');
+  assert.equal(await session.updateSession(next,{...data,signatureEvidence:{...evidence,revision:'3'}}),false);
+  assert.equal(await session.updateSession(next,{...data,signatureEvidence:evidence,accessToken:'synthetic-renewed'}),true);
+  unavailable=true;await assert.rejects(session.getSession(next),session.SessionStateUnavailable);
+  assert.equal(await admins.AOF.exists('acct:sess:'+next),1,'uncertain policy must not destroy the session');
 });
 
 test('a later batch conflict is a signed rejection before any new effect',async()=>{
@@ -245,7 +286,7 @@ test('v2 health performs the actual no-effect durability probe and cannot report
     &&node.expression.name.text==='get'&&node.arguments[0]?.getText(parsed)==="'/healthz'")handlerSource=node.arguments[1].getText(parsed);ts.forEachChild(node,visit);};visit(parsed);assert.ok(handlerSource);
   for(const [kind,version] of [['AOF',2],['NOAOF',2],['EVICT',2],['NOAOF',1]] as const){
     const connection=connector(urls[kind]);let probes=0;
-    const scope:Record<string,any>={redis:admins[kind],isSetupSealed:()=>false,config:{clientId,issuer,backchannelProtocol:version,redisUrl:urls[kind]},
+    const scope:Record<string,any>={pq:null,redis:admins[kind],isSetupSealed:()=>false,config:{clientId,issuer,backchannelProtocol:version,redisUrl:urls[kind]},
       checkLogoutV2Readiness:async(url:string)=>{probes++;return checkLogoutV2Readiness(url,connection.connect);}};
     vm.runInNewContext(ts.transpileModule('globalThis.handler='+handlerSource,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,scope);
     const res={code:200,body:{} as any,headers:{} as Record<string,string>,setHeader(k:string,v:string){this.headers[k]=v;},status(code:number){this.code=code;return this;},json(body:unknown){this.body=body;return this;}};

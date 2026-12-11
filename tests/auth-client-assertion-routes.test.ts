@@ -1,3 +1,4 @@
+import {legacyVerificationPolicy} from '../src/signaturePolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -32,6 +33,7 @@ test('actual token and internal assertion adapters share replay claims and prese
       assert.ok(['fixture-rp', 'account'].includes(args[0] as string));
       return { rows: [{ client_id: args[0], disabled_at: null, jwks: { keys: [jwk] }, jwks_uri: null }] };
     } } },
+    '../applicationTrust.js':{applicationTrust:()=>({clientVerification:()=>legacyVerificationPolicy(createLocalJWKSet({keys:[jwk]}))})},
     '../clientKeys.js': { clientKeySet: () => createLocalJWKSet({ keys: [jwk] }) },
     '../redis.js': { redis: { set: async (key: string, value: string, ex: string, ttl: number, nx: string) => {
       assert.equal(ex, 'EX');assert.equal(nx, 'NX');assert.equal(value, '1');assert.ok(ttl > 0 && ttl <= 140);
@@ -50,6 +52,7 @@ test('actual token and internal assertion adapters share replay claims and prese
     '../oidc/userinfo.js': { createUserinfoHandler: () => unused }, '../db.js': { pool: {} }, '../oidc/codes.js': { consumeCode: unused },
     '../oidc/sessions.js': { getSessionWindows: unused }, '../oidc/tokens.js': { mintIdToken: unused, mintAccessToken: unused },
     '../backchannel/accessStateStore.js': { readAccessStateSnapshot: unused }, '../keys.js': { getJwks: unused, getSigningKey: unused },
+    '../applicationTrust.js':{applicationTrust:()=>({signer:unused})},
     '../settings.js': { getSetting: unused }, '../resourceAuth.js': { verifyAccessToken: unused }, '../oidc/codeRedemption.js': { CodeRedemptionError, redeemAuthorizationCode: async (input: { clientId: string }) => {
       assert.equal(input.clientId, 'fixture-rp');redeemed++;return { access_token: 'synthetic-output' };
     } },

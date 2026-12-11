@@ -8,7 +8,7 @@ import {createClientKeyRouter} from '../account/server/src/routes/client-key.js'
 test('Account signed GET only reads/reconciles status; schedule is POST-only and nonce protected',async()=>{
   const pair=await generateKeyPair('EdDSA'),other=await generateKeyPair('EdDSA');let schedules=0,reads=0,failNonce=false,failState=false;
   const claimed=new Set<string>();const pending={kid:'old',rotated_at:null,state:'pending' as const,rotation:{id:'op',kid:'new',published_at:'2026-01-01T00:00:00Z',activate_after:'2026-01-01T00:05:00Z'}};
-  const app=express();app.use(express.json());app.use(createClientKeyRouter({issuer:()=> 'https://sso.example',audience:()=> 'account',verificationKey:async()=>pair.publicKey,
+  const app=express();app.use(express.json());app.use(createClientKeyRouter({issuer:()=> 'https://sso.example',audience:()=> 'account',verification:()=>({keys:async()=>pair.publicKey,algorithms:['EdDSA'],assertCurrent:()=>{}}),
     claimNonce:async key=>{if(failNonce)throw Error('private redis error');if(claimed.has(key))return false;claimed.add(key);return true;},
     schedule:async()=>{schedules++;if(failState)throw Error('private key error');return pending;},status:async()=>{reads++;if(failState)throw Error('private key error');return pending;},
   }));

@@ -1,3 +1,4 @@
+import * as sessionSignaturePolicy from '../account/server/src/session-signature-policy.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -217,6 +218,8 @@ function actualSessionReader(raw: string | null, fail: 'session' | 'marker' | 'n
   const output = ts.transpileModule(source, { compilerOptions: { esModuleInterop: true, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const dependencies: Record<string, unknown> = {
     'node:crypto': crypto,
+    './session-signature-policy.js':sessionSignaturePolicy,
+    './session-signature-runtime.js':{checkSessionSignature:sessionSignaturePolicy.createSessionSignatureGate(()=>({issuer:'https://sso.example.invalid',algorithms:['EdDSA'],revokedKids:[],assertCurrent:()=>{}}))},
     './config.js': { config: { sessionTtl: 60 } },
     './redis.js': { redis: { get: async (key: string) => {
       reads++;

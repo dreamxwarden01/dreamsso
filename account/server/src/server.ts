@@ -1,3 +1,6 @@
+import {createMigrationAdmission} from './pqc/migrationAdmission.js';
+import {startAccountPq,type AccountPqHandle} from './pq-startup.js';
+import {stopStateWriters,killStateWriters} from './pqc/stateFile.js';
 import { brandRouter, BRAND_HEAD } from './branding.js';
 import {ServiceLifecycle,installShutdownSignals,safeLifecycleError} from './lifecycle.js';
 import {closeS2SFetch,destroyS2SFetch,s2sFetch} from './s2sFetch.js';
@@ -6,11 +9,10 @@ import express from 'express';
 import cookieParser from 'cookie-parser';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createSsoPublicJwks } from './sso-public-jwks.js';
 import {createClientKeyRouter} from './routes/client-key.js';
 import { config, isConfigured, isSetupSealed } from './config.js';
 import { redis } from './redis.js';
-import {rotateClientKey,clientKeyStatus,publicClientJwks} from './oidc.js';
+import {rotateClientKey,clientKeyStatus,publicClientJwks,accountVerification,accountKeyControlSigner,legacyAccountTrust,requirePqClientKeyManagement} from './oidc.js';
 import { authRouter } from './routes/auth.js';
 import { apiRouter, requireSession } from './routes/api.js';
 import { createAccountAppsRouter } from './routes/apps.js';
@@ -23,14 +25,18 @@ import { setupGate, setupRouter } from './routes/setup.js';
 import { resolveSetupState, isSetupComplete } from './setup/state.js';
 import { ensureSetupToken, clearSetupToken, SETUP_TOKEN_FILE } from './setup/token.js';
 
+let pq:AccountPqHandle|null=null;
+const migrationAdmission=createMigrationAdmission('account');
+let serverListening=false;
 const lifecycle=new ServiceLifecycle({
- quiesce:()=>{},drain:stopClientKeyWorkers,
+ quiesce:()=>{migrationAdmission.stop();pq?.quiesceRotations();},drain:async()=>{await migrationAdmission.settle();await pq?.settleRotations();await pq?.runtime.close();await Promise.all([stopClientKeyWorkers(),stopStateWriters()]);},
  close:async()=>{const results=await Promise.allSettled([closeS2SFetch(),redis.quit()]);if(results.some(result=>result.status==='rejected'))throw Error('Client cleanup failed.');},
- force:()=>{killClientKeyWorkers();redis.disconnect();destroyS2SFetch();},
+ force:()=>{void pq?.runtime.close();killStateWriters();killClientKeyWorkers();redis.disconnect();destroyS2SFetch();},
  exit:code=>process.exit(code),report:code=>console.warn('Account lifecycle: '+code),
 });
 installShutdownSignals(lifecycle);
 const app = express();
+app.use((req,res,next)=>{if(!migrationAdmission.handle(req,res))next();});
 app.use((_req,res,next)=>{if(lifecycle.stopping){res.set({'Connection':'close','Cache-Control':'no-store'}).status(503).json({error:'service_stopping'});return;}next();});
 app.set('trust proxy', 1); // behind Caddy (dev) / OpenResty (prod)
 app.disable('x-powered-by');
@@ -46,6 +52,8 @@ app.use((_req, res, next) => {
   };
   next();
 });
+// Raw directory protocol must precede every parser, setup gate and cookie/auth flow.
+app.use(async(req,res,next)=>{if(pq&&await pq.http(req,res))return;next();});
 app.use(cookieParser());
 // A declared but incomplete private deployment is sealed, not first-run and not
 // service-ready. Gate before parsers and all endpoints, including public JWKS.
@@ -97,15 +105,13 @@ app.use(setupRouter);
 // SSO admin's Account-portal card). The key is RP-owned, so the SSO can't
 // rotate it — it asks us to, with a short-lived signed request verified
 // against ITS keys (same trust as the back-channel), jti replay-guarded.
-// Built on first use: config.internal is empty until the wizard runs, and
-// `new URL('' + '/jwks')` would throw at import.
-let _ssoJwks: ReturnType<typeof createSsoPublicJwks> | undefined;
-const ssoJwks = () => (_ssoJwks ??= createSsoPublicJwks(new URL(config.internal + '/jwks')));
+// Verification resolves the same installed trusted policy as OIDC and events.
 app.use(createClientKeyRouter({
   issuer:()=>config.issuer,audience:()=>config.clientId,
-  verificationKey:(header,token)=>ssoJwks()(header,token),
+  verification:purpose=>accountVerification(purpose),
   claimNonce:async key=>(await redis.set(key,'1','EX',300,'NX'))==='OK',
   schedule:rotateClientKey,status:clientKeyStatus,
+  pq:()=>pq?{runtime:pq.runtime,signer:accountKeyControlSigner}:null,
 }));
 
 app.get('/healthz', async (_req, res) => {
@@ -119,10 +125,12 @@ app.get('/healthz', async (_req, res) => {
     if(config.clientPrivateStoreFile!==undefined){
       await publicClientJwks();keyReady=true;
     }
+    if(pq)await pq.runtime.initializeLocal();
     await redis.ping();
     if(config.backchannelProtocol===2)await checkLogoutV2Readiness(config.redisUrl);
     res.json({ status: 'ok', client: config.clientId, issuer: config.issuer, backchannel_protocol:config.backchannelProtocol,
       ...(config.backchannelProtocol===2?{backchannel_ready:true}:{}),
+      ...(pq?{signature_profile:'pqc',local_trust_ready:true}:{}),
       ...(config.clientPrivateStoreFile===undefined?{}:{key_source:'private_store',key_ready:true}) });
   } catch (err) {
     res.status(503).json(config.clientPrivateStoreFile!==undefined
@@ -190,8 +198,11 @@ app.use((req, res) => {
     );
 });
 
-function main(): void {
+async function main(): Promise<void> {
+  pq=await startAccountPq(config,legacyAccountTrust);
+  if(pq)requirePqClientKeyManagement();
   resolveSetupState();
+  if(pq&&!isConfigured())throw Error('pq_configuration_unavailable');
 
   // First-run: boot in setup mode. The gate answers everything with a neutral 503
   // except the token-locked wizard, which writes .env + the client key and flips
@@ -210,7 +221,10 @@ function main(): void {
   // was interrupted between the config step and finish (the portal is usable either
   // way — the latch derives from .env + the client key).
   clearSetupToken();
+  await migrationAdmission.startBusiness(()=>{if(serverListening&&!lifecycle.stopping)pq?.startRotations();},()=>{void lifecycle.stop(1);});
   lifecycle.listen(()=>app.listen(config.port, () => {
+    serverListening=true;
+    if(!lifecycle.stopping&&!migrationAdmission.held())pq?.startRotations();
     console.log(`account BFF listening on :${config.port} — RP ${config.clientId} @ ${config.issuer}`);
   }));
 }

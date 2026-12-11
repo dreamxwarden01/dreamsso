@@ -3,7 +3,8 @@ import crypto from 'node:crypto';
 import { SignJWT } from 'jose';
 import { pool } from '../db.js';
 import { config } from '../config.js';
-import { getSigningKey } from '../keys.js';
+import { applicationTrust } from '../applicationTrust.js';
+import { signSelected } from '../signaturePolicy.js';
 import { assertedClient } from '../oidc/clientAssertion.js';
 import { getSessionWindows, hoursAgo } from '../oidc/sessions.js';
 
@@ -38,16 +39,16 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Same iss/aud/freshness contract as the outbound event envelope, so the RP
 // verifies it with the machinery it already has.
 async function signVerdict(clientId: string, sid: string): Promise<string> {
-  const { kid, privateKey } = await getSigningKey();
+  const signer = await applicationTrust().signer(clientId, 'verdict');
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({ status: 'invalid', sid })
-    .setProtectedHeader({ alg: 'EdDSA', kid, typ: 'verdict+jwt' })
+  return signSelected(new SignJWT({ status: 'invalid', sid })
+    .setProtectedHeader({ alg: signer.algorithm, kid: signer.kid, typ: 'verdict+jwt' })
     .setIssuer(config.issuer)
     .setAudience(clientId)
     .setIssuedAt(now)
     .setExpirationTime(now + 120)
     .setJti(crypto.randomUUID())
-    .sign(privateKey);
+    , signer);
 }
 
 sessionActivityRouter.post('/internal/session-activity', async (req: Request, res: Response) => {

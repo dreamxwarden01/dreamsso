@@ -1,26 +1,27 @@
 import { Router } from 'express';
-import { jwtVerify } from 'jose';
-import { createSsoPublicJwks } from '../sso-public-jwks.js';
+import { jwtVerify,decodeProtectedHeader } from 'jose';
 import { config } from '../config.js';
 import { redis } from '../redis.js';
 import { revokeBySsoSid } from '../session.js';
 import {verifyEventsV2,type RejectCode,type EventBinding} from '../backchannel-v2.js';
 import {processLogoutV2,LogoutV2Error,ACCOUNT_V2_NOOP_TYPES} from '../logout-v2.js';
-import {signEventReceipt} from '../oidc.js';
+import {signEventReceipt,accountVerification} from '../oidc.js';
+import {verificationPolicy,type AccountVerificationProvider} from '../signature-policy.js';
 
 // Generic back-channel event receiver (SSO -> this RP): POST /backchannel/events
 // with a signed envelope {iss=SSO, aud=our client_id, iat, jti, events:[{id,
 // type, payload}...]}. Logout is now an event TYPE on this channel (was the
 // bespoke OIDC logout token). At-least-once safe: per-event dedupe by id;
 // unknown types are ACKED so the SSO can add types without wedging us.
-export const backchannelRouter = Router();
-
-let _jwks: ReturnType<typeof createSsoPublicJwks> | undefined;
-const jwks = () => (_jwks ??= createSsoPublicJwks(new URL(config.internal + '/jwks')));
 
 const SEEN_TTL = 7 * 24 * 3600;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export function createAccountBackchannelRouter(deps:{verification:AccountVerificationProvider;signReceipt:typeof signEventReceipt}){
+if(!deps||typeof deps.verification!=='function'||typeof deps.signReceipt!=='function')throw new Error('invalid_signature_dependencies');
+const backchannelRouter=Router();
+const policy=async(purpose:'events-v1'|'events-v2')=>verificationPolicy(await deps.verification(purpose));
+const receipt=deps.signReceipt;
 backchannelRouter.post('/backchannel/events', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const token = (req.body ?? {}).event_token;
@@ -31,10 +32,10 @@ backchannelRouter.post('/backchannel/events', async (req, res) => {
   if(config.backchannelProtocol===2){
     if(!req.is('application/x-www-form-urlencoded')||Object.keys(req.body??{}).length!==1)return res.status(415).json({error:'invalid_event_form'});
     let request:EventBinding;
-    try{request=await verifyEventsV2(token,jwks(),{issuer:config.issuer,audience:config.clientId});}
+    try{const trusted=await policy('events-v2');request=await verifyEventsV2(token,trusted.keys,{issuer:config.issuer,audience:config.clientId,algorithms:trusted.algorithms});await trusted.assertCurrent(decodeProtectedHeader(token));}
     catch{return res.status(503).json({error:'events_unavailable'});}
     const reply=async(result:'completed'|'rejected',code?:RejectCode)=>{
-      try{return res.status(200).json({receipt_token:await signEventReceipt(request,result,code)});}
+      try{return res.status(200).json({receipt_token:await receipt(request,result,code)});}
       catch{return res.status(503).json({error:'events_unavailable'});}
     };
     if(request.events.some(event=>event.type!=='logout'&&!ACCOUNT_V2_NOOP_TYPES.includes(event.type)))return reply('rejected','unsupported_event');
@@ -49,14 +50,16 @@ backchannelRouter.post('/backchannel/events', async (req, res) => {
   }
   let payload;
   try {
-    ({ payload } = await jwtVerify(token, jwks(), {
+    const trusted=await policy('events-v1');
+    const verified = await jwtVerify(token, trusted.keys, {
       issuer: config.issuer,
       audience: config.clientId,
-      algorithms: ['EdDSA'],
+      algorithms: trusted.algorithms,
       typ: 'events+jwt',
       clockTolerance: 10,
       maxTokenAge: '5 minutes',
-    }));
+    });
+    await trusted.assertCurrent(verified.protectedHeader);payload=verified.payload;
   } catch {
     res.status(401).json({ error: 'invalid_token' });
     return;
@@ -104,4 +107,10 @@ backchannelRouter.post('/backchannel/events', async (req, res) => {
     }
   }
   res.status(204).end();
+});
+return backchannelRouter;
+}
+// Production requests resolve the installed trusted profile at call time.
+export const backchannelRouter=createAccountBackchannelRouter({
+  verification:purpose=>accountVerification(purpose),signReceipt:signEventReceipt,
 });

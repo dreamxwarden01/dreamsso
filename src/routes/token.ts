@@ -7,7 +7,7 @@ import { consumeCode } from '../oidc/codes.js';
 import { getSessionWindows } from '../oidc/sessions.js';
 import { mintIdToken, mintAccessToken } from '../oidc/tokens.js';
 import { readAccessStateSnapshot } from '../backchannel/accessStateStore.js';
-import { getSigningKey } from '../keys.js';
+import { applicationTrust } from '../applicationTrust.js';
 import { redeemAuthorizationCode, CodeRedemptionError } from '../oidc/codeRedemption.js';
 import { config } from '../config.js';
 import { getSetting } from '../settings.js';
@@ -36,12 +36,12 @@ tokenRouter.post('/token', async (req: Request, res: Response) => {
       code: b.code ?? '', redirectUri: b.redirect_uri, verifier: b.code_verifier }, {
       database: pool, consumeCode, readAccessStateSnapshot,
       prepare: async () => {
-        const [signingKey, windows, siteName] = await Promise.all([
-          getSigningKey(), getSessionWindows(), getSetting('site_name', 'DreamSSO'),
+        const [idSigner, accessSigner, windows, siteName] = await Promise.all([
+          applicationTrust().signer(clientId!, 'oidc-id-token'), applicationTrust().signer(clientId!, 'oidc-access-token'), getSessionWindows(), getSetting('site_name', 'DreamSSO'),
         ]);
         return { windows, siteName: siteName ?? 'DreamSSO',
-          mintIdToken: claims => mintIdToken(claims, signingKey),
-          mintAccessToken: claims => mintAccessToken(claims, signingKey) };
+          mintIdToken: claims => mintIdToken(claims, idSigner),
+          mintAccessToken: claims => mintAccessToken(claims, accessSigner) };
       },
     });
     res.json(tokens);

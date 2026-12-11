@@ -53,3 +53,13 @@ docs/
 scripts/
 *.md
 *.log
+
+# Independent PQ private state never belongs in a build context.
+**/purpose.bin
+**/rotation.bin
+**/provision-prepared.bin
+**/.pq-state-*.tmp
+**/.local
+**/.git
+**/node_modules
+**/__pycache__

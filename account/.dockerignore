@@ -11,3 +11,13 @@ server/scripts
 .setup-token
 *.log
 .DS_Store
+
+# Independent PQ private state never belongs in a build context.
+**/purpose.bin
+**/rotation.bin
+**/provision-prepared.bin
+**/.pq-state-*.tmp
+**/.local
+**/.git
+**/node_modules
+**/__pycache__

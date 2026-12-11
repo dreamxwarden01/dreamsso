@@ -1,3 +1,5 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
+import { createLocalJWKSet as legacyLocalKeys } from 'jose';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Request, Response } from 'express';
@@ -23,7 +25,7 @@ function response() { return { statusCode: 200, body: undefined as unknown,
   json(body: unknown) { this.body = body;return this; } }; }
 function fixture(state: AccessTokenState | Error = 'active') {
   let reads = 0;
-  const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', jwks: async () => jwks,
+  const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account', verification: async () => legacyVerificationPolicy(legacyLocalKeys(jwks)),
     readState: async identity => { reads++;assert.equal(identity.sub, sub);assert.equal(identity.sid, sid);
       if (state instanceof Error) throw state;return state; } });
   const userinfo = createUserinfoHandler({ verifyAccessToken: auth.verifyAccessToken, profile: async subject => {
@@ -71,7 +73,7 @@ test('token-state storage outage is sanitized 503, not authentication failure or
 test('transaction verification uses its connection for both key and liveness reads', async () => {
   const db = {} as pg.PoolClient;let keyReads = 0, stateReads = 0;
   const auth = createAccountResourceAuth({ issuer: () => issuer, accountClientId: () => 'account',
-    jwks: async connection => { assert.equal(connection, db);keyReads++;return jwks; },
+    verification: async (_peer,connection) => { assert.equal(connection, db);keyReads++;return legacyVerificationPolicy(legacyLocalKeys(jwks)); },
     readState: async (identity, connection) => { assert.equal(connection, db);assert.equal(identity.sid, sid);stateReads++;return 'active'; } });
   const result = await auth.verifyAccessToken({ headers: { authorization: 'Bearer ' + await signed() } } as Request, db);
   assert.equal(result?.sid, sid);assert.equal(keyReads, 1);assert.equal(stateReads, 1);

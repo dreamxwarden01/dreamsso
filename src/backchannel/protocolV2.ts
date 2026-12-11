@@ -1,5 +1,6 @@
 // Shared v2 wire codec. Keep copies in the owned SSO and RPs in sync.
-// This compatibility profile uses EdDSA; PQ trust/activation is a separate gate.
+// Algorithms come from trusted peer policy, never negotiation with a token header.
+// A missing policy is invalid; legacy operation must be selected explicitly.
 import {createHash,randomUUID} from 'node:crypto';
 import {SignJWT,decodeJwt,jwtVerify,type JWTVerifyGetKey,type JWTPayload} from 'jose';
 export const EVENT_V2_TYPE='events-v2+jwt',RECEIPT_V2_TYPE='events-receipt+jwt';
@@ -10,14 +11,21 @@ export const ACCESS_V2_QUERY_MAX_BYTES=65536,ACCESS_V2_REPLY_MAX_BYTES=131072;
 export const REJECT_CODES=['unsupported_event','invalid_event','event_conflict'] as const;
 export type RejectCode=typeof REJECT_CODES[number];
 export type WireEvent={id:string;type:string;payload:Record<string,unknown>};
-export type Signer={issuer:string;kid:string;key:Parameters<SignJWT['sign']>[0]};
-export type VerifyContext={issuer:string;audience:string;now?:number};
+export type SignatureAlgorithm='EdDSA'|'ML-DSA-65';
+export type Signer={issuer:string;kid:string;key:Parameters<SignJWT['sign']>[0];algorithm:SignatureAlgorithm};
+export type VerifyContext={issuer:string;audience:string;now?:number;algorithms:readonly SignatureAlgorithm[]};
 export type EventBinding={issuer:string;audience:string;requestJti:string;requestHash:string;batchHash:string;events:WireEvent[];time:{iat:number;exp:number}};
 export type AccessBinding={issuer:string;audience:string;requestJti:string;requestHash:string;subjects:string[];time:{iat:number;exp:number}};
 const UUID=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,HEX=/^[0-9a-f]{64}$/;
 const record=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 export class ProtocolV2Error extends Error{constructor(readonly code='invalid_protocol'){super('Signed backchannel response is unavailable.');this.name='ProtocolV2Error';}}
 const bad=(code?:string):never=>{throw new ProtocolV2Error(code);};
+function algorithms(value:readonly SignatureAlgorithm[]|undefined):SignatureAlgorithm[]{
+ const chosen=value;
+ if(!Array.isArray(chosen)||!chosen.length||chosen.length>2||new Set(chosen).size!==chosen.length
+  ||chosen.some(alg=>alg!=='EdDSA'&&alg!=='ML-DSA-65'))return bad('invalid_algorithm_policy');
+ return [...chosen];
+}
 export function protocolVersion(value:unknown):1|2{if(value===undefined||value==='1'||value===1)return 1;if(value==='2'||value===2)return 2;return bad('invalid_protocol_configuration');}
 export function sha256(value:string):string{return createHash('sha256').update(value,'utf8').digest('hex');}
 export function canonicalJson(value:unknown):string{
@@ -65,15 +73,15 @@ function base(p:JWTPayload,issuer:string,audience:string,ttl:number,now:number){
 }
 async function verify(token:string,keys:JWTVerifyGetKey,ctx:VerifyContext,typ:string,ttl:number,max:number){
  tokenBounds(token,max);
- const {payload,protectedHeader}=await jwtVerify(token,keys,{algorithms:['EdDSA'],typ,issuer:ctx.issuer,audience:ctx.audience,
+ const {payload,protectedHeader}=await jwtVerify(token,keys,{algorithms:algorithms(ctx.algorithms),typ,issuer:ctx.issuer,audience:ctx.audience,
   requiredClaims:['iss','aud','iat','exp','jti'],clockTolerance:10,maxTokenAge:ttl+10,currentDate:new Date(ctx.now??Date.now())});
  if(typeof protectedHeader.kid!=='string'||!/^[A-Za-z0-9_.:-]{1,200}$/.test(protectedHeader.kid))return bad('invalid_kid');
  base(payload,ctx.issuer,ctx.audience,ttl,ctx.now??Date.now());return payload;
 }
 async function sign(payload:Record<string,unknown>,signer:Signer,audience:string,typ:string,ttl:number,max:number,now=Date.now()){
  if(!signer.issuer||!audience||!signer.kid)return bad('invalid_signer');
- const seconds=Math.floor(now/1000);
- const token=await new SignJWT(payload).setProtectedHeader({alg:'EdDSA',typ,kid:signer.kid}).setIssuer(signer.issuer).setAudience(audience)
+ const seconds=Math.floor(now/1000),algorithm=algorithms([signer.algorithm])[0]!;
+ const token=await new SignJWT(payload).setProtectedHeader({alg:algorithm,typ,kid:signer.kid}).setIssuer(signer.issuer).setAudience(audience)
   .setIssuedAt(seconds).setExpirationTime(seconds+ttl).setJti(randomUUID()).sign(signer.key);
  tokenBounds(token,max);return token;
 }

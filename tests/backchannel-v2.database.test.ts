@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -37,7 +38,7 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
  const sso=await generateKeyPair('EdDSA'),rp=await generateKeyPair('EdDSA'),untrusted=await generateKeyPair('EdDSA');
  const ssoJwk={...await exportJWK(sso.publicKey),kid:'sso-fixture'},rpJwk={...await exportJWK(rp.publicKey),kid:'rp-fixture'};
  const ssoKeys=createLocalJWKSet({keys:[ssoJwk]}),rpKeys=createLocalJWKSet({keys:[rpJwk]});
- const ssoSigner={issuer,kid:ssoJwk.kid,key:sso.privateKey};
+ const ssoSigner={algorithm:'EdDSA',issuer,kid:ssoJwk.kid,key:sso.privateKey};
  let clock=Date.now(),fault:'none'|'hold'|'rollback'|'lost'|'discard'='none',entered=deferred(),release=deferred(),wakes=0;
  const protocols=new Map<string,1|2>();let queryFailure:'none'|'sql'|'expired'|'disabled'='none';
  const faultPool=(mode:typeof fault,observation?:{pid?:number;released?:unknown})=>{
@@ -61,13 +62,13 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
  };
  const loadClient=async(id:string)=>{const{rows}=await pool.query('SELECT client_id,jwks,jwks_uri,disabled_at FROM oauth_clients WHERE client_id=$1',[id]);return rows[0]??null;};
  const app=express();app.use(EVENT_PATH,eventForm);app.use(ACCESS_V2_PATH,accessV2Body);
- app.use(createEventReceiver({issuer:()=>issuer,protocol:id=>protocols.get(id)??2,loadClient,keySet:clientKeySet,now:()=>clock,
+ app.use(createEventReceiver({issuer:()=>issuer,protocol:id=>protocols.get(id)??2,loadClient,verification:(client,context)=>{const keys=clientKeySet(client,context);return keys?legacyVerificationPolicy(keys):null;},now:()=>clock,
   process:(client,time,events,version)=>{const chosen=fault;fault='none';return withRoleTransaction(async(db:pg.PoolClient)=>{
    if(version===2)await bindEventWireV2(db,client,events);
    await processIncomingEvents(db,client,time,events,{ensureRoleSyncState,publishRoleChanges},()=>clock);
   },chosen==='none'?pool:faultPool(chosen),version===2);},
   signReceipt:(binding,result,code)=>signReceiptV2(binding,ssoSigner,result,code,clock),afterCommit:()=>{wakes++;}}));
- app.use(createAccessStateV2Router({issuer:()=>issuer,protocol:id=>protocols.get(id)??2,loadClient,keySet:clientKeySet,now:()=>new Date(clock),
+ app.use(createAccessStateV2Router({issuer:()=>issuer,protocol:id=>protocols.get(id)??2,loadClient,verification:(client,context)=>{const keys=clientKeySet(client,context);return keys?legacyVerificationPolicy(keys):null;},now:()=>new Date(clock),
   readStates:(client,ids)=>readAccessStates(pool,client,ids),readSnapshot:async(client,ids)=>{
    if(queryFailure==='sql')await pool.query('SELECT 1/0');
    if(queryFailure==='disabled')await pool.query('UPDATE oauth_clients SET disabled_at=now() WHERE client_id=$1',[client]);
@@ -78,20 +79,20 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
  let rpMode:'204'|'forged'|'lost'|'valid'|'poison'='valid';const remoteSeen=new Map<string,number>(),received:WireEvent[][]=[];
  rpApp.post('/events/:client',async(req,res)=>{
   try{
-   const client=String(req.params.client),binding=await verifyEventsV2(String(req.body.event_token),ssoKeys,{issuer,audience:client,now:clock});received.push(binding.events);
+   const client=String(req.params.client),binding=await verifyEventsV2(String(req.body.event_token),ssoKeys,{algorithms:['EdDSA'],issuer,audience:client,now:clock});received.push(binding.events);
    if(rpMode==='204'){res.status(204).end();return;}
    const rejected=rpMode==='poison'&&binding.events.some(e=>e.payload.poison===true);
    if(!rejected)for(const e of binding.events)if(!remoteSeen.has(e.id))remoteSeen.set(e.id,1);
-   const receipt=await signReceiptV2(binding,{issuer:client,kid:rpJwk.kid,key:rpMode==='forged'?untrusted.privateKey:rp.privateKey},rejected?'rejected':'completed',rejected?'invalid_event':undefined,clock);
+   const receipt=await signReceiptV2(binding,{algorithm:'EdDSA',issuer:client,kid:rpJwk.kid,key:rpMode==='forged'?untrusted.privateKey:rp.privateKey},rejected?'rejected':'completed',rejected?'invalid_event':undefined,clock);
    if(rpMode==='lost'){res.destroy();return;}res.json({receipt_token:receipt});
   }catch{res.status(503).json({error:'fixture_unavailable'});}
  });
  const rpServer=rpApp.listen(0,'127.0.0.1');await once(rpServer,'listening');const rpOrigin='http://127.0.0.1:'+(rpServer.address() as AddressInfo).port;
  const client=async(name:string)=>{await pool.query("INSERT INTO oauth_clients(client_id,name,redirect_uris,events_uri,jwks) VALUES($1,$1,'{}',$2,$3)",[name,rpOrigin+'/events/'+name,{keys:[rpJwk]}]);return name;};
  const event=(payload:Record<string,unknown>,id=randomUUID()):WireEvent=>({id,type:'roles.sync',payload});
- const requestToken=(id:string,events:WireEvent[])=>signEventsV2(events,{issuer:id,kid:rpJwk.kid,key:rp.privateKey},issuer,clock);
+ const requestToken=(id:string,events:WireEvent[])=>signEventsV2(events,{algorithm:'EdDSA',issuer:id,kid:rpJwk.kid,key:rp.privateKey},issuer,clock);
  const send=async(id:string,events:WireEvent[])=>{const token=await requestToken(id,events),response=await fetch(origin+EVENT_PATH,{method:'POST',body:new URLSearchParams({event_token:token})});return{token,response};};
- const receipt=async(id:string,token:string,response:Response)=>verifyReceiptV2(await receiptTokenFromResponse(response),token,ssoKeys,{issuer,audience:id,now:clock});
+ const receipt=async(id:string,token:string,response:Response)=>verifyReceiptV2(await receiptTokenFromResponse(response),token,ssoKeys,{algorithms:['EdDSA'],issuer,audience:id,now:clock});
  const rows=async(table:string,id:string)=>(await pool.query(`SELECT * FROM ${table} WHERE ${table==='processed_events'||table==='processed_events_v2_wire'?'source':'client_id'}=$1`,[id])).rows;
  const store=new PostgresOutboxStore(pool);
  const delivery:DeliveryDependencies={store,protocol:()=>2,random:()=>0,
@@ -100,7 +101,7 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
    const response=await fetch(uri,{method:'POST',redirect:'manual',body:new URLSearchParams({event_token:token}),signal:AbortSignal.timeout(2000)});
    const ack=await receiptTokenFromResponse(response),registered=await loadClient(destination);assert.ok(registered);
    const keys=clientKeySet(registered,{operation:'events'});assert.ok(keys);
-   return verifyReceiptV2(ack,token,keys,{issuer:destination,audience:issuer,now:clock});
+   return verifyReceiptV2(ack,token,keys,{algorithms:['EdDSA'],issuer:destination,audience:issuer,now:clock});
   }};
  const enqueue=async(id:string,events:WireEvent[])=>{const db=await pool.connect();try{await db.query('BEGIN');await insertEvents(db,id,events);await db.query('COMMIT');}catch(e){await db.query('ROLLBACK');throw e;}finally{db.release();}};
  const due=async(id:string)=>{await pool.query("UPDATE event_outbox SET next_attempt_at=now()-interval '1 second' WHERE target_client_id=$1 AND status='pending'",[id]);await pool.query("UPDATE event_destinations SET next_attempt_at=now()-interval '1 second' WHERE client_id=$1",[id]);};
@@ -127,7 +128,7 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
    const id=await client('lost'),e=event(catalog('1',randomUUID()));fault='lost';const first=await send(id,[e]);assert.equal(first.response.status,503);
    const prior=(await rows('processed_events',id))[0],stateBefore=(await rows('app_role_sync_state',id))[0],outBefore=await outbox(id);assert.ok(prior);
    const retry=await send(id,[e]);assert.notEqual(retry.token,first.token);const ack=await receiptTokenFromResponse(retry.response);
-   assert.equal((await verifyReceiptV2(ack,retry.token,ssoKeys,{issuer,audience:id,now:clock})).result,'completed');await assert.rejects(verifyReceiptV2(ack,first.token,ssoKeys,{issuer,audience:id,now:clock}));
+   assert.equal((await verifyReceiptV2(ack,retry.token,ssoKeys,{algorithms:['EdDSA'],issuer,audience:id,now:clock})).result,'completed');await assert.rejects(verifyReceiptV2(ack,first.token,ssoKeys,{algorithms:['EdDSA'],issuer,audience:id,now:clock}));
    assert.ok((await rows('processed_events',id))[0].payload_digest.equals(prior.payload_digest));assert.equal((await rows('app_role_sync_state',id))[0].authority_revision,stateBefore.authority_revision);assert.equal((await outbox(id)).length,outBefore.length);
   });
   await t.test('v1 normalized domain receipt survives v2 upgrade; exact v2 ignored fields become immutable',async()=>{
@@ -214,12 +215,12 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
    for(const [index,sub]of [active,denied,disabled,locked,deleted].entries())await pool.query('INSERT INTO identities(sub,username,display_name) VALUES($1,$2::text,$2::text)',[sub,'query-user-'+index]);
    await pool.query('INSERT INTO user_app_role_overrides(user_sub,client_id,app_role_id) VALUES($1,$2,NULL)',[denied,id]);await pool.query("UPDATE identities SET status='disabled' WHERE sub=$1",[disabled]);await pool.query("UPDATE identities SET status='locked' WHERE sub=$1",[locked]);await pool.query('UPDATE identities SET deleted_at=now() WHERE sub=$1',[deleted]);
    const subjects=[denied,disabled,randomUUID(),active,locked,deleted,...Array.from({length:94},()=>randomUUID())];
-   const token=await signAccessQueryV2(subjects,{issuer:id,kid:rpJwk.kid,key:rp.privateKey},issuer,clock),response=await fetch(origin+ACCESS_V2_PATH,{method:'POST',headers:{'content-type':'application/jwt'},body:token});assert.equal(response.status,200);assert.equal(response.headers.get('X-DreamSSO-Authority-Epoch'),null);
-   const snapshot=await verifyAccessReplyV2(await response.text(),token,ssoKeys,{issuer,audience:id,now:clock});const states=snapshot.subjects as Array<{sub:string;account:{status:string};rp:{role_source:string};allowed:boolean}>;
+   const token=await signAccessQueryV2(subjects,{algorithm:'EdDSA',issuer:id,kid:rpJwk.kid,key:rp.privateKey},issuer,clock),response=await fetch(origin+ACCESS_V2_PATH,{method:'POST',headers:{'content-type':'application/jwt'},body:token});assert.equal(response.status,200);assert.equal(response.headers.get('X-DreamSSO-Authority-Epoch'),null);
+   const snapshot=await verifyAccessReplyV2(await response.text(),token,ssoKeys,{algorithms:['EdDSA'],issuer,audience:id,now:clock});const states=snapshot.subjects as Array<{sub:string;account:{status:string};rp:{role_source:string};allowed:boolean}>;
    assert.deepEqual(states.map(s=>s.sub),subjects);assert.deepEqual(states.slice(0,6).map(s=>s.account.status),['active','disabled','not_found','active','locked','deleted']);assert.deepEqual(states.slice(0,6).map(s=>s.allowed),[false,false,false,true,false,false]);assert.equal(states[0].rp.role_source,'override');
    const authority=(await rows('app_role_sync_state',id))[0];assert.deepEqual(snapshot.authority,{epoch:authority.authority_epoch,revision:authority.authority_revision});
    for(const mode of ['sql','disabled','expired'] as const){
-    const savedClock=clock;queryFailure=mode;const query=await signAccessQueryV2([active],{issuer:id,kid:rpJwk.kid,key:rp.privateKey},issuer,clock);const failure=await fetch(origin+ACCESS_V2_PATH,{method:'POST',headers:{'content-type':'application/jwt'},body:query});assert.equal(failure.status,503);assert.match(failure.headers.get('content-type')!,/application\/json/);queryFailure='none';clock=savedClock;await pool.query('UPDATE oauth_clients SET disabled_at=NULL WHERE client_id=$1',[id]);
+    const savedClock=clock;queryFailure=mode;const query=await signAccessQueryV2([active],{algorithm:'EdDSA',issuer:id,kid:rpJwk.kid,key:rp.privateKey},issuer,clock);const failure=await fetch(origin+ACCESS_V2_PATH,{method:'POST',headers:{'content-type':'application/jwt'},body:query});assert.equal(failure.status,503);assert.match(failure.headers.get('content-type')!,/application\/json/);queryFailure='none';clock=savedClock;await pool.query('UPDATE oauth_clients SET disabled_at=NULL WHERE client_id=$1',[id]);
    }
   });
  }finally{

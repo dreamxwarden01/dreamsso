@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "migrate": "tsx scripts/migrate.ts",
     "test:admin": "node --test admin-ui/src/*.test.js",
-    "test:events": "node --import tsx --test tests/roles-sync.test.ts tests/events-http.test.ts tests/event-outbox.test.ts tests/role-authority-http.test.ts tests/settings-cache.test.ts tests/org-proof.test.ts tests/access-state.test.ts tests/client-keys.test.ts tests/admin-return-path.test.ts tests/client-delivery-http.test.ts tests/provisioning-profile.test.ts tests/backchannel-v2.test.ts tests/event-outbox-commit.test.ts tests/backchannel-v2-codec.test.ts",
+    "test:events": "node --import tsx --test tests/roles-sync.test.ts tests/events-http.test.ts tests/event-outbox.test.ts tests/role-authority-http.test.ts tests/settings-cache.test.ts tests/org-proof.test.ts tests/access-state.test.ts tests/client-keys.test.ts tests/admin-return-path.test.ts tests/client-delivery-http.test.ts tests/provisioning-profile.test.ts tests/backchannel-v2.test.ts tests/event-outbox-commit.test.ts tests/backchannel-v2-codec.test.ts tests/backchannel-v2-pq.test.ts",
     "test:jwks": "node --import tsx --test tests/public-jwks.test.ts",
     "test:mtls": "node --import tsx --test tests/mtls-generation.test.ts && node --import tsx account/server/scripts/mtls-test.ts",
     "test:events:db": "node tests/run-role-events-db.mjs",
@@ -19,13 +19,14 @@
     "test:keys:linux:source": "ACCOUNT_KEY_SOURCE=1 node --import tsx --test tests/account-key-linux.mjs",
     "test:shutdown": "node --import tsx --test tests/service-lifecycle.test.ts",
     "test:auth-ui": "node --import tsx --test tests/auth-motion.test.ts tests/auth-pages.test.ts tests/auth-native-motion.test.ts tests/branding.test.ts tests/auth-card-motion.test.ts tests/user-status-client.test.ts",
-    "test:auth-security": "node --import tsx --test tests/sso-auth-boundary.test.ts tests/code-redemption.test.ts tests/account-security.test.ts tests/account-security-callback.test.ts tests/account-logout-receiver.test.ts tests/account-assertion-issuer.test.ts tests/auth-client-assertion.test.ts tests/auth-client-assertion-routes.test.ts tests/auth-bearer-liveness.test.ts tests/auth-manual-assertions.test.ts tests/current-session-context.test.ts tests/login-flow-routes.test.ts tests/rate-response.test.ts tests/account-token-boundary.test.ts tests/account-public-jwks-reader.test.ts tests/account-backchannel-v2.test.ts",
+    "test:auth-security": "node --import tsx --test tests/sso-auth-boundary.test.ts tests/code-redemption.test.ts tests/account-security.test.ts tests/account-security-callback.test.ts tests/account-logout-receiver.test.ts tests/account-assertion-issuer.test.ts tests/auth-client-assertion.test.ts tests/auth-client-assertion-routes.test.ts tests/auth-bearer-liveness.test.ts tests/auth-manual-assertions.test.ts tests/current-session-context.test.ts tests/login-flow-routes.test.ts tests/rate-response.test.ts tests/account-token-boundary.test.ts tests/account-public-jwks-reader.test.ts tests/account-backchannel-v2.test.ts account/server/scripts/trusted-signatures-test.ts",
     "test:invitations": "node --import tsx --test tests/email-templates.test.ts tests/registration-handoff.test.ts tests/identity-conflicts.test.ts tests/email-operation-client.test.ts tests/registration-recipient.test.ts tests/turnstile-lifecycle.test.ts tests/registration-turnstile-gate.test.ts tests/email-delivery.test.ts tests/public-invitation.test.ts tests/registration-privacy.test.ts tests/invitation-transport.test.ts account/client/src/pages/org/invitations/*.test.js tests/mail-reservation-cleanup.test.ts",
     "test:apps": "node --import tsx --test tests/app-icon-image.test.ts tests/app-icon-fetch.test.ts tests/app-icon-transport.test.ts account/server/scripts/apps-test.ts account/client/src/components/apps/appDirectory.test.js",
     "test:apps:db": "node tests/run-app-icons-db.mjs",
     "audit:public-keys": "node --import tsx scripts/audit-public-key-boundaries.ts",
     "test:events:v2:db": "node tests/run-backchannel-v2-db.mjs",
-    "test:account-events:db": "node tests/run-account-backchannel-v2.mjs"
+    "test:account-events:db": "node tests/run-account-backchannel-v2.mjs",
+    "test:pqc": "node --import tsx --test tests/pqc/*.test.ts tests/backchannel-v2-pq.test.ts tests/attestation.test.ts tests/attestation-cli.test.ts tests/migration-gate.test.ts tests/attestation-transport.test.ts"
   },
   "dependencies": {
     "@peculiar/x509": "^2.0.0",

@@ -3,6 +3,7 @@ import { useOutletContext } from 'react-router-dom';
 import { getSettings, updateSettings, sendTestEmail, generateGateKey, rotatePortalClientKey, getPortalClientKey } from '../api.js';
 import { normalizeHostname } from '../../../src/clientNormalize.ts';
 import MtlsCard from '../MtlsCard.jsx';
+import { pendingRotation, rotationMessage } from '../keyRotation.js';
 
 function Field({ label, note, error, children }) {
   return (
@@ -317,24 +318,28 @@ export default function SettingsPage() {
   const [acctKeyChecked, setAcctKeyChecked] = useState(false);
   const unresolvedAcctKey = useRef(null);
   const acctKeyReadGeneration = useRef(0);
+  const acctOperationId = useRef(null);
+  const acctPending = pendingRotation(acctKey);
   const readAcctKey = async () => {
     const generation=++acctKeyReadGeneration.current;
     try {
       const status=await getPortalClientKey();if(generation!==acctKeyReadGeneration.current)return null;
       setAcctKey(status);setAcctKeyChecked(true);
+      if(status.profile==='pq'&&status.rotation?.operationId===acctOperationId.current)acctOperationId.current=null;
       const unresolved=unresolvedAcctKey.current;
-      setAcctKeyErr(unresolved && !status.rotation && status.kid===unresolved.previousKid
-        ? `No rotation was scheduled. Check the portal before retrying. [${unresolved.code}]` : null);
+      setAcctKeyErr(unresolved ? status.profile==='pq' ? status.rotation?.operationId===unresolved.operationId ? null
+        : `Couldn't confirm this request. Retrying will use the same operation. [${unresolved.code}]`
+        : !status.rotation&&status.kid===unresolved.previousKid ? `No rotation was scheduled. Check the portal before retrying. [${unresolved.code}]` : null : null);
       unresolvedAcctKey.current=null;return status;
     }
     catch (e) { if(generation!==acctKeyReadGeneration.current)return null;setAcctKeyChecked(false);if(e.message!=='unauthenticated')setAcctKeyErr('Client-key status is unavailable. Refresh before scheduling a rotation.');return null; }
   };
   useEffect(() => { void readAcctKey(); }, []);
   useEffect(() => {
-    if (!acctKey?.rotation && acctKeyChecked) return;
+    if (!acctPending && acctKeyChecked) return;
     const timer=setInterval(()=>{if(document.visibilityState==='visible')void readAcctKey();},15000);
     return()=>clearInterval(timer);
-  }, [acctKey?.rotation?.id, acctKeyChecked]);
+  }, [acctPending?.id, acctPending?.operationId, acctKeyChecked]);
   const runRotateAcctKey = async () => {
     setAcctKeyBusy(true);
     setAcctKeyErr(null);
@@ -342,11 +347,13 @@ export default function SettingsPage() {
     unresolvedAcctKey.current=null;
     acctKeyReadGeneration.current++;
     try {
-      const status=await rotatePortalClientKey();acctKeyReadGeneration.current++;setAcctKey(status);
+      acctOperationId.current??=crypto.randomUUID();
+      const status=await rotatePortalClientKey(acctOperationId.current);acctKeyReadGeneration.current++;setAcctKey(status);
+      if(status.profile==='pq'&&status.rotation?.operationId===acctOperationId.current)acctOperationId.current=null;
     } catch (e) {
       acctKeyReadGeneration.current++;
       if (e.message === 'unauthenticated') return;
-      unresolvedAcctKey.current={previousKid,code:e.data?.error || 'http_' + e.status};
+      unresolvedAcctKey.current={previousKid,operationId:acctOperationId.current,code:e.data?.error || 'http_' + e.status};
       setAcctKeyChecked(false);
       setAcctKeyErr(`Couldn't confirm the schedule. Checking status before another attempt. [${e.data?.error || 'http_' + e.status}]`);
       await readAcctKey();
@@ -664,21 +671,20 @@ export default function SettingsPage() {
         <div className="form">
           <Field
             label="Portal client key"
-            note={acctKey ? `current kid ${acctKey.kid}` : 'the key the portal signs its client assertions with'}
+            note={acctKey?.profile==='pq'?'ML-DSA-65 signing keys':acctKey ? `current kid ${acctKey.kid}` : 'the key the portal signs its client assertions with'}
           >
             <div className="inline-row">
-              <button className="btn" onClick={runRotateAcctKey} disabled={acctKeyBusy || !acctKeyChecked || !!acctKey?.rotation}>
-                {acctKeyBusy ? 'Scheduling…' : acctKey?.rotation ? 'Rotation scheduled' : 'Rotate client key'}
+              <button className="btn" onClick={runRotateAcctKey} disabled={acctKeyBusy || !acctKeyChecked || !!acctPending}>
+                {acctKeyBusy ? 'Scheduling…' : acctPending ? 'Rotation scheduled' : 'Rotate client key'}
               </button>
               {!acctKeyChecked && <button className="btn" onClick={()=>void readAcctKey()}>Refresh status</button>}
             </div>
           </Field>
           <span className="hint">
-            The new public key is published first and can start signing after at least five minutes.
-            Previously used keys remain available to verify existing tokens for 24 hours after activation.
+            {acctKey?.profile==='pq'?'The new key is checked with connected apps before it begins signing. Previous keys remain available for verification for at least 24 hours after retirement.'
+              :'The new public key is published first and can start signing after at least five minutes. Previously used keys remain available to verify existing tokens for 24 hours after activation.'}
           </span>
-          {acctKey?.rotation && <p className="hint">{acctKey.rotation.activate_after
-            ? `Starts no earlier than ${new Date(acctKey.rotation.activate_after).toLocaleString()}` : 'Publishing the new key…'}</p>}
+          {acctPending && <p className="hint" role="status">{rotationMessage(acctKey)}</p>}
           {acctKeyErr && <p className="err">{acctKeyErr}</p>}
         </div>
       </div>

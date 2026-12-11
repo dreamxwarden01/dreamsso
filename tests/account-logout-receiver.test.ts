@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 import ts from 'typescript';
+import * as signaturePolicy from '../account/server/src/signature-policy.js';
 function gate() { let resolve!: () => void, reject!: (e: Error) => void; return { promise: new Promise<void>((a,b) => {resolve=a;reject=b;}), resolve: () => resolve(), reject: () => reject(Error('synthetic_effect_failure')) }; }
 function fixture() {
   const events: any[]=[{id:crypto.randomUUID(),type:'logout',payload:{sub:crypto.randomUUID(),sid:crypto.randomUUID()}}];
@@ -14,7 +15,8 @@ function fixture() {
     const dependencies:Record<string,any>={express:{Router:()=>({post:(_path:string,fn:Function)=>{handler=fn;}})},
       jose:{jwtVerify:async()=>({payload:{events}}),createRemoteJWKSet:()=>()=>{}},
       '../sso-public-jwks.js':{createSsoPublicJwks:()=>()=>{}},
-      '../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{},
+      '../backchannel-v2.js':{},'../logout-v2.js':{},'../oidc.js':{accountVerification:async()=>({keys:async()=>({}),algorithms:['EdDSA'],assertCurrent:()=>{}}),signEventReceipt(){throw Error('unexpected_v2_receipt');}},
+      '../signature-policy.js':signaturePolicy,
       '../config.js':{config:{internal:'https://sso.invalid',issuer:'https://sso.invalid',clientId:'account'}},'../redis.js':{redis},
       '../session.js':{revokeBySsoSid:async(...args:any[])=>{calls.push(args);const work=pending.shift();if(work)await work;}}};
     const source=fs.readFileSync(new URL('../account/server/src/routes/backchannel.ts',import.meta.url),'utf8');

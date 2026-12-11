@@ -166,7 +166,7 @@ export const recoverClientDelivery = (id, requestId) => req(`/clients/${encodeUR
   validate: (d) => Boolean(deliverySummary(d.delivery) && recoverySummary(d.recovery)),
 }).then((d) => ({ delivery: deliverySummary(d.delivery), recovery: recoverySummary(d.recovery) }));
 export const getKeys = () => req('/keys');
-export const rotateKeys = () => req('/keys/rotate', { method: 'POST' });
+export const rotateKeys = (operationId) => req('/keys/rotate', { method: 'POST', body: JSON.stringify({ operation_id: operationId }) });
 export const getMtls = () => req('/mtls');
 export const mtlsCsr = (cn) => req('/mtls/csr', { method: 'POST', body: JSON.stringify({ cn }) });
 export const mtlsInstall = (cert) => req('/mtls/cert', { method: 'POST', body: JSON.stringify({ cert }) });
@@ -176,5 +176,5 @@ export const getSettings = () => req('/settings');
 export const updateSettings = (body) => req('/settings', { method: 'PUT', body: JSON.stringify(body) });
 export const sendTestEmail = (to) => req('/settings/test-email', { method: 'POST', body: JSON.stringify({ to }) });
 export const generateGateKey = () => req('/settings/generate-gate-key', { method: 'POST' });
-export const rotatePortalClientKey = () => req('/account-portal/rotate-client-key', { method: 'POST' });
+export const rotatePortalClientKey = (operationId) => req('/account-portal/rotate-client-key', { method: 'POST', body: JSON.stringify({ operation_id: operationId }) });
 export const getPortalClientKey = () => req('/account-portal/client-key');

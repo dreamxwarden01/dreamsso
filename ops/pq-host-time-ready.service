@@ -1,0 +1,30 @@
+[Unit]
+Description=Confirm host time before PQ application admission
+Requires=chrony.service
+After=systemd-tmpfiles-setup.service chrony.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/pq-host-time-ready.py
+RemainAfterExit=yes
+TimeoutStartSec=75
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=1
+User=root
+UMask=0022
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ReadWritePaths=/run/pq-host-time
+RuntimeDirectory=pq-host-time
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

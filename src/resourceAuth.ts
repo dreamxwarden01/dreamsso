@@ -1,4 +1,4 @@
-import { getJwks } from './keys.js';
+import { applicationTrust } from './applicationTrust.js';
 import { pool } from './db.js';
 import { readSessionWindows } from './oidc/sessionWindows.js';
 import { readAccessTokenState } from './oidc/accessTokenState.js';
@@ -12,7 +12,7 @@ export type { ResourceAuth, AuthedRequest } from './accountResourceAuth.js';
 export const { verifyAccessToken, requireScope } = createAccountResourceAuth({
   issuer: () => config.issuer,
   accountClientId: () => config.accountClientId,
-  jwks: getJwks,
+  verification: (peer,db) => applicationTrust().ownVerification(peer,'oidc-access-token',db),
   readState: async (auth, db) => {
     const database = db ?? pool;
     const windows = await readSessionWindows(database);

@@ -1,3 +1,4 @@
+import * as accountTrust from '../account/server/src/account-trust.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -9,9 +10,11 @@ import ts from 'typescript';
 import {SignJWT,jwtVerify,importJWK,calculateJwkThumbprint} from 'jose';
 import {encodePrivateStore,decodePrivateStore,clearPrivateStore,privateSlotFromPkcs8,importPrivateStoreSigner,
   type PrivateStoreState} from '../account/server/src/client-private-codec.js';
-import {provisionClientPrivateStore,applyClientPrivateProvisionLocked,getPrivateClientPublicJwks,applyClientPrivateOperationLocked} from '../account/server/src/client-private-key-state.js';
+import {provisionClientPrivateStore,applyClientPrivateProvisionLocked,getPrivateClientPublicJwks,applyClientPrivateOperationLocked,assertPrivateClientLegacyOnly} from '../account/server/src/client-private-key-state.js';
 import {selectedClientKeyFile,selectClientSigningKey,getClientPublicJwks,getClientKeyStatus} from '../account/server/src/client-key-store.js';
 import * as keyStore from '../account/server/src/client-key-store.js';
+import {createAccountOidcCrypto} from '../account/server/src/oidc-crypto.js';
+import * as signaturePolicy from '../account/server/src/signature-policy.js';
 import {CLIENT_KEY_PROPAGATION_MS,CLIENT_KEY_RETENTION_MS,publishClientKeyBytes,applyClientKeyOperationLocked,clientKeyTemporaryPrefix} from '../account/server/src/client-key-state.js';
 
 // Unit fixtures own their unique directory exclusively; actual flock/provision
@@ -213,6 +216,7 @@ test('private signer selection bypasses a same-kid cache and prepared ML failure
     const keys=[await importPrivateStoreSigner(f.value.rings.EdDSA!.current,'EdDSA'),await importPrivateStoreSigner(other.rings.EdDSA!.current,'EdDSA')];let selection=0;
     const config={clientId:'account',issuer:'https://sso.fixture.invalid',clientKeyFile:f.legacy,clientPrivateStoreFile:f.file};
     const deps:Record<string,unknown>={'node:crypto':crypto,jose:{SignJWT,jwtVerify,importJWK},'./config.js':{config},'./s2sFetch.js':{},
+      './account-trust.js':accountTrust,'./oidc-crypto.js':{createAccountOidcCrypto},'./signature-policy.js':signaturePolicy,
       './sso-public-jwks.js':{},'./client-key-store.js':{selectClientSigningKey:async()=>({kid:'same-kid',key:keys[selection++]})}};
     const text=fs.readFileSync(new URL('../account/server/src/oidc.ts',import.meta.url),'utf8'),compiled=ts.transpileModule(text,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;
     const exported:Record<string,any>={};vm.runInNewContext(compiled,{exports:exported,URL,URLSearchParams,Date,Buffer,require(name:string){assert.ok(Object.hasOwn(deps,name),name);return deps[name];}});
@@ -286,7 +290,7 @@ test('managed private-source declaration seals the actual setup/mTLS gate and re
     const visit=(node:ts.Node)=>{if(ts.isCallExpression(node)&&ts.isPropertyAccessExpression(node.expression)&&node.expression.expression.getText(serverAst)==='app'
       &&node.expression.name.text==='get'&&node.arguments[0]?.getText(serverAst)==="'/healthz'")handler=node.arguments[1].getText(serverAst);ts.forEachChild(node,visit);};visit(serverAst);assert.ok(handler);
     let pings=0;
-    const scope:Record<string,any>={config:{clientId:'account',clientKeyFile:f.legacy,clientPrivateStoreFile:f.file,issuer:'https://sso.invalid',redirectUri:'https://account.invalid/cb',backchannelProtocol:1},
+    const scope:Record<string,any>={pq:null,config:{clientId:'account',clientKeyFile:f.legacy,clientPrivateStoreFile:f.file,issuer:'https://sso.invalid',redirectUri:'https://account.invalid/cb',backchannelProtocol:1},
       isSetupSealed:()=>true,publicClientJwks:()=>getClientPublicJwks(f.legacy,f.file),redis:{ping:async()=>{pings++;}}};
     vm.runInNewContext(ts.transpileModule('globalThis.handler='+handler,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,scope);
     const response=()=>({code:200,body:{} as any,setHeader(){},status(code:number){this.code=code;return this;},json(body:unknown){this.body=body;return this;}});
@@ -337,4 +341,17 @@ test('interrupted first publication recovers the same pending identity and stale
     const before=fs.readFileSync(f.file);assert.throws(()=>publishClientKeyBytes(f.file,bytes,stale));assert.deepEqual(fs.readFileSync(f.file),before);
     bytes.fill(0);before.fill(0);assert.ok(!fs.readdirSync(f.directory).some(name=>name.endsWith('.tmp')));
   }finally{f.close();}
+});
+
+
+test('unified PQ admission accepts an Ed-only A5 store and refuses a competing ML ring',async()=>{
+ for(const both of [false,true]){
+  const f=await fixture(both);
+  try{
+   await provision(f.file,f.value,f.legacy);
+   if(both)await assert.rejects(assertPrivateClientLegacyOnly(f.file,f.legacy),e=>e instanceof Error&&e.message==='client_key_state_invalid');
+   else await assertPrivateClientLegacyOnly(f.file,f.legacy);
+   fs.chmodSync(f.file,0o644);await assert.rejects(assertPrivateClientLegacyOnly(f.file,f.legacy));
+  }finally{f.close();}
+ }
 });

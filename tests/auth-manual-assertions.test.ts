@@ -1,3 +1,4 @@
+import { legacyVerificationPolicy } from '../src/signaturePolicy.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -19,7 +20,7 @@ test('manual/developer assertion declarations bind their intended operation with
   const now = Math.floor(Date.now() / 1000), issuer = 'https://issuer.example.invalid';
   const seen = new Set<string>();
   const verify = createClientAssertionVerifier({ issuer: () => issuer,
-    loadClient: async id => ({ client_id: id, disabled_at: null }), keySet: () => createLocalJWKSet({ keys: [jwk] }),
+    loadClient: async id => ({ client_id: id, disabled_at: null }), verification: () => legacyVerificationPolicy(createLocalJWKSet({ keys: [jwk] })),
     claimNonce: async key => { if (seen.has(key)) return false;seen.add(key);return true; },
   });
   for (const [relative, path] of Object.entries(consumers)) {

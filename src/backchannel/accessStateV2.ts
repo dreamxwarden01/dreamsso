@@ -1,6 +1,7 @@
 import express,{Router,type RequestHandler} from 'express';
-import {decodeJwt,errors,type JWTVerifyGetKey} from 'jose';
+import {decodeJwt,decodeProtectedHeader,errors,type JWTVerifyGetKey} from 'jose';
 import type {RegisteredClient,AccessStateDependencies} from './accessState.js';
+import {checkVerificationPolicy} from '../signaturePolicy.js';
 import {ACCESS_V2_PATH,ACCESS_V2_QUERY_MAX_BYTES,verifyAccessQueryV2,type AccessBinding} from './protocolV2.js';
 export {ACCESS_V2_PATH};
 const parse=express.text({type:'application/jwt',limit:ACCESS_V2_QUERY_MAX_BYTES,inflate:false});
@@ -29,10 +30,11 @@ export function createAccessStateV2Router<C extends RegisteredClient>(deps:V2Acc
   if(!client||client.disabled_at)return res.status(401).json({error:'invalid_client'});
   let request:AccessBinding,unavailable=false;
   try{
-   let keys;try{keys=deps.keySet(client,{operation:'access_state'});}catch(error){unavailable=true;throw error;}
-   if(!keys){unavailable=true;throw Error();}
+   let policy;try{const selected=await deps.verification(client,{operation:'access_state'});policy=selected?checkVerificationPolicy(selected):null;}catch(error){unavailable=true;throw error;}
+   if(!policy){unavailable=true;throw Error();}const keys=policy.keys;
    const resolver:JWTVerifyGetKey=async(h,p)=>{try{return await keys(h,p);}catch(e){if(!(e instanceof errors.JWKSNoMatchingKey)&&!(e instanceof errors.JWKSMultipleMatchingKeys))unavailable=true;throw e;}};
-   request=await verifyAccessQueryV2(token,resolver,{issuer:clientId,audience:deps.issuer().replace(/\/$/,'')+ACCESS_V2_PATH,now:deps.now?.().getTime()});
+   request=await verifyAccessQueryV2(token,resolver,{issuer:clientId,audience:deps.issuer().replace(/\/$/,'')+ACCESS_V2_PATH,now:deps.now?.().getTime(),algorithms:policy.algorithms});
+   unavailable=true;await policy.assertCurrent(decodeProtectedHeader(token));unavailable=false;
   }catch{return res.status(unavailable?503:401).json({error:unavailable?'access_state_unavailable':'invalid_signature'});}
   if(deps.protocol(clientId)!==2)return res.status(409).json({error:'protocol_unavailable'});
   try{

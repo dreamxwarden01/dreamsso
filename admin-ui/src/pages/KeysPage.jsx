@@ -2,6 +2,7 @@ import { useEffect, useState, useRef } from 'react';
 import { getKeys, rotateKeys } from '../api.js';
 import Icon from '../Icon.jsx';
 import { SkelListRow } from '../Skel.jsx';
+import { pendingRotation, rotationMessage } from '../keyRotation.js';
 
 const fmt = (iso) =>
   iso ? new Date(iso).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—';
@@ -18,6 +19,9 @@ function Modal({ title, children, onClose }) {
 }
 
 function statusPill(k) {
+  if (k.status === 'active') return <span className="pill pill-ok">active</span>;
+  if (k.status === 'staged') return <span className="pill pill-warn">checking</span>;
+  if (k.status === 'retiring') return <span className="pill pill-warn">retired · verifying</span>;
   if (k.status === 'current') return <span className="pill pill-ok">current</span>;
   if (k.status === 'next') return <span className="pill pill-warn">scheduled</span>;
   // retired: still verifying while it remains in the published JWKS (24h window)
@@ -37,6 +41,7 @@ export default function KeysPage() {
   const [uncertain, setUncertain] = useState(false);
   const unresolved = useRef(null);
   const readGeneration = useRef(0);
+  const operationId = useRef(null);
 
   const load = () => {
     const generation = ++readGeneration.current;
@@ -44,10 +49,13 @@ export default function KeysPage() {
       .then(value => {
         if (generation !== readGeneration.current) return null;
         setData(value);setErr(false);setUncertain(false);
+        if(value.profile==='pq'&&value.rotation?.operationId===operationId.current)operationId.current=null;
         if (unresolved.current) {
-          const { previousKid, code } = unresolved.current;
-          setActErr(value.rotation?.rotation || value.rotation?.kid !== previousKid
-            ? null : `No rotation was scheduled. Check the service before retrying. [${code}]`);
+          const { previousKid, operationId: requested, code } = unresolved.current;
+          setActErr(value.profile==='pq' ? value.rotation?.operationId===requested ? null
+            : `Couldn't confirm this request. Retrying will use the same operation. [${code}]`
+            : value.rotation?.rotation || value.rotation?.kid !== previousKid ? null
+              : `No rotation was scheduled. Check the service before retrying. [${code}]`);
           unresolved.current = null;
         }
         return value;
@@ -61,12 +69,13 @@ export default function KeysPage() {
   useEffect(() => {
     load();
   }, []);
-  const pending = data?.rotation?.rotation;
+  const status = data?.profile==='pq'?data:data?.rotation;
+  const pending = pendingRotation(status);
   useEffect(() => {
     if (!pending && !uncertain) return;
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 15000);
     return () => clearInterval(timer);
-  }, [pending?.id, uncertain]);
+  }, [pending?.id, pending?.operationId, uncertain]);
 
   const rotate = async () => {
     setBusy(true);
@@ -75,16 +84,17 @@ export default function KeysPage() {
     unresolved.current = null;
     readGeneration.current++;
     try {
-      const rotation = await rotateKeys();
+      operationId.current??=crypto.randomUUID();
+      const rotation = await rotateKeys(operationId.current);
       readGeneration.current++;
-      setData(current => current && ({ ...current, rotation }));
+      setData(current => rotation.profile==='pq'?rotation:current && ({ ...current, rotation }));
       setUncertain(true);
       setModal(false);
       await load();
     } catch (e) {
       readGeneration.current++;
       if (e.message === 'unauthenticated') return;
-      unresolved.current = { previousKid, code: e.data?.error || 'http_' + e.status };
+      unresolved.current = { previousKid, operationId:operationId.current, code: e.data?.error || 'http_' + e.status };
       setUncertain(true);
       setActErr(`Couldn't confirm the rotation. Refresh status before trying again. [${e.data?.error || 'http_' + e.status}]`);
       setModal(false);
@@ -106,6 +116,7 @@ export default function KeysPage() {
       <p className="sub">Keys used to sign tokens (id_token, access token, logout/event tokens).</p>
       {err && <p className="err">Couldn't load keys.</p>}
       {actErr && <p className="err">{actErr}</p>}
+      {pending && <p className="hint" role="status">{rotationMessage(status)}</p>}
       {(uncertain || err) && <button className="btn" onClick={() => void load()}>Refresh status</button>}
       {data === null ? (
         <div className="card">
@@ -114,7 +125,7 @@ export default function KeysPage() {
       ) : (
         <div className="card">
           {data.keys.map((k) => {
-            const dim = k.status === 'retired';
+            const dim = k.status === 'retired'||k.status==='retiring';
             return (
               <div className="row" key={k.kid}>
                 <span className="lhs">
@@ -135,7 +146,8 @@ export default function KeysPage() {
                       {k.kid}
                     </p>
                     <p className="k">
-                      {k.alg} · {k.status === 'next' ? (k.activate_after ? `starts no earlier than ${fmt(k.activate_after)}` : 'publishing') : `activated ${fmt(k.activated_at)}`}
+                      {k.alg} · {data.profile==='pq'?k.status==='staged'?'checking with connected apps':k.status==='retiring'?'available for verification':'available for signing'
+                        :k.status === 'next' ? (k.activate_after ? `starts no earlier than ${fmt(k.activate_after)}` : 'publishing') : `activated ${fmt(k.activated_at)}`}
                       {k.retired_at ? ` · retired ${fmt(k.retired_at)}` : ''}
                     </p>
                   </span>
@@ -147,15 +159,15 @@ export default function KeysPage() {
         </div>
       )}
       <p className="hint">
-        The JWKS is published at /jwks (advertised in the OIDC discovery document). A retired key keeps verifying
-        existing tokens for 24 hours, then drops out of the published set.
+        {data?.profile==='pq'?'Public keys are available at /pq-directory/v1/jwks. Retired keys remain available for verification for at least 24 hours.'
+          :'The JWKS is published at /jwks (advertised in the OIDC discovery document). A retired key keeps verifying existing tokens for 24 hours, then drops out of the published set.'}
       </p>
 
       {modal && (
         <Modal title="Rotate the signing key?" onClose={() => (busy ? null : setModal(false))}>
           <p className="modal-msg">
-            The new public key is published first and can start signing after at least five minutes.
-            The current key remains available to verify existing tokens for 24 hours after activation.
+            {data?.profile==='pq'?'The new key is checked with connected apps before it begins signing. Previous keys remain available for verification for at least 24 hours after retirement.'
+              :'The new public key is published first and can start signing after at least five minutes. The current key remains available to verify existing tokens for 24 hours after activation.'}
           </p>
           <div className="modal-actions">
             <button className="btn btn-primary" onClick={rotate} disabled={busy}>
