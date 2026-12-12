@@ -9,6 +9,16 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 class HostTimeTests(unittest.TestCase):
+    def test_system_unit_keeps_default_identity_for_chronyc_privilege_drop(self):
+        # On the deployment host explicit User=root caused chronyc setuid(2)
+        # to fail. Check the unit as well as the helper's clock thresholds.
+        unit = SOURCE.parents[1] / 'ops' / 'pq-host-time-ready.service'
+        lines = [line.strip() for line in unit.read_text().splitlines()]
+        self.assertFalse(any(line.startswith('User=') for line in lines))
+        for option in ('ProtectClock=yes', 'NoNewPrivileges=yes', 'ProtectSystem=strict',
+                       'RuntimeDirectoryPreserve=yes', 'Restart=on-failure', 'RestartPreventExitStatus=1'):
+            self.assertIn(option, lines)
+
     def test_waiter_uses_only_readonly_bounded_chrony_commands(self):
         calls = []
         def run(argv, **kwargs):

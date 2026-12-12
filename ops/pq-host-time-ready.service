@@ -13,7 +13,6 @@ TimeoutStartSec=75
 Restart=on-failure
 RestartSec=15
 RestartPreventExitStatus=1
-User=root
 UMask=0022
 NoNewPrivileges=yes
 PrivateTmp=yes
