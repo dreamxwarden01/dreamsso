@@ -3,17 +3,45 @@ import {generateKeyPair,createLocalJWKSet,exportJWK,decodeJwt,SignJWT} from 'jos
 import * as codec from '../src/backchannel/protocolV2.js';
 import {createProofs,inspectProof,createCoverage,makeInventory,inventoryPage,AttestationError,type LocalSubject} from '../src/ops/attestation.js';
 const issuer='https://sso.example.invalid',client='fixture-rp';
-async function fixture(){
+async function fixture(client='fixture-rp'){
  const source=await generateKeyPair('ML-DSA-65'),rp=await generateKeyPair('ML-DSA-65'),sourceKid='source',rpKid='rp',now=Date.now(),operationId=randomUUID();let mode='pq_only',stale=false,clock=now;
  const keys={ [issuer]:createLocalJWKSet({keys:[{...await exportJWK(source.publicKey),kid:sourceKid}]}),[client]:createLocalJWKSet({keys:[{...await exportJWK(rp.publicKey),kid:rpKid}]})};
  const runtime=(own:string)=>({issuer:own,async signer(){return{kind:'pq',algorithm:'ML-DSA-65',key:own===client?rp.privateKey:source.privateKey,kid:own===client?rpKid:sourceKid,permission:{mode},assertCurrent(){if(stale)throw Error('source-private-detail');}};},async verification(peer:string){return{keys:keys[peer]!,algorithms:['ML-DSA-65'],assertCurrent(){if(stale)throw Error('source-private-detail');},async metadataFor(h:any){return{algorithm:'ML-DSA-65',kid:h.kid,issuer:peer,revision:'3',policy:mode,privateDiagnostic:'must-not-be-public'};}};}});
  const rpProofs=createProofs({operationId,startedAt:now,ssoIssuer:issuer,runtime:runtime(client),codec,now:()=>clock}),ssoProofs=createProofs({operationId,startedAt:now,ssoIssuer:issuer,runtime:runtime(issuer),codec,now:()=>clock});
- const epoch=randomUUID(),state=(sub:string)=>({sub,account:{status:'active'},rp:{catalog_synced:true,role_id:2,role_source:'override',access:'allowed'},allowed:true});
- async function reply(ids:string[]){const query=await rpProofs.signQuery(ids),binding=await codec.verifyAccessQueryV2(query,keys[client]!,{issuer:client,audience:issuer+codec.ACCESS_V2_PATH,algorithms:['ML-DSA-65'],now:clock});
+ const epoch=randomUUID();
+ async function reply(ids:string[],role:number|null=2,status='active'){
+  const state=(sub:string)=>({sub,account:{status},rp:{catalog_synced:true,role_id:role,role_source:'override',access:role===null?'no_access':'allowed'},allowed:role!==null&&status==='active'});
+  const query=await rpProofs.signQuery(ids),binding=await codec.verifyAccessQueryV2(query,keys[client]!,{issuer:client,audience:issuer+codec.ACCESS_V2_PATH,algorithms:['ML-DSA-65'],now:clock});
   const token=await codec.signAccessReplyV2(binding,{client_id:client,request_id:binding.requestJti,checked_at:new Date(clock).toISOString(),complete:true,authority:{epoch,revision:'9'},subjects:ids.map(state)}, {issuer,algorithm:'ML-DSA-65',kid:sourceKid,key:source.privateKey},clock);return{query,token};}
  return{rpProofs,ssoProofs,epoch,operationId,reply,source,now,mode:(value:string)=>{mode=value;},stale:()=>{stale=true;},advance:(ms:number)=>{clock+=ms;}};
 }
 const code=(wanted:string)=>(e:unknown)=>e instanceof AttestationError&&e.code===wanted;
+for(const profile of ['dreamproxy','videosite'] as const)test(profile+' legacy status requires a newer signed matching projection and leaves the NULL in scope',async()=>{
+ const f=await fixture(profile),subject=randomUUID(),video=profile==='videosite',role=video?2:null;
+ const fence=video?{blocked:false,userPresent:true,projection:role,effectsPending:0,refreshPending:0}
+  :{applicationStatus:'none',roleId:null,pending:false,hold:false,conflict:false};
+ const row:LocalSubject={subject,epoch:f.epoch,revision:'7',role,status:null,allowed:video,unsettled:false,projectionRole:role,projectionRequired:true,fence};
+ const signed=async(status='active',selected=role)=>{const {token,query}=await f.reply([subject],selected,status);return f.rpProofs.verifyAccess(token,query,[subject]);};
+ const proof=await signed(),inventory=makeInventory([row]),coverage=createCoverage(inventory,f.operationId,profile);
+ await coverage.compare(proof);assert.equal((await coverage.finish(inventory)).scopeDigest,inventory.digest);
+ assert.notEqual(inventory.digest,makeInventory([{...row,status:'active'}]).digest);
+ assert.equal(row.status,null);assert.equal(row.revision,'7');
+ const compare=(change:Partial<LocalSubject>,value=proof)=>createCoverage(makeInventory([{...row,...change}]),f.operationId,profile).compare(value);
+ for(const change of [{epoch:null},{revision:null},{revision:'9'},{projectionRequired:false},
+   {fence:video?{...fence,blocked:true}:{...fence,applicationStatus:'deleted'}},
+   {fence:video?{...fence,userPresent:false}:{...fence,hold:true}}])await assert.rejects(compare(change),code('missing_lineage'));
+ await assert.rejects(compare({revision:'10'}),code('source_behind'));
+ await assert.rejects(compare({epoch:randomUUID()}),code('authority_conflict'));
+ await assert.rejects(compare({status:'disabled'}),code('authority_conflict'));
+ await assert.rejects(compare({unsettled:true}),code('unsettled_state'));
+ await assert.rejects(compare({projectionRole:1}),code('missing_lineage'));
+ await assert.rejects(compare({},await signed('active',1)),code('authority_conflict'));
+ await assert.rejects(compare({},await signed('disabled')),code(video?'authority_conflict':'missing_lineage'));
+ await assert.rejects(createCoverage(inventory,f.operationId).compare(proof),code('missing_lineage'));
+ await assert.rejects(createCoverage(inventory,f.operationId,video?'dreamproxy':'videosite').compare(proof),code('missing_lineage'));
+ await assert.rejects(compare({},JSON.parse(JSON.stringify(proof))),code('invalid_proof'));
+ f.advance(180_000);await assert.rejects(coverage.finish(inventory),code('proof_expired'));
+});
 test('fresh ML catalog proof is branded, phase-bound and never exposes its payload through serialization',async()=>{
  const f=await fixture(),eventId=randomUUID(),payload={roles:[],default_role:null,site_name:'Synthetic',catalog_epoch:f.epoch,catalog_revision:'1'};
  const token=await f.rpProofs.signCatalog(payload,eventId),proof=await f.ssoProofs.verifyCatalog(token,client,eventId);

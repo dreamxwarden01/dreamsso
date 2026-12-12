@@ -89,7 +89,24 @@ export function inventoryPage(inventory:Inventory,offset:number):string[]{
  const rows=inventories.get(inventory);need(rows&&Number.isSafeInteger(offset)&&offset>=0&&offset<=inventory.count,'scope_mismatch');return rows!.slice(offset,offset+100).map(row=>row.subject);
 }
 export function sameInventory(actual:Inventory,expected:Pick<Inventory,'count'|'digest'>):void{need(actual.count===expected.count&&actual.digest===expected.digest,'state_drift');}
-export function createCoverage(inventory:Inventory,operationId:string){
+type Projection='dreamproxy'|'videosite';
+/** Early role snapshots predate the nullable account status. A newer, authenticated
+ * observation can confirm these two existing projections without backfilling the
+ * row. The NULL and all local fences stay in the original inventory digest. */
+function confirmsLegacyProjection(profile:Projection|undefined,client:unknown,local:LocalSubject,
+ state:{account:{status:string};rp:{access:string};allowed:boolean},sourceRevision:string):boolean{
+ if(!profile||client!==profile||state.account.status!=='active'||local.unsettled!==false
+  ||BigInt(local.revision!)>=BigInt(sourceRevision)||local.projectionRequired!==true)return false;
+ if(profile==='dreamproxy')return local.fence.applicationStatus==='none'&&local.fence.roleId===null
+  &&local.fence.pending===false&&local.fence.hold===false&&local.fence.conflict===false
+  &&local.role===null&&local.projectionRole===null&&local.allowed===false
+  &&state.rp.access==='no_access'&&state.allowed===false;
+ return profile==='videosite'&&local.fence.blocked===false&&local.fence.userPresent===true
+  &&local.fence.effectsPending===0&&local.fence.refreshPending===0&&local.fence.projection===local.role
+  &&local.role!==null&&local.role===local.projectionRole&&local.allowed===true
+  &&state.rp.access==='allowed'&&state.allowed===true;
+}
+export function createCoverage(inventory:Inventory,operationId:string,profile?:Projection){
  const rows=inventories.get(inventory);need(rows&&uuid(operationId),'invalid_request');const byId=new Map(rows!.map(row=>[row.subject,row])),seen=new Set<string>(),accepted:Proof[]=[];let failed=false,authority:string|undefined;
  return{
   async compare(proof:Proof):Promise<{count:number;proofDigest:string}>{
@@ -99,11 +116,13 @@ export function createCoverage(inventory:Inventory,operationId:string){
     const source=hash(version);if(authority!==undefined)need(authority===source,'state_drift');authority=source;
     for(const state of states){
      const local=byId.get(state.sub);need(local&&!seen.has(state.sub),'scope_mismatch');need(!local!.unsettled,'unsettled_state');
-     need(uuid(local!.epoch)&&local!.revision!==null&&local!.status!==null,'missing_lineage');revision(local!.revision);
+     need(uuid(local!.epoch)&&local!.revision!==null,'missing_lineage');revision(local!.revision);
      need(local!.epoch===version.epoch,'authority_conflict');need(BigInt(local!.revision!)<=BigInt(version.revision),'source_behind');
      need(state.rp.catalog_synced===true&&state.rp.access!=='unmanaged'&&state.rp.access!=='unknown_role','missing_lineage');
      const role=state.rp.role_id,allowed=state.allowed===true&&state.account.status==='active'&&state.rp.access==='allowed';
-     need(local!.role===role&&local!.status===state.account.status&&local!.allowed===allowed,'authority_conflict');
+     need(local!.role===role&&local!.allowed===allowed,'authority_conflict');
+     if(local!.status===null)need(confirmsLegacyProjection(profile,data.client_id,local!,state,version.revision),'missing_lineage');
+     else need(local!.status===state.account.status,'authority_conflict');
      if(local!.projectionRequired&&allowed)need(local!.projectionRole===role,'authority_conflict');
     }
     for(const state of states)seen.add(state.sub);accepted.push(proof);return{count:states.length,proofDigest:proof.digest};
