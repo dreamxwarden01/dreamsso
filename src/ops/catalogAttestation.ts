@@ -7,7 +7,7 @@ export interface CatalogComparison {clientId:string;catalogEpoch:string;catalogR
  * readers; it excludes the normal role-writer exclusive advisory lock. No role
  * writer wrapper, invitation cleanup, inbox or outbox operation is invoked. */
 export async function withCatalogAttestation<T>(pool:pg.Pool,operationId:string,clientIds:readonly string[],work:(view:{compare(proof:Proof):Promise<CatalogComparison>;seal():Promise<{count:number;digest:string}>})=>Promise<T>,emptyScope?:'account-only'):Promise<{count:number;digest:string}>{
- need(uuid(operationId)&&(clientIds.length>0||emptyScope==='account-only')&&clientIds.length<=8&&new Set(clientIds).size===clientIds.length
+ need(uuid(operationId)&&(clientIds.length>0||emptyScope==='account-only')&&new Set(clientIds).size===clientIds.length
   &&clientIds.every(id=>typeof id==='string'&&id.length>0&&id.length<=200),'invalid_request');
  let db:pg.PoolClient;try{db=await pool.connect();}catch{throw new AttestationError('storage_unavailable');}
  let active=true,reusable=true,failed=false;const done=new Map<string,CatalogComparison>(),accepted:Proof[]=[];

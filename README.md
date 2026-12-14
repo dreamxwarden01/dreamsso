@@ -230,7 +230,10 @@ slips through by rotating the affected secret first.
 ### Post-quantum signing and client enrollment
 
 Use [directory-only installation](docs/PQ_INSTALL.md) for a new SSO and Account
-pair. For another application, follow [enrollment and retirement](docs/PQ_PEERS.md).
+pair. For another application, follow [web enrollment](docs/ADMIN_DIRECTORY.md)
+and the [scoped protocol guide](docs/SCOPED_DIRECTORY.md). The
+[offline operator procedure](docs/PQ_PEERS.md) remains available for the
+original static trust records.
 The signing directory owns the trust policy. Legacy JWKS entries remain
 available on existing registrations for compatibility.
 

@@ -3,7 +3,7 @@ import { requireFreshDirectory } from './clock.js';
 import { requireVerifiedDirectory } from './directory.js';
 import { PqcValidationError, requirePqc } from './errors.js';
 import { MAX_DIRECTORY_PEERS, MAX_REVOKED_KIDS, MODES, counter, digest, directoryDigest, members,
-  peerPolicies, principal, record, revokedKids, validateDirectorySnapshot } from './schema.js';
+  peerPolicies, principal, record, revokedKids, scopedPolicy, validateDirectorySnapshot } from './schema.js';
 import type { ClockGuard, DirectorySnapshot, PeerMode, PeerPolicy, ReadinessBinding, SignatureContext,
   SignaturePermission, TrustFloor, TrustFloorStore, VerifiedDirectory } from './types.js';
 import { SIGNATURE_PURPOSES } from './types.js';
@@ -17,18 +17,20 @@ export function strongerMode(left: PeerMode, right: PeerMode): PeerMode {
 
 export function validateTrustFloor(value: unknown): TrustFloor {
   members(value, ['version', 'issuer', 'anchorEpoch', 'revision', 'contentDigest', 'peers', 'revokedKids'], 'trust_floor_shape');
-  requirePqc(value.version === 1, 'trust_floor_version');
+  requirePqc(value.version === 1 || value.version === 2, 'trust_floor_version');
   const revision = counter(value.revision, true);
   requirePqc(revision === '0' ? value.contentDigest === null : typeof value.contentDigest === 'string', 'trust_floor_digest');
   requirePqc(record(value.peers), 'trust_floor_peers');
   const peers = Object.keys(value.peers).length ? peerPolicies(value.peers) : Object.create(null) as Record<string, PeerPolicy>;
-  return { version: 1, issuer: principal(value.issuer), anchorEpoch: counter(value.anchorEpoch), revision,
+  const issuer = principal(value.issuer);
+  if (value.version === 2) scopedPolicy(issuer, peers);
+  return { version: value.version, issuer, anchorEpoch: counter(value.anchorEpoch), revision,
     contentDigest: revision === '0' ? null : digest(value.contentDigest), peers, revokedKids: revokedKids(value.revokedKids) };
 }
 
 function initialFloor(snapshot: DirectorySnapshot): TrustFloor {
-  return { version: 1, issuer: snapshot.issuer, anchorEpoch: snapshot.anchorEpoch, revision: '0', contentDigest: null,
-    peers: Object.create(null) as Record<string, PeerPolicy>, revokedKids: [] };
+  return { version: snapshot.version, issuer: snapshot.issuer, anchorEpoch: snapshot.anchorEpoch, revision: '0', contentDigest: null,
+    peers: snapshot.version === 2 ? snapshot.peers : Object.create(null) as Record<string, PeerPolicy>, revokedKids: [] };
 }
 
 /** Pure plan only. A receiver calls this only after pinned-signature verification,
@@ -37,6 +39,9 @@ export function advanceReceiverFloor(previous: TrustFloor | null, snapshotInput:
   const snapshot = validateDirectorySnapshot(snapshotInput);
   const floor = previous === null ? initialFloor(snapshot) : validateTrustFloor(previous);
   requirePqc(floor.issuer === snapshot.issuer && floor.anchorEpoch === snapshot.anchorEpoch, 'anchor_floor_mismatch');
+  requirePqc(floor.version === snapshot.version, 'directory_profile_mismatch');
+  if (snapshot.version === 2)
+    requirePqc(Object.hasOwn(floor.peers, scopedPolicy(snapshot.issuer, snapshot.peers)), 'directory_scope_mismatch');
   requirePqc(BigInt(snapshot.revision) >= BigInt(floor.revision), 'directory_revision_rollback');
   const contentDigest = directoryDigest(snapshot);
   requirePqc(snapshot.revision !== floor.revision || floor.contentDigest === contentDigest, 'directory_revision_conflict');
@@ -48,7 +53,7 @@ export function advanceReceiverFloor(previous: TrustFloor | null, snapshotInput:
   }
   const revoked = [...new Set([...floor.revokedKids, ...snapshot.revokedKids])].sort();
   requirePqc(Object.keys(peers).length <= MAX_DIRECTORY_PEERS && revoked.length <= MAX_REVOKED_KIDS, 'trust_floor_capacity');
-  return { version: 1, issuer: floor.issuer, anchorEpoch: floor.anchorEpoch, revision: snapshot.revision,
+  return { version: floor.version, issuer: floor.issuer, anchorEpoch: floor.anchorEpoch, revision: snapshot.revision,
     contentDigest, peers, revokedKids: revoked };
 }
 
@@ -68,11 +73,41 @@ export function advancePublisherFloor(previous: TrustFloor | null, snapshotInput
   return advanceReceiverFloor(previous, snapshot);
 }
 
+/**
+ * Offline transition planning only. Both parties must already enforce PQ and
+ * the operator must retain the same independently pinned root. The caller
+ * persists this result separately from the immutable v1 source and commits
+ * the profile switch before use. A normal fetch cannot upgrade or downgrade.
+ */
+function scopePrevious(previousV1: TrustFloor, peer: string, next: DirectorySnapshot): TrustFloor {
+  const before = validateTrustFloor(previousV1);
+  requirePqc(before.version === 1 && next.version === 2 && before.revision !== '0'
+    && BigInt(next.revision) > BigInt(before.revision), 'directory_cutover_revision');
+  requirePqc(before.issuer === next.issuer && before.anchorEpoch === next.anchorEpoch, 'anchor_floor_mismatch');
+  requirePqc(principal(peer) === scopedPolicy(next.issuer, next.peers)
+    && Object.hasOwn(before.peers, peer) && before.peers[peer]!.policy === 'pq_only', 'directory_cutover_policy');
+  // The old content digest names the whole roster. This intermediate floor is
+  // used only for monotonicity checks against a strictly newer publication.
+  return { ...before, version: 2, peers: { [peer]: { policy: 'pq_only' } } };
+}
+
+export function upgradeReceiverFloor(previousV1: TrustFloor, peer: string, next: VerifiedDirectory, clock: ClockGuard): TrustFloor {
+  requireVerifiedDirectory(next);
+  requireFreshDirectory(next.lease, clock.read());
+  return advanceReceiverFloor(scopePrevious(previousV1, peer, next.snapshot), next.snapshot);
+}
+
+export function upgradePublisherFloor(previousV1: TrustFloor, peer: string, next: DirectorySnapshot): TrustFloor {
+  const snapshot = validateDirectorySnapshot(next);
+  return advancePublisherFloor(scopePrevious(previousV1, peer, snapshot), snapshot);
+}
+
 /** A local operator can raise policy without waiting for the publisher. No
  * down-transition is available through this function or a directory response. */
 export function raisePeerFloor(previous: TrustFloor, peerInput: string, policy: PeerMode): TrustFloor {
   const floor = validateTrustFloor(previous), peer = principal(peerInput);
   requirePqc(MODES.includes(policy), 'policy_invalid');
+  requirePqc(floor.version === 1 || Object.hasOwn(floor.peers, peer), 'directory_scope_mismatch');
   const old = floor.peers[peer]?.policy ?? 'legacy';
   requirePqc(strongerMode(old, policy) === policy, 'policy_downgrade');
   const peers: Record<string, PeerPolicy> = Object.assign(Object.create(null), floor.peers, { [peer]: { policy } });
@@ -105,7 +140,7 @@ export async function persistReceiverFloor(value: VerifiedDirectory, store: Trus
       // be paired with this now-obsolete snapshot or returned as successful use.
       const saved = await store.read(value.snapshot.issuer);
       const observed = validateTrustFloor(saved.floor);
-      requirePqc(observed.revision === value.snapshot.revision && observed.contentDigest === value.contentDigest, 'trust_refresh_required');
+      requirePqc(canonicalDigest(observed) === canonicalDigest(next), 'trust_refresh_required');
       requireFreshDirectory(value.lease, clock.read());
       return observed;
     }
@@ -124,7 +159,7 @@ export async function signaturePermission(value: VerifiedDirectory, store: Trust
   requireFreshDirectory(value.lease, clock.read());
   const read = await store.read(value.snapshot.issuer);
   const floor = validateTrustFloor(read.floor);
-  requirePqc(floor.issuer === value.snapshot.issuer && floor.anchorEpoch === value.snapshot.anchorEpoch
+  requirePqc(floor.version === value.snapshot.version && floor.issuer === value.snapshot.issuer && floor.anchorEpoch === value.snapshot.anchorEpoch
     && floor.revision === value.snapshot.revision && floor.contentDigest === value.contentDigest, 'trust_floor_not_current');
   requireFreshDirectory(value.lease, clock.read());
   const published = value.snapshot.peers[context.peer], retained = floor.peers[context.peer];
@@ -165,7 +200,8 @@ export function issuanceReady(snapshot: DirectorySnapshot, peer: string, kid: st
   const content = validateDirectorySnapshot(snapshot);
   const key = content.keys.find(entry => entry.publicKey.kid === kid);
   if (!key || key.state !== 'active' || !Object.hasOwn(content.peers, peer)) return false;
-  return ack1.phase === 'staged' && ack2.phase === 'active'
+  return (ack1.profile ?? 1) === content.version && (ack2.profile ?? 1) === content.version
+    && ack1.phase === 'staged' && ack2.phase === 'active'
     && ack1.issuer === content.issuer && ack2.issuer === content.issuer && ack1.peer === peer && ack2.peer === peer
     && ack1.kid === kid && ack2.kid === kid && BigInt(counter(ack1.revision)) < BigInt(content.revision)
     && ack2.revision === content.revision && ack2.digest === directoryDigest(content)

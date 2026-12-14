@@ -1,5 +1,7 @@
 import pg from 'pg';
 import {createDecipheriv} from 'node:crypto';
+import {ManagedPeers} from '../pqc/managedPeers.js';
+import {createDirectoryTransport} from '../directoryTransport.js';
 import {catalogScope} from './peerScope.js';
 import {createProofs,need} from './attestation.js';
 import {withCatalogAttestation} from './catalogAttestation.js';
@@ -12,10 +14,11 @@ export const createSsoAttestationEnvironment:EnvironmentFactory=async init=>{
  const e=process.env,p=init.participant;need(e.DATABASE_URL&&e.ISSUER&&/^[a-fA-F0-9]{64}$/.test(e.KEY_ENCRYPTION_KEY??''),'invalid_request');
  need(p.databaseTarget?.schema==='public','scope_mismatch');
  const account=e.ACCOUNT_CLIENT_ID??'account';
- catalogScope(p.peerIssuers,e.SSO_BACKCHANNEL_V2_CLIENTS,account,()=>true);
+
  const pool=new pg.Pool({connectionString:e.DATABASE_URL,max:2,connectionTimeoutMillis:5000,statement_timeout:10000});pool.on('error',()=>{});
  let transport:ReturnType<typeof operatorTransport>|undefined,pq:Awaited<ReturnType<typeof operatorRuntime>>|undefined;const key=Buffer.from(e.KEY_ENCRYPTION_KEY!,'hex');
- const close=async()=>{let failed=false;for(const fn of [()=>pq?.close(),()=>transport?.close(),()=>pool.end()])try{await fn();}catch{failed=true;}key.fill(0);if(failed)throw Error('operator_cleanup_failed');};
+ let registrationKey:Buffer|undefined;
+ const close=async()=>{let failed=false;for(const fn of [()=>pq?.close(),()=>transport?.close(),()=>pool.end()])try{await fn();}catch{failed=true;}registrationKey?.fill(0);key.fill(0);if(failed)throw Error('operator_cleanup_failed');};
  try{
   const db=await pool.connect();let settings:Record<string,string>;
   try{await db.query('BEGIN READ ONLY');const identity=(await db.query('SELECT current_database() AS database,current_schema() AS schema')).rows[0];need(identity.database===p.databaseTarget.database&&identity.schema==='public','scope_mismatch');
@@ -24,9 +27,22 @@ export const createSsoAttestationEnvironment:EnvironmentFactory=async init=>{
   need(settings.mtls_enforce==='true'&&settings.mtls_cert&&settings.mtls_private_key?.startsWith('enc:v1:'),'policy_unavailable');
   const sealed=Buffer.from(settings.mtls_private_key!.slice(7),'base64');need(sealed.length>28&&sealed.length<16384,'policy_unavailable');
   const dec=createDecipheriv('aes-256-gcm',key,sealed.subarray(0,12));dec.setAuthTag(sealed.subarray(12,28));const secret=Buffer.concat([dec.update(sealed.subarray(28)),dec.final()]);
-  try{const paths=configuredTrustPaths(e);need(paths,'policy_unavailable');const pin=loadRuntimeTrustConfig(paths!.file);transport=operatorTransport(pin.peers.map(peer=>peer.origin),settings.mtls_cert!,secret);}finally{secret.fill(0);}
-  pq=await operatorRuntime('sso',init,key,transport.request,{issuer:e.ISSUER!,origin:new URL(e.ISSUER!).origin});
-  const ids=catalogScope(p.peerIssuers,e.SSO_BACKCHANNEL_V2_CLIENTS,account,id=>pq!.runtime.hasPeer(id));
+  let managedIds:string[]=[];
+  try{
+   const paths=configuredTrustPaths(e);need(paths,'policy_unavailable');
+   const pin=loadRuntimeTrustConfig(paths!.file);
+   const managed=new ManagedPeers(paths!.stateDirectory,pin,key);
+   try{
+    managedIds=managed.ids().filter(id=>managed.read(id).value.signingKid!==null);
+   }finally{await managed.close();}
+   transport=operatorTransport(pin.peers.map(peer=>peer.origin),settings.mtls_cert!,secret);
+   registrationKey=Buffer.from(secret);
+  }finally{secret.fill(0);}
+  const clients=[e.SSO_BACKCHANNEL_V2_CLIENTS,...managedIds].join(',');
+  catalogScope(p.peerIssuers,clients,account,()=>true);
+  pq=await operatorRuntime('sso',init,key,transport.request,{issuer:e.ISSUER!,origin:new URL(e.ISSUER!).origin},e,
+   origin=>createDirectoryTransport(origin,async()=>({cert:settings.mtls_cert!,key:registrationKey!.toString('utf8')})));
+  const ids=catalogScope(p.peerIssuers,clients,account,id=>pq!.runtime.hasPeer(id));
   need(ids.length>0 || pq.runtime.hasPeer(account),'scope_mismatch');
   const proofs=createProofs({operationId:init.operationId,startedAt:init.startedAt,ssoIssuer:e.ISSUER!,runtime:pq.runtime,codec});
   return{identity:p,proofs,assertLive:pq.assertLive,scope:work=>withCatalogAttestation(pool,init.operationId,ids,work,ids.length===0?'account-only':undefined),access:async()=>{throw Error('operator_invalid_command');},close};

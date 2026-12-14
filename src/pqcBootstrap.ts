@@ -3,7 +3,9 @@ import { createLocalJWKSet } from 'jose';
 import { config } from './config.js';
 import { getExistingSigningKey, getJwks } from './keys.js';
 import { clientKeySet } from './clientKeys.js';
-import { backchannelProtocol } from './backchannel/protocolPolicy.js';
+import { createDirectoryTransport } from './directoryTransport.js';
+import { outboundIdentity } from './mtls.js';
+import { backchannelProtocol, bindDirectoryPolicy } from './backchannel/protocolPolicy.js';
 import { s2sFetch } from './s2sFetch.js';
 import { installApplicationTrust } from './applicationTrust.js';
 import { canonicalDigest } from './pqc/canonical.js';
@@ -44,10 +46,11 @@ export async function initializePqTrust(): Promise<void> {
   try {
     runtime = await openPqRuntime({ serviceProfile:'sso', paths, expectedIssuer: config.issuer, origin: new URL(config.issuer).origin,
       build: process.env.PQC_BUILD_ID ?? '', privateSealing: { mode: 'aes-256-gcm', key },
-      transport: s2sFetch, channelForPurpose });
+      registration:origin=>createDirectoryTransport(origin,outboundIdentity), transport: s2sFetch, channelForPurpose });
   } finally { key.fill(0); }
   bootPinsDigest = canonicalDigest(pins);
   const selected = runtime;
+  bindDirectoryPolicy(id=>selected.isManagedPeer(id),()=>selected.peerIds().filter(id=>selected.isManagedPeer(id)&&selected.hasPeer(id)));
   installApplicationTrust({
     async signer(peer, purpose) {
       const choice = await selected.signer(peer, purpose);

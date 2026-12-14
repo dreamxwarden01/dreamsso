@@ -1,4 +1,5 @@
 // Admin API errors retain machine codes; views decide how to present them.
+import { validReview, validDirectoryPeer } from './directoryRoot.js';
 import { deliverySummary, recoverySummary } from './clientDelivery.js';
 import { iconOperation, iconAssetPath } from './clientIcons.js';
 let csrf = null;
@@ -32,6 +33,13 @@ export function apiErrorMessage(e) {
     csrf_failed: 'The page security token has expired. Reload this page before trying again.',
     unauthenticated: 'Your session has expired. Returning to sign in…',
     step_up_required: 'Identity verification is required. Returning to verification…',
+    directory_review_expired: 'This review expired. Verify the directory root again.',
+    directory_root_changed: 'The root changed. The replacement was not accepted. Verify it separately before proceeding.',
+    directory_not_ready: 'The signing directory is still being activated. Check again in a moment.',
+    directory_unavailable: 'The signing directory is unavailable. Check the client and try again.',
+    directory_scope_mismatch: 'The signing directory does not match this application. Review the client ID and hostname.',
+    directory_client_changed: 'The registration changed. Reload the client before proceeding.',
+    directory_remove_first: 'Retire the directory identity before deleting this registration.',
     client_disabled: 'Enable this application before resynchronizing access.',
     no_events_endpoint: 'Save a notification endpoint before resynchronizing access.',
     role_catalog_unavailable: 'The current access catalog is unavailable. Restore it before resynchronizing access.',
@@ -56,7 +64,7 @@ export function apiErrorMessage(e) {
 }
 
 async function req(path, opts = {}) {
-  const { timeoutMs = 30_000, validate, expectedStatus, ...requestOptions } = opts;
+  const { timeoutMs = 30_000, validate, expectedStatus, relevant, ...requestOptions } = opts;
   const mutating = Boolean(opts.method && opts.method !== 'GET');
   const controller = new AbortController();
   let status = 0;
@@ -83,6 +91,7 @@ async function req(path, opts = {}) {
       signal: controller.signal,
     });
     if (settled) throw apiError('request_timeout', status, null, mutating);
+    if (relevant && !relevant()) throw apiError('obsolete_review');
     status = r.status;
     if (status === 401) {
       preserveBeforeAuthBounce({ reason: 'unauthenticated', mutating, path });
@@ -96,6 +105,7 @@ async function req(path, opts = {}) {
       try { data = await r.json(); } catch { /* classified below */ }
     }
     if (settled) throw apiError('request_timeout', status, null, mutating);
+    if (relevant && !relevant()) throw apiError('obsolete_review');
     if (!r.ok) {
       if (status === 403 && data?.error === 'step_up_required') {
         preserveBeforeAuthBounce({ reason: 'step_up_required', mutating, path });
@@ -108,7 +118,7 @@ async function req(path, opts = {}) {
       throw apiError(code, status, isObject(data) ? data : null, mutating && status >= 500);
     }
     if ((status !== 204 && (!json || !isObject(data))) ||
-        (expectedStatus && !(Array.isArray(expectedStatus) ? expectedStatus.includes(status) : status === expectedStatus)) || (validate && !validate(data))) {
+        (expectedStatus && !(Array.isArray(expectedStatus) ? expectedStatus.includes(status) : status === expectedStatus)) || (validate && !validate(data, status))) {
       throw apiError('invalid_response', status, null, mutating);
     }
     return data;
@@ -135,16 +145,31 @@ export const getPublicSettings = () =>
   fetch('/api/settings/public', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) })
     .then((r) => r.ok ? r.json() : Promise.reject(apiError('http_' + r.status, r.status)));
 export const listClients = () => req('/clients', { timeoutMs: 15_000,
-  validate: (d) => isObject(d) && Array.isArray(d.clients) && d.clients.every((c) =>
+  validate: (d) => isObject(d) && (d.directory === undefined || (Array.isArray(d.directory) && d.directory.every(peer => validDirectoryPeer(peer, peer?.issuer)))) && Array.isArray(d.clients) && d.clients.every((c) =>
     isObject(c) && typeof c.client_id === 'string' && typeof c.name === 'string' &&
     typeof c.hostname === 'string' && Array.isArray(c.redirect_paths) && Array.isArray(c.allowed_scopes)) });
-export const createClient = (body) => req('/clients', { method: 'POST', body: JSON.stringify(body),
-  timeoutMs: 15_000, expectedStatus: 201,
-  validate: (d) => isObject(d?.client) && typeof d.client.client_id === 'string' && d.client.client_id.length > 0 });
+export const reviewClientDirectory = (body, relevant) => req('/clients/directory/review', {
+  relevant,
+  method: 'POST', body: JSON.stringify(body), expectedStatus: 200, timeoutMs: 30_000,
+  validate: d => validReview(d, body),
+});
+export const refreshClientDirectory = (id, relevant) => req('/clients/' + encodeURIComponent(id) + '/directory/refresh', {
+  relevant,
+  method: 'POST', expectedStatus: 200, timeoutMs: 45_000, validate: d => validDirectoryPeer(d?.peer, id),
+}).then(d => d.peer);
+export const createClient = (body, { pinned = false } = {}) => req('/clients', { method: 'POST', body: JSON.stringify(body),
+  timeoutMs: body.directory || pinned ? 45_000 : 15_000, expectedStatus: [201, 202],
+  validate: (d, status) => status === 202
+    ? d?.pending === true && d.peer?.managed === true && validDirectoryPeer(d.peer, body.client_id)
+    : isObject(d?.client) && typeof d.client.client_id === 'string' && d.client.client_id.length > 0 &&
+      (!body.directory || (d.client.client_id === body.client_id && validDirectoryPeer(d.peer, body.client_id))) });
 export const updateClient = (id, body) =>
   req('/clients/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify(body) });
 export const disableClient = (id) => req(`/clients/${encodeURIComponent(id)}/disable`, { method: 'POST' });
-export const enableClient = (id) => req(`/clients/${encodeURIComponent(id)}/enable`, { method: 'POST' });
+export const enableClient = (id) => req(`/clients/${encodeURIComponent(id)}/enable`, { method: 'POST', timeoutMs: 45_000 });
+export const deletePendingDirectory = id => req('/clients/' + encodeURIComponent(id), {
+  method: 'DELETE', body: JSON.stringify({pending:true}), expectedStatus: 204,
+});
 export const deleteClient = (id) => req('/clients/' + encodeURIComponent(id), { method: 'DELETE' });
 export const refreshClientIcon = (id, requestId) => req(id
   ? `/clients/${encodeURIComponent(id)}/icon/refresh` : '/client-icons/refresh', {

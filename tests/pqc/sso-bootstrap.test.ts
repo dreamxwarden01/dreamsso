@@ -6,7 +6,9 @@ function fixture(options:{declared?:boolean;protocol?:number;issuer?:string;fail
  verification:async(...args:any[])=>{selectedArgs=args;return{keys:async()=>({}),algorithms:['ML-DSA-65'],assertCurrent:async()=>{}};}};
  const deps:Record<string,unknown>={jose:{createLocalJWKSet:()=>async()=>({})},'./config.js':{config},
  './keys.js':{getExistingSigningKey:async()=>{legacyReads++;return{kid:'legacy',privateKey:{}};},getJwks:async()=>({keys:[]})},
- './clientKeys.js':{clientKeySet:()=>async()=>({})},'./backchannel/protocolPolicy.js':{backchannelProtocol:()=>options.protocol??2},
+ './clientKeys.js':{clientKeySet:()=>async()=>({})},'./directoryTransport.js':{createDirectoryTransport:()=>{throw Error('unexpected registration network');}},
+ './mtls.js':{outboundIdentity:()=>null},
+ './backchannel/protocolPolicy.js':{bindDirectoryPolicy:()=>{},backchannelProtocol:()=>options.protocol??2},
  './s2sFetch.js':{s2sFetch:()=>{remoteReads++;throw Error('no bootstrap network');}},
  './applicationTrust.js':{installApplicationTrust:(value:unknown)=>{installed=value;}},
  './pqc/canonical.js':{canonicalDigest:JSON.stringify},

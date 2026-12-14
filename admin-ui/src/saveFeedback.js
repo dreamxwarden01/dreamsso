@@ -26,11 +26,11 @@ export function createSaveFeedback({ emit, now = () => performance.now(), schedu
       emit('pending');
       return true;
     },
-    finish(outcome, onHoldEnd, keepSuccess = false) {
+    finish(outcome, onHoldEnd, keepSuccess = false, holdMs = 2000) {
       if (!locked) return;
       later(Math.max(0, 450 - (now() - started)), () => {
         emit(outcome);
-        later(2000, () => {
+        later(holdMs, () => {
           if (keepSuccess) { onHoldEnd?.(); return; }
           emit('returning');
           later(220, () => { locked = false; emit('idle'); onHoldEnd?.(); });

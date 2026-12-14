@@ -1,3 +1,4 @@
+import {createDirectoryTransport} from './directoryTransport.js';
 import pg from 'pg';
 import {createDecipheriv} from 'node:crypto';
 import {createOperatorApplication,existingOperatorEnv,existingOperatorKek,operatorOrigin} from './pqc/operatorApplication.js';
@@ -12,7 +13,7 @@ export async function createOperatorEnvironment():Promise<OperatorApplication>{
  requirePqc(env.PQC_FRESH_INSTALL===undefined||env.PQC_FRESH_INSTALL==='1'&&env.PQC_REQUIRED==='1','operator_configuration_unavailable');
  const key=existingOperatorKek(env.KEY_ENCRYPTION_KEY);delete env.KEY_ENCRYPTION_KEY;
  let app:OperatorApplication|undefined;
- const transport=lazyOperatorTransport(async()=>{
+ const loadIdentity=async()=>{
   requirePqc(app&&app.sealing.mode==='aes-256-gcm'&&env.DATABASE_URL,'operator_configuration_unavailable');
   const pin=loadRuntimeTrustConfig(app.paths.file),allowed=(env.SSO_BACKCHANNEL_V2_CLIENTS??'').split(',').map(x=>x.trim()).filter(Boolean);
   requirePqc(pin.peers.every(peer=>allowed.includes(peer.issuer)),'operator_protocol_required');
@@ -28,9 +29,14 @@ export async function createOperatorEnvironment():Promise<OperatorApplication>{
   const sealed=Buffer.from(values.mtls_private_key.slice(7),'base64');requirePqc(sealed.length>28&&sealed.length<=16384,'operator_mtls_unavailable');
   const decipher=createDecipheriv('aes-256-gcm',app.sealing.key,sealed.subarray(0,12));decipher.setAuthTag(sealed.subarray(12,28));
   let head:Buffer|undefined;try{head=decipher.update(sealed.subarray(28));const secret=Buffer.concat([head,decipher.final()]);return{cert:values.mtls_cert,key:secret,origins:pin.peers.map(peer=>peer.origin),dispose:()=>secret.fill(0)};}finally{head?.fill(0);sealed.fill(0);}
+ };
+ const transport=lazyOperatorTransport(loadIdentity);
+ const registration=(origin:string)=>createDirectoryTransport(origin,async()=>{
+   const id=await loadIdentity();
+   try{return {cert:id.cert,key:id.key.toString('utf8')};}finally{id.dispose();}
  });
  try{
   requirePqc(env.ISSUER&&env.SSO_BACKCHANNEL_V2_CLIENTS?.trim(),'operator_protocol_required');
-  app=createOperatorApplication({requirePqOnly:env.PQC_FRESH_INSTALL==='1',service:'sso',env,origin:operatorOrigin(env.ISSUER),expectedIssuer:env.ISSUER,sealing:{mode:'aes-256-gcm',key},transport:transport.request,close:()=>transport.close()});return app;
+  app=createOperatorApplication({requirePqOnly:env.PQC_FRESH_INSTALL==='1',service:'sso',registration,env,origin:operatorOrigin(env.ISSUER),expectedIssuer:env.ISSUER,sealing:{mode:'aes-256-gcm',key},transport:transport.request,close:()=>transport.close()});return app;
  }catch(error){await transport.close();throw error;}finally{key.fill(0);}
 }

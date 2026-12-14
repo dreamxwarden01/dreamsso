@@ -1,9 +1,11 @@
-import ClientDirectory from './ClientDirectory.jsx';
-import { directorySelection } from '../clientDirectory.js';
+import ClientDirectory, { DirectoryReview, KeyMode } from './ClientDirectory.jsx';
+import { currentApproval, hasPrivateMaterial, pendingPeers, PRIVATE_MATERIAL } from '../directoryRoot.js';
+import { showPinned } from '../pinTransition.js';
+import { directoryActions, directorySelection } from '../clientDirectory.js';
 import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useOutletContext } from 'react-router-dom';
+import { Link, useNavigate, useParams, useOutletContext, useSearchParams } from 'react-router-dom';
 import {
-  listClients, createClient, updateClient, disableClient, enableClient, deleteClient, apiErrorMessage, beforeAuthBounce,
+  listClients, createClient, updateClient, disableClient, enableClient, deleteClient, deletePendingDirectory, apiErrorMessage, beforeAuthBounce,
 } from '../api.js';
 import Icon from '../Icon.jsx';
 import { writeClientDraft, readClientDraft, restoreClientDraft, clearClientDraft, clientDraftAuthUncertain, settleClientDraft, rebaseClientDraftForm, observeClientDraftSettlement } from '../clientDraft.js';
@@ -84,13 +86,29 @@ function clientFormFromRow(c) {
 export default function ClientEditPage() {
   const { id } = useParams(); // undefined for /clients/new
   const { subject } = useOutletContext();
-  return <ClientEditForm key={JSON.stringify([subject, id ?? 'new'])} id={id} subject={subject} />;
+  const [search] = useSearchParams();
+  const pendingId = !id && search.get('pending');
+  // Only the public response is handed to the destination, in this document.
+  // Root input and review tickets never enter history or draft storage.
+  const handoff = useRef(null);
+  const initial = handoff.current && handoff.current.subject === subject && handoff.current.client.client_id === id ? handoff.current : null;
+  useEffect(() => { handoff.current = null; }, [subject, id, pendingId]);
+  return <ClientEditForm key={JSON.stringify([subject, id ?? 'new', pendingId])}
+    id={id} subject={subject} pendingId={pendingId} handoff={handoff} initial={initial} />;
 }
 
-function ClientEditForm({ id, subject }) {
+function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
   const isNew = !id;
+  const initialForm = initial ? clientFormFromRow(initial.client) : null;
   const draftRoute = isNew ? 'new' : 'client:' + id;
-  const baseForm = useRef(emptyForm);
+  const baseForm = useRef(initialForm ?? emptyForm);
+  const heading = useRef(null);
+  const [review, setReview] = useState(null);
+  const [sourceDirty, setSourceDirty] = useState(false);
+  const [directoryBusy, setDirectoryBusy] = useState(false);
+  const [sourceRevision, resetSource] = useState(0);
+  const [pendingIds, setPendingIds] = useState([]);
+  const [pinAccepted, setPinAccepted] = useState(false);
   const draftState = useRef(null);
   const draftDisabled = useRef(false);
   const recoveredObservation = useRef(null);
@@ -117,10 +135,10 @@ function ClientEditForm({ id, subject }) {
     if (result.discarded || result.conflicts.length) clearClientDraft(subject, draftRoute);
     stopRecoveredObservation();
     setDraftSettled(false);
-    const pending = !result.discarded && d?.operationId;
-    if (pending) recoveredObservation.current = observeClientDraftSettlement({ owner: subject, route: draftRoute, operationId: pending }, (event) => {
+    const interrupted = !result.discarded && d?.operationId;
+    if (interrupted) recoveredObservation.current = observeClientDraftSettlement({ owner: subject, route: draftRoute, operationId: interrupted }, (event) => {
       const current = draftState.current;
-      if (!current || current.restoredOperationId !== pending) return;
+      if (!current || current.restoredOperationId !== interrupted) return;
       stopRecoveredObservation();
       setSaveUncertain(event.uncertain);
       if (event.success) {
@@ -136,7 +154,7 @@ function ClientEditForm({ id, subject }) {
         setDraftNotice(draftWarning({ ...result, uncertain: event.uncertain }));
       }
     });
-    return { ...result, restoredOperationId: pending || null, createdAt: result.discarded ? undefined : d?.savedAt };
+    return { ...result, restoredOperationId: interrupted || null, createdAt: result.discarded ? undefined : d?.savedAt };
   };
   const nav = useNavigate();
   const mounted = useRef(true);
@@ -146,12 +164,12 @@ function ClientEditForm({ id, subject }) {
     return () => { mounted.current = false; stopRecoveredObservation(); };
   }, []);
 
-  const [row, setRow] = useState(null); // server row (edit mode)
-  const [directory, setDirectory] = useState(null);
-  const [f, setF] = useState(null);
+  const [row, setRow] = useState(initial?.client ?? null);
+  const [directory, setDirectory] = useState(initial ? [initial.peer] : null);
+  const [f, setF] = useState(initialForm);
   const latestForm = useRef(f);
   latestForm.current = f;
-  const [snap, setSnap] = useState(isNew ? surface(emptyForm) : null);
+  const [snap, setSnap] = useState(initialForm ? surface(initialForm) : isNew ? surface(emptyForm) : null);
   const [errs, setErrs] = useState({});
   const [serverErrs, setServerErrs] = useState({});
   const [busy, setBusy] = useState(false); // lifecycle actions only
@@ -165,7 +183,7 @@ function ClientEditForm({ id, subject }) {
   const [outcomeKind, setOutcomeKind] = useState('save');
   const [alertMessage, setAlertMessage] = useState('');
   const saveLocked = feedback.state === 'pending' || feedback.state === 'success';
-  const formLocked = busy || saveLocked || deliveryBusy;
+  const formLocked = busy || saveLocked || deliveryBusy || directoryBusy;
   const [loadErr, setLoadErr] = useState(null);
   const [saveErr, setSaveErr] = useState(null);
   const [saveUncertain, setSaveUncertain] = useState(false);
@@ -227,8 +245,24 @@ function ClientEditForm({ id, subject }) {
         if (!mounted.current || sequence !== loadSequence.current) return;
         setDirectory(d.directory ?? null);
         if (isNew) {
-          const recovered = restore(emptyForm);
-          draftState.current = { form: recovered.form, base: emptyForm, uncertain: recovered.uncertain, priorUnknown: recovered.priorUnknown, operationId: null, restoredOperationId: recovered.restoredOperationId, omitted: recovered.omitted, createdAt: recovered.createdAt };
+          const pending = pendingPeers(d.clients,d.directory);
+          setPendingIds(pending.map(peer => peer.issuer));
+          const selected = pending.find(peer => peer.issuer === pendingId);
+          if (pendingId && !selected) {
+            if (d.clients.some(c => c.client_id === pendingId))
+              return nav('/clients/' + encodeURIComponent(pendingId), { replace:true });
+            throw Object.assign(new Error('client_not_found'), {code:'client_not_found'});
+          }
+          const current = selected ? { ...emptyForm, client_id:selected.issuer, hostname:new URL(selected.origin).hostname } : emptyForm;
+          const draft = pendingId ? readClientDraft({owner:subject, route:draftRoute}) : null;
+          const recovered = pendingId && draft && (draft.changes.client_id ?? draft.base.client_id) !== pendingId
+            ? restoreClientDraft(null,current) : restore(current);
+          if (selected) {
+            recovered.form = {...recovered.form, client_id:current.client_id, hostname:current.hostname};
+            setSnap(surface(current));
+          }
+          baseForm.current = current;
+          draftState.current = { form: recovered.form, base: current, uncertain: recovered.uncertain, priorUnknown: recovered.priorUnknown, operationId: null, restoredOperationId: recovered.restoredOperationId, omitted: recovered.omitted, createdAt: recovered.createdAt };
           setF(recovered.form);
           setSaveUncertain(recovered.uncertain);
           return;
@@ -269,12 +303,13 @@ function ClientEditForm({ id, subject }) {
       });
   };
   useEffect(() => {
-    load();
-  }, [id, subject]);
+    if (!initial) load();
+  }, [id, subject, pendingId]);
 
   const set = (patch) => {
     const changed = changedClientFields(f, patch);
     if (Object.keys(changed).length === 0) return;
+    setReview(null);
     stopRecoveredObservation();
     setDraftSettled(false);
     const next = { ...f, ...changed };
@@ -342,7 +377,7 @@ function ClientEditForm({ id, subject }) {
     set({
       redirect_paths: [STD.callback],
       events_path: STD.events,
-      ...(f.key_mode === 'uri' && !externalJwksUri ? { jwks_path: STD.jwks } : {}),
+      ...(signing.legacy && f.key_mode === 'uri' && !externalJwksUri ? { jwks_path: STD.jwks } : {}),
     });
     setErrs((cur) => {
       const next = { ...cur };
@@ -354,15 +389,20 @@ function ClientEditForm({ id, subject }) {
   };
 
   // --- validity + dirty gating ---
-  const signing = directorySelection(directory, row, f, isNew);
+  const approval = currentApproval(review,f);
+  const signing = directorySelection(directory, row, f, isNew, !!approval);
+  const directoryControls = directoryActions(signing,row,isNew);
+  const pending = isNew && signing.dynamic && pendingIds.includes(signing.peer.issuer);
+  const setPeer = peer => setDirectory(previous => [...(previous ?? []).filter(item => item.issuer !== peer.issuer),peer]);
   const draftOmitted = signing.legacy ? omittedFields : omittedFields.filter(key => !['key_mode','jwks_path','jwks_text'].includes(key));
   const displayErrs = clientErrorsForDisplay(errs, serverErrs);
   const summaryErrors = clientErrorsForDisplay(activeClientErrors(errs, f?.key_mode), serverErrs);
   const hasErrors = hasBlockingClientErrors(errs, f?.key_mode);
-  const missing = [...missingClientFields(f, { isNew, externalJwksUri, hasInlineJwks: row?.has_inline_jwks, directoryOnly:!signing.legacy }), ...signing.missing];
+  const formMissing = missingClientFields(f, { isNew, externalJwksUri, hasInlineJwks: row?.has_inline_jwks, directoryOnly:!signing.legacy });
+  const missing = [...formMissing, ...signing.missing];
   const requiredOk = Boolean(f) && missing.length === 0;
   const dirty = f && surface(f) !== snap;
-  const canSave = !busy && !deliveryBusy && !iconBusy && feedback.state === 'idle' && !hasErrors && requiredOk && draftOmitted.length === 0 && !draftSettled && (isNew || dirty);
+  const canSave = directoryControls.edit && !directoryBusy && !busy && !deliveryBusy && !iconBusy && feedback.state === 'idle' && !hasErrors && requiredOk && draftOmitted.length === 0 && !draftSettled && (isNew || dirty);
   const panelErrors = { ...outcomeErrors, ...activeClientErrors(errs, f?.key_mode) };
   const errorItems = Object.entries(panelErrors).filter(([, message]) => message);
   const errorMarks = Object.fromEntries(errorItems.flatMap(([key, message], index) =>
@@ -419,11 +459,23 @@ function ClientEditForm({ id, subject }) {
     return body;
   };
 
+  const reviewFields = errors => {
+    const fields = normalizeClientErrors(errors);
+    setServerErrs(fields); setOutcomeErrors(fields);
+    setOutcomeOpen(!!errors);
+    setTechnical(''); setSaveErr(errors ? 'Review the marked fields before verifying the root.' : null);
+    setAlertMessage(errors ? 'Review the marked fields.' : '');
+  };
   const save = async () => {
+    if (signing.enroll && !currentApproval(review,f)) {
+      setReview(null);
+      return;
+    }
     if (!canSave || !feedback.begin()) return;
     ++loadSequence.current;
     // A reload while a mutation is in flight must retain its ambiguous outcome.
     const operation = beginMutation();
+    setPinAccepted(false);
     setOutcomeKind('save');
     setOutcomeOpen(false);
     setOutcomeErrors({});
@@ -436,16 +488,36 @@ function ClientEditForm({ id, subject }) {
     try {
       if (isNew) {
         const body = { client_id: f.client_id, ...buildBody() };
-        // Directory registrations have neither legacy field.
-        if (body.jwks_uri === undefined) body.jwks_uri = null;
-        if (body.jwks === undefined) body.jwks = null;
-        const created = await createClient(body);
-        settleMutation(operation, true);
+        if (signing.enroll) body.directory = {...approval.directory, ticket:approval.ticket};
+        else if (signing.legacy) {
+          if (body.jwks_uri === undefined) body.jwks_uri = null;
+          if (body.jwks === undefined) body.jwks = null;
+        }
+        const created = await createClient(body, { pinned: signing.managed });
+        // An acknowledged pin may still need both directions to activate.
+        // Retain non-key fields until the OAuth registration actually commits.
+        settleMutation(operation, !created.pending);
         if (!mounted.current) return;
+        if (created.pending) {
+          setReview(null); setSourceDirty(false); setPinAccepted(true);
+          setPeer(created.peer);
+          setPendingIds(previous => [...new Set([...previous,created.peer.issuer])]);
+          setDraftNotice('Root pinned. Sign-in stays off until registration finishes.');
+          feedback.finish('success');
+          return;
+        }
         setDraftNotice(''); setDraftStorageNotice('');
-        feedback.finish('success', () => {
-          if (mounted.current) nav('/clients/' + encodeURIComponent(created.client.client_id), { replace: true });
-        }, true);
+        const reveal = () => {
+          if (!mounted.current) return;
+          if (created.peer) handoff.current = {subject, client:created.client, peer:created.peer};
+          nav('/clients/' + encodeURIComponent(created.client.client_id), { replace:true });
+        };
+        if (signing.managed) {
+          const stage = heading.current?.closest('.content-inner');
+          feedback.finish('success', () => {
+            if (mounted.current) void showPinned(stage, reveal);
+          }, true, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 480);
+        } else feedback.finish('success', reveal, true);
       } else {
         await updateClient(id, buildBody());
         settleMutation(operation, true);
@@ -480,6 +552,7 @@ function ClientEditForm({ id, subject }) {
     } catch (e) {
       settleMutation(operation, false, Boolean(e.uncertain));
       if (!mounted.current) return;
+      if (signing.enroll && !e.uncertain) setReview(null);
       if (['unauthenticated', 'step_up_required'].includes(e.code || e.message)) { feedback.reset(); return; }
       setSaveUncertain(Boolean(draftState.current?.uncertain));
       setTechnical(feedbackTechnical(e));
@@ -510,7 +583,7 @@ function ClientEditForm({ id, subject }) {
   };
 
   const lifecycle = async (action) => {
-    if (busy || deliveryBusy || iconBusy || feedback.state !== 'idle') return;
+    if (busy || directoryBusy || deliveryBusy || iconBusy || feedback.state !== 'idle') return;
     const operation = beginMutation();
     setOutcomeKind('action');
     setBusy(true);
@@ -524,7 +597,8 @@ function ClientEditForm({ id, subject }) {
       if (action === 'disable') await disableClient(id);
       if (action === 'enable') await enableClient(id);
       if (action === 'delete') {
-        await deleteClient(id);
+        if (pending) await deletePendingDirectory(signing.peer.issuer);
+        else await deleteClient(id);
         settleMutation(operation, true);
         if (!mounted.current) return;
         nav('/', { replace: true });
@@ -609,7 +683,7 @@ function ClientEditForm({ id, subject }) {
         <Icon name="chevron" size={15} className="back-chev" />
         Clients
       </button>
-      <h1 className="app-client-heading">
+      <h1 ref={heading} tabIndex={-1} className="app-client-heading">
         {!isNew && row && <ClientIcon client={row} />}
         {isNew ? 'Register client' : row?.name}{' '}
         {!isNew && row?.is_system && <span className="pill pill-mut">System</span>}{' '}
@@ -620,14 +694,14 @@ function ClientEditForm({ id, subject }) {
 
       <ClientErrorContext.Provider value={errorMarks}>
       <div className="card pad rp-client-form">
-        <fieldset className="form" disabled={formLocked} aria-busy={formLocked} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+        <fieldset className="form" disabled={formLocked || (!isNew && !directoryControls.edit)} aria-busy={formLocked} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
           <div className="grid2">
             {isNew ? (
               <Field label="Client ID" note="immutable — lowercase slug" error={displayErrs.client_id}>
                 <ErrorInput
                   className={'input mono' + (errorMarks.client_id ? ' bad' : '')}
                   errorKey="client_id"
-                  value={f.client_id}
+                  value={f.client_id} readOnly={!!pendingId}
                   placeholder="e.g. videosite"
                   onChange={(e) => { set({ client_id: e.target.value }); setErr('client_id', null); }}
                   onBlur={blurSlug}
@@ -659,14 +733,14 @@ function ClientEditForm({ id, subject }) {
                 <ErrorInput
                   className={'input mono'}
                   errorKey="hostname"
-                  value={f.hostname}
+                  value={f.hostname} readOnly={!!pendingId}
                   placeholder="app.dreamxwarden.ca"
                   onChange={(e) => { set({ hostname: e.target.value }); setErr('hostname', null); }}
                   onBlur={blurHostname}
                 />
               </Field>
             </div>
-            <button className="btn" style={{ marginTop: 22 }} onClick={fillStandard} disabled={!f.hostname || !!displayErrs.hostname}>
+            <button className="btn rp-standard-paths" onClick={fillStandard} disabled={!f.hostname || !!displayErrs.hostname}>
               Fill standard paths
             </button>
           </div>
@@ -750,20 +824,13 @@ function ClientEditForm({ id, subject }) {
             />
           </Field>
 
-          {signing.managed && <ClientDirectory peer={signing.peer} isNew={isNew} />}
+          {signing.managed && signing.peer && <ClientDirectory key={signing.peer.issuer} peer={signing.peer} isNew={isNew} showRefresh={directoryControls.refresh}
+            locked={formLocked || iconBusy || feedback.state !== 'idle' || !!modal}
+            onBusyChange={setDirectoryBusy} onRefresh={setPeer} />}
           {signing.legacy && <LegacyRegistration managed={signing.managed}>
           <div className="field">
             {!signing.managed && <span>Client key</span>}
-            <div className="radio-line" style={{ marginBottom: 8 }}>
-              <label>
-                <ErrorInput type="radio" checked={f.key_mode === 'uri'} onChange={() => set({ key_mode: 'uri' })} />
-                Fetch from jwks_uri
-              </label>
-              <label>
-                <ErrorInput type="radio" checked={f.key_mode === 'inline'} onChange={() => set({ key_mode: 'inline' })} />
-                Paste public JWKS
-              </label>
-            </div>
+            <KeyMode mode={f.key_mode} onChange={key_mode => set({ key_mode })} />
             {/* mode flips on save — call it out when the selection differs from the saved mode */}
             {!isNew && f.key_mode !== (row?.jwks_uri ? 'uri' : 'inline') && (
               <p className="hint" style={{ marginBottom: 8 }}>
@@ -796,7 +863,11 @@ function ClientEditForm({ id, subject }) {
                   errorKey="jwks"
                   value={f.jwks_text}
                   placeholder='{"keys":[…]}'
-                  onChange={(e) => { set({ jwks_text: e.target.value }); setErr('jwks', null); }}
+                  onChange={e => {
+                    const rejected = hasPrivateMaterial(e.target.value);
+                    set({ jwks_text: rejected ? '' : e.target.value });
+                    setErr('jwks', rejected ? PRIVATE_MATERIAL : null);
+                  }}
                   onBlur={blurJwksText}
                 />
                 {row?.jwks_uri && f.jwks_text.trim() && f.jwks_text === baseForm.current.jwks_text && (
@@ -861,9 +932,13 @@ function ClientEditForm({ id, subject }) {
             </div>
           </div>
 
+          {signing.enroll && <DirectoryReview key={JSON.stringify([sourceRevision, f.client_id, f.hostname])}
+            form={f} buildBody={buildBody} approval={approval} setApproval={setReview}
+            disabled={formLocked || hasErrors || formMissing.length > 0 || !!draftOmitted.length || draftSettled}
+            onFields={reviewFields} onDirty={setSourceDirty} />}
         </fieldset>
           <div className="form-actions rp-form-actions">
-            <SaveButton state={feedback.state} label={isNew ? 'Register client' : 'Save changes'}
+            <SaveButton state={feedback.state} label={signing.enroll ? 'Register & pin root' : pending && !signing.ready ? 'Check & register' : isNew ? 'Register client' : 'Save changes'}
               disabled={!canSave} onClick={save} describedBy={'rp-action-note' + (showOutcome ? ' rp-outcome-title' : '')} />
             <span className="rp-action-note" id="rp-action-note">
               {draftSettled ? 'Previous action confirmed. Check the registration before editing.' : draftOmitted.length > 0 ? 'Re-enter the omitted fields or discard this draft.' : missing.length > 0 ? `Required: ${missing.join(', ')}.`
@@ -892,7 +967,7 @@ function ClientEditForm({ id, subject }) {
         {draftOmitted.length > 0 && <p>Some fields could not be kept safely: {draftOmitted.map((key) => clientErrorLabel(key === 'jwks_text' ? 'jwks' : key)).join(', ')}. Re-enter these fields before saving; public keys and URL values must be reviewed.</p>}
         {draftStorageNotice && <p>{draftStorageNotice}</p>}
         {draftSettled && <p><Link to="/clients">Check the client list</Link>{!isNew && <> or <button className="btn" onClick={load}>Reload registration</button></>}</p>}
-        <button className="btn" disabled={formLocked || (!dirty && !draftNotice)} onClick={() => {
+        <button className="btn" disabled={formLocked || (!dirty && !draftNotice && !sourceDirty)} onClick={() => {
           stopRecoveredObservation();
           setDraftSettled(false);
           const cleared = clearClientDraft(subject, draftRoute);
@@ -901,13 +976,16 @@ function ClientEditForm({ id, subject }) {
           setDraftNotice(''); setDraftStorageNotice(cleared ? '' : 'The saved draft could not be removed. Close this tab to discard its recovery data.'); setDraftOmitted([]);
           setErrs({}); setServerErrs({}); setSaveErr(null); setSaveUncertain(false);
           setOutcomeOpen(false); setOutcomeErrors({}); setTechnical(''); setAlertMessage('');
-          if (isNew) { setF(emptyForm); baseForm.current = emptyForm; setSnap(surface(emptyForm)); }
+          if (isNew) {
+            setReview(null); setSourceDirty(false); resetSource(value => value+1);
+            setF(baseForm.current); setSnap(surface(baseForm.current));
+          }
           else load({ recover: false });
         }}>Discard unsaved edits</button>
       </div>
 
 
-          <div className="rp-sr-only" role="status">{feedback.state === 'pending' ? (isNew ? 'Registering client…' : 'Saving changes…') : feedback.state === 'success' ? (isNew ? 'Client registered.' : 'Changes saved.') : ''}</div>
+          <div className="rp-sr-only" role="status">{feedback.state === 'pending' ? (isNew ? 'Registering client…' : 'Saving changes…') : feedback.state === 'success' ? (pinAccepted ? 'Root pinned. Registration is pending.' : isNew ? 'Client registered.' : 'Changes saved.') : ''}</div>
           <div className="rp-sr-only" role="alert">{feedback.state === 'pending' ? '' : alertMessage}</div>
       </div>
 
@@ -925,6 +1003,12 @@ function ClientEditForm({ id, subject }) {
           </p>
         </div>
       )}
+      {pending && <div className="card pad danger-zone">
+        <p className="dz-title">Cancel pending registration</p>
+        <p>Retire the pinned identity and stop setup for this client.</p>
+        <button className="btn btn-danger" type="button" disabled={formLocked || feedback.state !== 'idle'}
+          onClick={() => { setDeleteConfirm(''); setModal('delete'); }}>Retire identity…</button>
+      </div>}
       {!isNew && !row?.is_system && (
         <div className="card pad danger-zone">
           <p className="dz-title">Danger zone</p>
@@ -932,23 +1016,23 @@ function ClientEditForm({ id, subject }) {
             <p>
               Disabling blocks all sign-ins for this app immediately. A client must be disabled before it can be
               deleted — deletion is permanent and removes its registration and grants.
-              {signing.managed && signing.peer?.state !== 'removed' && ' A server operator must retire the directory identity before deletion.'}
+              {signing.managed && !signing.dynamic && signing.peer?.state !== 'removed' && ' A server operator must retire the directory identity before deletion.'}
             </p>
             <span style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
               {row?.disabled_at ? (
-                <button className="btn" onClick={() => setModal('enable')} disabled={(signing.managed && !signing.ready) || busy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
+                <button className="btn" onClick={() => setModal('enable')} disabled={!directoryControls.enable || busy || directoryBusy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
                   Enable
                 </button>
               ) : (
-                <button className="btn btn-danger" onClick={() => setModal('disable')} disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
+                <button className="btn btn-danger" onClick={() => setModal('disable')} disabled={busy || directoryBusy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
                   Disable
                 </button>
               )}
               <button
                 className="btn btn-danger"
                 onClick={() => { setDeleteConfirm(''); setModal('delete'); }}
-                disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle' || !row?.disabled_at || (signing.managed && signing.peer?.state !== 'removed')}
-                title={!row?.disabled_at ? 'Disable first' : signing.managed && signing.peer?.state !== 'removed' ? 'Retire the directory identity first' : undefined}
+                disabled={busy || directoryBusy || deliveryBusy || iconBusy || feedback.state !== 'idle' || !directoryControls.remove}
+                title={!row?.disabled_at ? 'Disable first' : signing.managed && !signing.dynamic && signing.peer?.state !== 'removed' ? 'Retire the directory identity first' : undefined}
               >
                 Delete…
               </button>
@@ -961,6 +1045,7 @@ function ClientEditForm({ id, subject }) {
         <Modal title={`Disable ${row?.name}?`} onClose={() => setModal(null)}>
           <p className="modal-msg">
             All sign-ins to this application stop immediately. Existing app sessions are not terminated.
+            {signing.dynamic && ' Directory signing will be suspended. The root stays pinned.'}
           </p>
           <div className="modal-actions">
             <button className="btn btn-danger" onClick={() => lifecycle('disable')} disabled={busy || feedback.state !== 'idle'}>
@@ -974,7 +1059,7 @@ function ClientEditForm({ id, subject }) {
       )}
       {modal === 'enable' && (
         <Modal title={`Enable ${row?.name}?`} onClose={() => setModal(null)}>
-          <p className="modal-msg">Sign-ins to this application resume immediately.</p>
+          <p className="modal-msg">{signing.dynamic ? 'DreamSSO will verify the pinned directory and signing keys before restoring access.' : 'Sign-ins to this application resume immediately.'}</p>
           <div className="modal-actions">
             <button className="btn btn-primary" onClick={() => lifecycle('enable')} disabled={busy || feedback.state !== 'idle'}>
               {busy ? 'Enabling…' : 'Enable'}
@@ -986,25 +1071,26 @@ function ClientEditForm({ id, subject }) {
         </Modal>
       )}
       {modal === 'delete' && (
-        <Modal title={`Delete ${row?.name}?`} onClose={() => setModal(null)}>
+        <Modal title={pending ? `Retire ${signing.peer.issuer}?` : `Delete ${row?.name}?`} onClose={() => setModal(null)}>
           <p className="modal-msg">
-            This permanently deletes the registration, its keys, and all related grants.{' '}
-            <strong>This cannot be undone.</strong> Type <span className="mono">{id}</span> to confirm.
+            {pending ? 'This permanently retires the pending identity.' : 'This permanently deletes the registration and all related grants.'}{' '}
+            {signing.dynamic && 'The directory identity cannot be used again. '}
+            <strong>This cannot be undone.</strong> Type <span className="mono">{pending ? signing.peer.issuer : id}</span> to confirm.
           </p>
           <ErrorInput
             className="input mono"
             value={deleteConfirm}
             autoFocus
-            placeholder={id}
+            placeholder={pending ? signing.peer.issuer : id}
             onChange={(e) => setDeleteConfirm(e.target.value)}
           />
           <div className="modal-actions">
             <button
               className="btn btn-danger"
               onClick={() => lifecycle('delete')}
-              disabled={busy || feedback.state !== 'idle' || deleteConfirm !== id}
+              disabled={busy || feedback.state !== 'idle' || deleteConfirm !== (pending ? signing.peer.issuer : id)}
             >
-              {busy ? 'Deleting…' : 'Delete permanently'}
+              {busy ? 'Deleting…' : pending ? 'Retire permanently' : 'Delete permanently'}
             </button>
             <button className="btn" onClick={() => setModal(null)} disabled={busy || feedback.state !== 'idle'}>
               Cancel

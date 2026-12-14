@@ -1,3 +1,4 @@
+import { pendingPeers } from '../directoryRoot.js';
 import { signingLabel } from '../clientDirectory.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
@@ -11,6 +12,7 @@ export default function ClientsPage() {
   const nav = useNavigate();
   const { subject } = useOutletContext();
   const [clients, setClients] = useState(null);
+  const [pending, setPending] = useState([]);
   const [err, setErr] = useState(null);
   const sequence = useRef(0);
 
@@ -18,7 +20,12 @@ export default function ClientsPage() {
     const request = ++sequence.current;
     setErr(null);
     listClients()
-      .then((d) => { if (request === sequence.current) setClients(d.clients.map(client => ({...client, peer:d.directory?.find(p=>p.issuer===client.client_id)}))); })
+      .then(d => {
+        if (request !== sequence.current) return;
+        const peers = new Map(d.directory?.map(p => [p.issuer, p]));
+        setClients(d.clients.map(client => ({...client, peer:peers.get(client.client_id)})));
+        setPending(pendingPeers(d.clients,d.directory));
+      })
       .catch((e) => {
         if (request === sequence.current && !['unauthenticated', 'step_up_required'].includes(e.code || e.message)) setErr(e);
       });
@@ -46,6 +53,24 @@ export default function ClientsPage() {
         <button className="btn" onClick={load}>Retry</button>
       </div>}
 
+      {pending.length > 0 && <>
+        <h2 className="section">Pending registration</h2>
+        <div className="card">
+          {pending.map(peer => <button key={peer.issuer} className="row row-link"
+            onClick={() => nav('/clients/new?pending=' + encodeURIComponent(peer.issuer))}>
+            <span className="lhs">
+              <span className="tile"><Icon name="key" size={17} /></span>
+              <span style={{ minWidth:0, overflowWrap:'anywhere' }}>
+                <span className="row-title">{peer.issuer}</span><br />
+                <span className="k mono">{peer.origin}</span>
+              </span>
+            </span>
+            <span className="lhs"><span className="pill pill-warn">Finish registration</span>
+              <Icon name="chevron" size={16} className="chev" /></span>
+          </button>)}
+        </div>
+        <h2 className="section">Registered clients</h2>
+      </>}
       {clients === null && !err ? (
         <div className="card">
           <SkelListRow icon="appwindow" chevron />

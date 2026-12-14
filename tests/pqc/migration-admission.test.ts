@@ -16,6 +16,10 @@ test('root operation record rejects replay, extra fields and fabricated incomple
 });
 test('held admission permits only exact protocol routes and never starts domain work',async()=>{
  for(const service of ['sso','account','videosite','dreamproxy'] as const){const f=fixture(service);let runs=0;await f.gate.startBusiness(()=>{runs++;},()=>{});
+  assert.equal(f.request('GET','/pq-directory/v2/jwks').blocked,false);
+  assert.equal(f.request('GET','/pq-directory/v2/jwks?x=1').blocked,true);
+  assert.equal(f.request('POST','/pq-directory/v2/jwks').blocked,true);
+  assert.equal(f.request('POST','/pq-directory/v2/challenge').blocked,true);
   assert.equal(f.request('GET','/healthz').blocked,false);assert.equal(f.request('POST','/pq-directory/v1/readiness').blocked,false);
   for(const [method,url] of [['GET','/healthz?x=1'],['HEAD','/healthz'],['POST','/token'],['GET','/admin'],['POST','/pq-directory/v1/readiness/'],['GET','/HEALTHZ']])assert.equal(f.request(method!,url!).blocked,true);
   f.set({version:1,operationId,phase:'attest'});assert.equal(f.request('POST','/backchannel/events').blocked,true);assert.equal(f.request('POST','/backchannel/access-state/v2').blocked,service!=='sso');

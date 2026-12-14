@@ -92,3 +92,11 @@ test('oversized JWKS documents have a safe actionable explanation', () => {
   assert.match(result.message, /too large/);
   assert.equal(result.technical, 'jwks_uri: ERR_JWKS_RESPONSE_TOO_LARGE: jwks_response_too_large');
 });
+
+test('root confirmation waits for the visible success check and keeps creation locked during the handoff',()=>{
+ const f=fixture();let navigated=0;
+ assert.equal(f.feedback.begin(),true);f.feedback.finish('success',()=>navigated++,true,480);
+ f.advance(450);assert.equal(f.states.at(-1),'success');
+ f.advance(479);assert.equal(navigated,0);
+ f.advance(1);assert.equal(navigated,1);assert.equal(f.feedback.begin(),false);
+});

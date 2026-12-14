@@ -16,6 +16,7 @@ import { countAuthenticators } from '../mfa.js';
 import { countPasskeys } from '../webauthn.js';
 import { getJwks, rotateSigningKey, getSigningKeyStatus } from '../keys.js';
 import {readClientKeyStatus} from '../clientKeyStatus.js';
+import * as enrollment from '../directoryEnrollment.js';
 import {directoryAdmission,directorySummary} from '../clientTrust.js';
 import {currentPqRuntime} from '../pqcBootstrap.js';
 import {operationId} from '../pqc/preparedRotation.js';
@@ -49,6 +50,7 @@ interface AdminRequest extends Request {
   adminSession?: ActiveSession;
 }
 
+const directoryDoor=(sid:string)=>'admin:directory:stepup:'+sid;
 const CSRF_KEY = (sid: string) => `admin:csrf:${sid}`;
 const CSRF_TTL = 60 * 60 * 12; // matches the master session's 12h
 
@@ -112,7 +114,7 @@ adminRouter.get(['/admin', '/admin/clients', '/admin/clients/:id', '/admin/keys'
     // factors (passkey preempts totp), fresh AND the recorded method matches; a
     // strong-factor login pre-clears it, so this fires when the stamp is absent,
     // aged out, or was a weaker method (e.g. a password-only login).
-    if ((await getSetting('stepup_admin_required', 'false')) === 'true') {
+    if ((await getSetting('stepup_admin_required', 'false')) === 'true' || await redis.getdel(directoryDoor(session.sid)) === '1') {
       const { accepted: methods, enroll_required } = await acceptedStepupMethods(session.userSub, 'strong-mandatory');
       const fresh = await isStepupFresh(session.stepupAt);
       if (!stepupSatisfies(methods, session.stepupMethod, fresh)) {
@@ -372,58 +374,240 @@ adminRouter.get('/admin/api/clients', async (_req: AdminRequest, res: Response) 
   catch { res.status(503).json({error:'key_status_unavailable'}); }
 });
 
-adminRouter.post('/admin/api/clients', requireCsrf, async (req: AdminRequest, res: Response) => {
+type DirectoryRuntime = NonNullable<ReturnType<typeof currentPqRuntime>>;
+
+/** Directory membership is an infrastructure trust decision even on sites where
+ * ordinary admin edits are not configured to require a fresh verification. */
+class DirectoryAuthError extends Error {
+  constructor(readonly status:401|403,readonly code:string){super('Directory permission required.');}
+}
+
+async function assertDirectoryAdmin(req:AdminRequest,recheck=true):Promise<void>{
+  const actor=req.adminSession!;
+  if(recheck){
+    const current=await loadSession(req);
+    if(!current||current.sid!==actor.sid||current.userSub!==actor.userSub)
+      throw new DirectoryAuthError(401,'unauthenticated');
+    if(!await hasPerm(current.userSub,'org.siteSettings.sso'))throw new DirectoryAuthError(403,'permission_denied');
+    const csrf=await redis.get(CSRF_KEY(current.sid));
+    if(!csrf||csrf!==req.headers['x-csrf-token'])throw new DirectoryAuthError(403,'csrf_failed');
+    req.adminSession=current;
+  }
+  const {accepted}=await acceptedStepupMethods(actor.userSub,'strong-mandatory');
+  const current=req.adminSession!;
+  if(stepupSatisfies(accepted,current.stepupMethod,await isStepupFresh(current.stepupAt)))return;
+  // Reloading the original client route enters the strong MFA flow even if
+  // ordinary admin edits do not require it.
+  await redis.set(directoryDoor(actor.sid),'1','EX',180);
+  throw new DirectoryAuthError(403,'step_up_required');
+}
+
+async function directoryWrite(req:AdminRequest,res:Response,next:NextFunction) {
+  res.setHeader('Cache-Control','no-store');
+  try {
+    if(currentPqRuntime())await assertDirectoryAdmin(req,false);
+    next();
+  }catch(error){directoryError(res,error);}
+}
+
+function directoryError(res:Response, error:unknown) {
+  if(error instanceof DirectoryAuthError)return res.status(error.status).json({error:error.code});
+  if ((error as {code?:unknown})?.code==='23505') return res.status(409).json({error:'client_id_taken'});
+  if(error instanceof ClientDeliveryError)return res.status(error.status).json({error:error.code});
+  const issue=error instanceof enrollment.EnrollmentError?error:enrollment.transportFailure(error,'jwks');
+  return res.status(issue.status).json({error:issue.code,errors:{[issue.field]:issue.explanation}});
+}
+
+function directoryRequest(req: AdminRequest, res: Response,confirm=false) {
+  const body=(req.body??{}) as Record<string,unknown>;
+  const {errors,value}=validateClientInput(body,true);
+  const id=typeof body.client_id==='string'?body.client_id:'';
+  const slug=normalizeSlug(id);
+  if(slug.error||slug.value!==id||id==='new'||Object.hasOwn(Object.prototype,id))errors.client_id='Use a lowercase client ID.';
+  if(id===config.accountClientId)errors.client_id='This client ID is reserved.';
+  if(value.jwks_uri||value.jwks)errors.jwks='Do not include legacy keys when registering a directory identity.';
+  if(body.hostname!==value.hostname)errors.hostname='Use the exact registered bare hostname.';
+  if(Object.keys(errors).length){res.status(422).json({errors});return null;}
+  const review=enrollment.parseReview({id,hostname:value.hostname,form:value,directory:body.directory,
+    issuer:config.issuer,rpId:config.webauthnRpId,actor:req.adminSession!,allowedOrigins:process.env.SSO_DIRECTORY_BOOTSTRAP_ORIGINS},
+    confirm);
+  return {id,value,review};
+}
+
+async function existingClient(id:string){
+  const {rows}=await pool.query<ClientRow>(`SELECT ${CLIENT_COLS} FROM oauth_clients WHERE client_id=$1`,[id]);
+  return rows[0] as ClientRow|undefined;
+}
+
+adminRouter.post('/admin/api/clients/directory/review',requireCsrf,directoryWrite,async(req:AdminRequest,res:Response)=>{
+  try{
+    const runtime=currentPqRuntime();
+    if(!runtime)return res.status(409).json({error:'directory_unavailable'});
+    const request=directoryRequest(req,res);
+    if(!request)return;
+    const {id,review}=request;
+    if(runtime.peerIds().includes(id)||await existingClient(id))throw enrollment.changedClient();
+    await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
+    const pin=await enrollment.resolvePin(review,mtls.outboundIdentity);
+    const {ready}=await runtime.reviewPeer(pin);
+    await assertDirectoryAdmin(req);
+    res.json(await enrollment.issueReview(redis,review,pin,ready));
+  }catch(error){directoryError(res,error);}
+});
+
+adminRouter.post('/admin/api/clients/:id/directory/refresh',requireCsrf,directoryWrite,async(req:AdminRequest,res:Response)=>{
+  try{
+    const id=String(req.params.id),runtime=currentPqRuntime();
+    if(!runtime?.hasPeer(id))throw enrollment.changedClient();
+    await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
+    if(runtime.isManagedPeer(id)){
+      // A pending identity can receive its first issuance only as part of the
+      // explicit registration transaction. Refresh cannot resume disabled access.
+      const current=await existingClient(id);
+      if(!current||current.disabled_at||current.is_system)throw enrollment.changedClient();
+      await runtime.refreshPeer(id,async()=>{
+        await assertDirectoryAdmin(req);
+        const row=await existingClient(id);
+        if(!row||row.disabled_at||row.is_system)throw enrollment.changedClient();
+      });
+    }else{
+      const message=await directoryAdmission(runtime,id,new URL(runtime.peerOrigin(id)).hostname,id===config.accountClientId);
+      if(message)throw enrollment.unavailable();
+    }
+    await assertDirectoryAdmin(req);
+    res.json({peer:await runtime.peerStatus(id)});
+  }catch(error){directoryError(res,error);}
+});
+
+function insertClient(id:string,value:ClientInput,db:Pick<typeof pool,'query'>=pool) {
+  return db.query<ClientRow>(
+    `INSERT INTO oauth_clients
+       (client_id, name, is_first_party, entry_policy, redirect_uris,
+        events_uri, jwks_uri, jwks, allowed_scopes, launch_uri, description, app_icon_url)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+     RETURNING ${CLIENT_COLS}`,
+    [id, value.name, value.is_first_party, value.entry_policy,
+     value.redirect_paths.map(p=>composeUrl(value.hostname,p)),
+     value.events_path?composeUrl(value.hostname,value.events_path):null,
+     value.jwks_uri,value.jwks,value.allowed_scopes,value.launch_uri,value.description,value.app_icon_url]);
+}
+
+// All managed client creations and removals use the same role-write lock.
+// Re-read the durable SQL result before compensating a failed/ambiguous commit.
+// Never clear issuance for another request that already registered or enabled it.
+async function reconcileManagedAccess(runtime:DirectoryRuntime,id:string,actor:string,allowHold=false) {
+  if(!runtime.isManagedPeer(id))return;
+  await withRoleTransaction(async db=>{
+    const {rows:[client]}=await db.query('SELECT is_system,disabled_at FROM oauth_clients WHERE client_id=$1 FOR UPDATE',[id]);
+    if(client?.is_system || (client&&!client.disabled_at) || (!client&&!allowHold))return;
+    const peer=await runtime.peerStatus(id);
+    if(peer.state==='removed')return;
+    if(client)await runtime.suspendPeer(id,actor);
+    else if(peer.state==='active')await runtime.holdPeer(id);
+  },pool,true);
+}
+
+async function finishManagedClient(runtime:DirectoryRuntime,id:string,value:ClientInput,req:AdminRequest,res:Response,
+  activate:(assertCurrent:()=>Promise<void>)=>Promise<{ready:boolean}>,assertReview?:()=>Promise<void>){
+  const assertCurrent=async()=>{
+    await assertDirectoryAdmin(req);
+    if(assertReview)await assertReview();
+  };
+  try{
+    const activated=await activate(assertCurrent);
+    await assertCurrent();
+    // A confirmed pin can exist before the RP has finished its first rotation.
+    // Only the original identity can resume. Never grant OAuth on a pending proof.
+    const peer=await runtime.peerStatus(id);
+    if(peer.state!=='active'||peer.origin!=='https://'+value.hostname||!runtime.isManagedPeer(id))
+      throw enrollment.changedClient();
+    if(!activated.ready || !peer.ready)return res.status(202).json({pending:true,peer});
+    const client=await withRoleTransaction(async db=>{
+      const current=await runtime.peerStatus(id);
+      if(current.state!=='active'||!current.ready||current.fingerprint!==peer.fingerprint||current.origin!==peer.origin)
+        throw enrollment.changedClient();
+      await assertCurrent();
+      const {rows:[saved]}=await insertClient(id,value,db);
+      await db.query(`INSERT INTO org_audit_log(actor_sub,actor_label,target_label,action,detail)
+        VALUES($1::uuid,($1::uuid)::text,$2,'client.directory_registered',$3)`,
+        [req.adminSession!.userSub,id,JSON.stringify({fingerprint:current.fingerprint,origin:current.origin})]);
+      return saved;
+    },pool,true);
+    return res.status(201).json({client:decomposeRow(client),peer});
+  }catch(error){
+    await reconcileManagedAccess(runtime,id,req.adminSession!.userSub,true);
+    throw error;
+  }
+}
+
+async function confirmDirectoryClient(runtime:DirectoryRuntime,req:AdminRequest,res:Response){
+  const request=directoryRequest(req,res,true);
+  if(!request)return;
+  const {id,value,review}=request;
+  const receipt=await enrollment.readReview(redis,review);
+  const existing=await existingClient(id);
+  if(receipt.used){
+    // An exact retry can observe the result of the first attempt. A consumed
+    // ticket never authorizes a second trust-store write or another OAuth row.
+    if(!runtime.isManagedPeer(id))throw enrollment.invalidReview();
+    const peer=await runtime.peerStatus(id);
+    if(peer.state!=='active'||peer.fingerprint!==receipt.fingerprint||peer.origin!==review.origin)
+      throw enrollment.changedClient();
+    if(!existing)return res.status(202).json({pending:true,peer});
+    const stored=validateClientInput(decomposeRow(existing),true);
+    if(existing.is_system||existing.disabled_at||Object.keys(stored.errors).length||JSON.stringify(value)!==JSON.stringify(stored.value))
+      throw enrollment.changedClient();
+    return res.status(201).json({client:decomposeRow(existing),peer});
+  }
+  if(existing||runtime.peerIds().includes(id))throw enrollment.changedClient();
+  const actor=req.adminSession!.userSub;
+  await enrollment.checkReviewBudget(redis,actor);
+  const pin=await enrollment.resolvePin(review,mtls.outboundIdentity);
+  await assertDirectoryAdmin(req);
+  await receipt.claim(pin);
+  return finishManagedClient(runtime,id,value,req,res,
+    guard=>runtime.enrollPeer(pin,actor,guard),receipt.assertCurrent);
+}
+
+adminRouter.post('/admin/api/clients', requireCsrf,directoryWrite,async (req: AdminRequest, res: Response) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const runtime = currentPqRuntime();
-  const { errors, value } = validateClientInput(body, !!runtime);
-  // client_id: username-like slug, immutable after creation (it's the PK and it's
-  // baked into the RP's own config).
-  const slug = normalizeSlug(typeof body.client_id === 'string' ? body.client_id : '');
-  if (slug.error) errors.client_id = slug.error;
-  if (runtime && !Object.keys(errors).length) {
-    if (value.jwks_uri || value.jwks) errors.jwks = 'Register this client through the signing directory.';
-    else if (slug.value === config.accountClientId) errors.client_id = 'This client ID is reserved.';
-    else {
-      const error = await directoryAdmission(runtime,slug.value,value.hostname);
-      if (error) errors.client_id = error;
+  try{
+    if(Object.hasOwn(body,'directory')){
+      if(!runtime)return res.status(409).json({error:'directory_unavailable'});
+      return await confirmDirectoryClient(runtime,req,res);
     }
-  }
-  if (Object.keys(errors).length) return res.status(422).json({ errors });
-
-  // Confirm the registration by actually fetching the client's key; keep the
-  // result as the inline snapshot.
-  if (value.jwks_uri) {
-    const fetched = await verifyJwksUri(value.jwks_uri);
-    if (fetched.error) return res.status(422).json({ errors: { jwks_uri: fetched.error } });
-    value.jwks = fetched.jwks!;
-  }
-
-  try {
-    const { rows } = await pool.query<ClientRow>(
-      `INSERT INTO oauth_clients
-         (client_id, name, is_first_party, entry_policy, redirect_uris,
-          events_uri, jwks_uri, jwks, allowed_scopes, launch_uri, description, app_icon_url)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-       RETURNING ${CLIENT_COLS}`,
-      [slug.value, value.name, value.is_first_party, value.entry_policy,
-       value.redirect_paths.map((p) => composeUrl(value.hostname, p)),
-       value.events_path ? composeUrl(value.hostname, value.events_path) : null,
-       value.jwks_uri, value.jwks, value.allowed_scopes, value.launch_uri, value.description, value.app_icon_url],
-    );
-    res.status(201).json({ client: decomposeRow(rows[0]) });
-  } catch (err) {
-    if ((err as { code?: string }).code === '23505') {
-      return res.status(409).json({ error: 'client_id_taken' });
+    const {errors,value}=validateClientInput(body,!!runtime);
+    const slug=normalizeSlug(typeof body.client_id==='string'?body.client_id:'');
+    if(slug.error)errors.client_id=slug.error;
+    if(runtime&&(value.jwks_uri||value.jwks))errors.jwks='Register this client through the signing directory.';
+    if(runtime&&slug.value===config.accountClientId)errors.client_id='This client ID is reserved.';
+    if(Object.keys(errors).length)return res.status(422).json({errors});
+    if(runtime){
+      await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
+      if(runtime.isManagedPeer(slug.value)){
+        if(await existingClient(slug.value)||!runtime.hasPeer(slug.value)||runtime.peerOrigin(slug.value)!=='https://'+value.hostname)
+          throw enrollment.changedClient();
+        return await finishManagedClient(runtime,slug.value,value,req,res,
+          guard=>runtime.refreshPeer(slug.value,guard));
+      }
+      const message=await directoryAdmission(runtime,slug.value,value.hostname);
+      if(message)return res.status(422).json({errors:{client_id:message}});
+      await assertDirectoryAdmin(req);
+    }else if(value.jwks_uri){
+      const fetched=await verifyJwksUri(value.jwks_uri);
+      if(fetched.error)return res.status(422).json({errors:{jwks_uri:fetched.error}});
+      value.jwks=fetched.jwks!;
     }
-    console.error('create client failed:', (err as Error).message);
-    res.status(500).json({ error: 'server_error' });
-  }
+    const {rows:[client]}=await insertClient(slug.value,value);
+    res.status(201).json({client:decomposeRow(client)});
+  }catch(error){directoryError(res,error);}
 });
 
 // PATCH: merge the provided fields over the current row's decomposed model, then
 // validate the COMPLETE shape — so a hostname change re-validates every path, and
 // a path change is checked against the effective hostname.
-adminRouter.patch('/admin/api/clients/:id', requireCsrf, async (req: AdminRequest, res: Response) => {
+adminRouter.patch('/admin/api/clients/:id', requireCsrf, directoryWrite, async (req: AdminRequest, res: Response) => {
   const { rows: cur } = await pool.query<ClientRow>(
     `SELECT ${CLIENT_COLS} FROM oauth_clients WHERE client_id = $1`,
     [req.params.id],
@@ -431,6 +615,7 @@ adminRouter.patch('/admin/api/clients/:id', requireCsrf, async (req: AdminReques
   if (!cur[0]) return res.status(404).json({ error: 'not_found' });
   const current = decomposeRow(cur[0]);
   const body = (req.body ?? {}) as Record<string, unknown>;
+  if(Object.hasOwn(body,'directory'))return res.status(422).json({errors:{jwks:'Use the directory registration process to manage trust.'}});
   const merged: Record<string, unknown> = {
     name: current.name,
     hostname: current.hostname,
@@ -572,41 +757,96 @@ adminRouter.post('/admin/api/clients/:id/delivery/recover', requireCsrf, async (
   } catch (error) { deliveryFailure(res, error); }
 });
 
-adminRouter.post('/admin/api/clients/:id/disable', requireCsrf, async (req: AdminRequest, res) => {
+adminRouter.post('/admin/api/clients/:id/disable', requireCsrf, directoryWrite, async (req: AdminRequest, res) => {
+  const runtime=currentPqRuntime(),id=String(req.params.id);
   try {
-    await withRoleTransaction(db => setClientEnabled(db, String(req.params.id), false));
+    try { await withRoleTransaction(db=>setClientEnabled(db,id,false),pool,true); }
+    finally {
+      // Also reconcile a lost SQL commit reply. A repeated disable repairs an
+      // interrupted suspension. Neither path can suspend an unregistered ID.
+      if(runtime?.isManagedPeer(id))await reconcileManagedAccess(runtime,id,req.adminSession!.userSub);
+    }
     res.status(204).end();
   } catch (error) { deliveryFailure(res, error); }
 });
 
-adminRouter.post('/admin/api/clients/:id/enable', requireCsrf, async (req: AdminRequest, res) => {
+adminRouter.post('/admin/api/clients/:id/enable', requireCsrf, directoryWrite, async (req: AdminRequest, res) => {
+  const runtime=currentPqRuntime(), id=String(req.params.id), actor=req.adminSession!.userSub;
+  let resuming=false;
   try {
-    const runtime = currentPqRuntime();
     if (runtime) {
-      const id=String(req.params.id);
-      const {rows:[client]}=await pool.query('SELECT redirect_uris FROM oauth_clients WHERE client_id=$1',[id]);
-      if (!client) return res.status(404).json({error:'not_found'});
-      const error = await directoryAdmission(runtime,id,new URL(client.redirect_uris[0]).hostname);
-      if (error) return res.status(409).json({error:'directory_not_ready'});
+      const client=await existingClient(id);
+      if (!client)return res.status(404).json({error:'not_found'});
+      if (client.is_system)return res.status(409).json({error:'system_client'});
+      if(!client.disabled_at)return res.status(204).end();
+      await enrollment.checkReviewBudget(redis,actor);
+      const hostname=new URL(client.redirect_uris[0]).hostname;
+      if(runtime.isManagedPeer(id)){
+        if(!runtime.hasPeer(id)||runtime.peerOrigin(id)!=='https://'+hostname)throw enrollment.changedClient();
+        resuming=true;
+        const result=await runtime.resumePeer(id,actor,async()=>{
+          await assertDirectoryAdmin(req);
+          const row=await existingClient(id);
+          if(!row?.disabled_at||row.is_system||new URL(row.redirect_uris[0]).hostname!==hostname)
+            throw enrollment.changedClient();
+        });
+        if(!result.ready)throw new ClientDeliveryError(409,'directory_not_ready');
+      }else{
+        const error=await directoryAdmission(runtime,id,hostname);
+        if(error)return res.status(409).json({error:'directory_not_ready'});
+      }
+      await assertDirectoryAdmin(req);
     }
-    await withRoleTransaction(db => setClientEnabled(db, String(req.params.id), true));
+    await withRoleTransaction(async db=>{
+      if(runtime?.isManagedPeer(id)){
+        const peer=await runtime.peerStatus(id);
+        if(peer.state!=='active'||!peer.ready)throw enrollment.changedClient();
+        await assertDirectoryAdmin(req);
+      }
+      await setClientEnabled(db,id,true);
+    },pool,true);
     kickDrain();res.status(204).end();
-  } catch (error) { deliveryFailure(res, error); }
+  } catch (error) {
+    if(runtime&&resuming){
+      try{await reconcileManagedAccess(runtime,id,actor);}
+      catch{deliveryFailure(res,new ClientDeliveryError(503,'directory_unavailable'));return;}
+    }
+    directoryError(res,error);
+  }
 });
 
-// Permanent delete — only from the disabled state (the UI shows a strong warning).
-adminRouter.delete('/admin/api/clients/:id', requireCsrf, async (req: AdminRequest, res: Response) => {
-  const { rows } = await pool.query('SELECT disabled_at, is_system FROM oauth_clients WHERE client_id = $1', [req.params.id]);
-  if (!rows[0]) return res.status(404).json({ error: 'not_found' });
-  if (rows[0].is_system) return res.status(409).json({ error: 'system_client' });
-  if (!rows[0].disabled_at) return res.status(409).json({ error: 'must_disable_first' });
-  const runtime = currentPqRuntime();
-  const id = String(req.params.id);
-  if (runtime?.peerIds().includes(id) && (await runtime.peerStatus(id)).state !== 'removed')
-    return res.status(409).json({error:'directory_remove_first'});
-  const deleted=await pool.query('DELETE FROM oauth_clients WHERE client_id = $1 AND disabled_at IS NOT NULL AND NOT is_system', [id]);
-  if (!deleted.rowCount) return res.status(409).json({error:'must_disable_first'});
-  res.status(204).end();
+// Retire an online-managed pin before deleting a disabled registration. A
+// failed SQL commit then leaves a disabled client with no signing capability,
+// and an explicit retry completes the deletion without restoring its identity.
+adminRouter.delete('/admin/api/clients/:id', requireCsrf, directoryWrite, async (req: AdminRequest, res: Response) => {
+  try{
+    const id = String(req.params.id), runtime = currentPqRuntime(), pending = req.body?.pending === true;
+    if(id===config.accountClientId)return res.status(409).json({error:'system_client'});
+    if(req.body!=null&&(typeof req.body!=='object'||Array.isArray(req.body)||
+      Object.keys(req.body).some(k=>k!=='pending')||(Object.hasOwn(req.body,'pending')&&!pending)))
+      throw enrollment.changedClient();
+    await withRoleTransaction(async db=>{
+      const {rows:[client]}=await db.query('SELECT disabled_at,is_system FROM oauth_clients WHERE client_id=$1 FOR UPDATE',[id]);
+      const managed=runtime?.isManagedPeer(id);
+      if(pending&&(client||!managed))throw enrollment.changedClient();
+      if(!pending&&!client)throw new ClientDeliveryError(404,'not_found');
+      if(client?.is_system)throw new ClientDeliveryError(409,'system_client');
+      if(client&&!client.disabled_at)throw new ClientDeliveryError(409,'must_disable_first');
+      if(runtime?.peerIds().includes(id)){
+        const state=await runtime.peerStatus(id);
+        if(state.state!=='removed'){
+          if(!managed)throw new ClientDeliveryError(409,'directory_remove_first');
+          await runtime.retirePeer(id,req.adminSession!.userSub);
+          if((await runtime.peerStatus(id)).state!=='removed')throw enrollment.changedClient();
+        }
+      }
+      if(!pending){
+        const deleted=await db.query('DELETE FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NOT NULL AND NOT is_system',[id]);
+        if(!deleted.rowCount)throw enrollment.changedClient();
+      }
+    },pool,true);
+    res.status(204).end();
+  }catch(error){directoryError(res,error);}
 });
 
 // --- signing keys ---

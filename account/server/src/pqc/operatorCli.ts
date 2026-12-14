@@ -31,6 +31,7 @@ export type OperatorRequest=Base&{initial?:Initial;bootstrapAssurance?:'classica
 /** App launchers supply a fixed service literal and existing server-local
  * configuration. No stdin field can choose a path, module or secret source. */
 export interface OperatorApplication {
+ registration?:import('./scopedLinks.js').ScopedTransport;
  service:ServiceProfile;requirePqOnly?:boolean;expectedTrustConfigDigest?:string;paths:{file:string;stateDirectory:string};hostTimeReadyFile:string;
  expectedIssuer?:string;origin:string;build:string;
  sealing:PrivateSealing;
@@ -122,7 +123,7 @@ export async function executeOperator(request:OperatorRequest,app:OperatorApplic
    return{issuer:pins.issuer,generation:view.generation,digest:view.digest,revision:view.snapshot.revision,anchorEpoch:view.snapshot.anchorEpoch,publicFingerprint:bootstrapFingerprint(pins.ownAnchor),pinsDigest:canonicalDigest(pins),
     keys:view.snapshot.keys.map(key=>({kid:key.publicKey.kid,state:key.state,purposes:key.purposes})),peers:Object.entries(view.snapshot.peers).map(([issuer,value])=>({issuer,policy:value.policy})),requiredPurposes:[...requiredSigningPurposes(app.service)],reconciliation:view.reconciliation,timeReady,operatorRequired:stateIoFaulted()};
   }
-  runtime=await openPqRuntime({serviceProfile:app.service,paths:app.paths,expectedIssuer:pins.issuer,origin:app.origin,build:app.build,privateSealing:app.sealing,transport:app.transport,channelForPurpose:channel,hostTimeReadyFile:app.hostTimeReadyFile});
+  runtime=await openPqRuntime({...(app.registration?{registration:app.registration}:{}),serviceProfile:app.service,paths:app.paths,expectedIssuer:pins.issuer,origin:app.origin,build:app.build,privateSealing:app.sealing,transport:app.transport,channelForPurpose:channel,hostTimeReadyFile:app.hostTimeReadyFile});
   requirePqc(runtime.trustConfigDigest===canonicalDigest(pins),'operator_pin_change');
   if(request.command==='rotation-start')return await runtime.startRotation(request.operationId);
   if(request.command==='rotation-status')return await runtime.rotationStatus(request.operationId);
@@ -149,8 +150,15 @@ const artifactTypes:Partial<Record<SignaturePurpose,string>>={'oidc-id-token':'J
 export async function runOperatorCanary(runtime:PqRuntime,pins:RuntimeTrustConfig,operationId:string,service:ServiceProfile,sample:()=>ClockSample=sampleLinuxClock){
  const rotation=await runtime.rotationStatus();requirePqc(rotation?.operationId===operationId&&rotation.phase==='complete','operator_rotation_incomplete');
  const results=[];
- for(const peer of pins.peers){
-  if(!runtime.hasPeer(peer.issuer))continue;
+ const roster=[...pins.peers.map(p=>p.issuer),...runtime.peerIds().filter(id=>runtime.isManagedPeer(id))];
+ for(const id of roster){
+  const peer={issuer:id};
+  if(!runtime.hasPeer(id))continue;
+  if(runtime.isManagedPeer(id)){
+   const status=await runtime.peerStatus(id);
+   if(status.state!=='active'||status.signingKids.length===0)continue;
+   requirePqc(status.ready,'operator_issuance_not_pq');
+  }
   const proof=await runtime.performReadiness(peer.issuer,'active',{freshDirectory:true});requireFreshVerifiedReadinessProof(proof);
   const seen=new Set<string>();let legacyDenied=0;
   for(const purpose of requiredSigningPurposes(service)){

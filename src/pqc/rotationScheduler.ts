@@ -4,7 +4,7 @@ import type { RotationStatus } from './rotationDriver.js';
 
 /** Start only once the service listener is available. It resumes already
  * prepared work but cannot generate a key: only the explicit start API can. */
-export function createRotationScheduler(runtime: { advanceRotation(): Promise<RotationStatus | null>; operatorRequired?(): boolean }, intervalMs = 5_000) {
+export function createRotationScheduler(runtime: { advanceRotation(): Promise<RotationStatus | null>; operatorRequired?(): boolean; maintainDirectory?():Promise<void> }, intervalMs = 5_000) {
   requirePqc(Number.isSafeInteger(intervalMs) && intervalMs >= 5_000 && intervalMs <= 60_000, 'rotation_cadence_invalid');
   let started = false, stopping = false, operatorRequired = false, timer: NodeJS.Timeout | undefined, active: Promise<void> | undefined;
   const schedule = () => {
@@ -12,7 +12,7 @@ export function createRotationScheduler(runtime: { advanceRotation(): Promise<Ro
     if (stopping) return;
     timer = setTimeout(() => {
       timer = undefined;
-      active = (async () => { try { await runtime.advanceRotation(); } catch (error) {
+      active = (async () => { try { const status=await runtime.advanceRotation(); if(!stopping&&(!status||status.phase==='complete')) await runtime.maintainDirectory?.(); } catch (error) {
         if (isStateIoFault(error) || stateIoFaulted() || runtime.operatorRequired?.()) { operatorRequired = true; stopping = true; }
         // Busy/CAS/network uncertainty preserves the existing bounded retry.
         // A reported storage fault instead needs external operator admission.

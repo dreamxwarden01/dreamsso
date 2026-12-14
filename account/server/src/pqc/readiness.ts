@@ -7,12 +7,22 @@ import { PqcValidationError, requirePqc } from './errors.js';
 import { signaturePermission } from './policy.js';
 import { importPublicKey, publicKeyForRole } from './publicKey.js';
 import { counter, digest, directoryDigest, kid, members, principal, servingInstance, validateDirectorySnapshot } from './schema.js';
-import type { ClockGuard, DirectorySnapshot, PendingChallenge, ReadinessBinding, TrustFloor,
+import type { ClockGuard, DirectorySnapshot, DirectoryVersion, PendingChallenge, ReadinessBinding, TrustFloor,
   ServingInstance, TrustFloorStore, VerifiedDirectory } from './types.js';
 export type { ServingInstance } from './types.js';
 
 export const READINESS_REQUEST_TYPE = 'pq-key-readiness-request-v1+jwt';
 export const READINESS_REPLY_TYPE = 'pq-key-readiness-reply-v1+jwt';
+export const SCOPED_READINESS_REQUEST_TYPE = 'pq-key-readiness-request-v2+jwt';
+export const SCOPED_READINESS_REPLY_TYPE = 'pq-key-readiness-reply-v2+jwt';
+export function readinessRequestType(version: DirectoryVersion): string {
+  requirePqc(version === 1 || version === 2, 'directory_version');
+  return version === 2 ? SCOPED_READINESS_REQUEST_TYPE : READINESS_REQUEST_TYPE;
+}
+export function readinessReplyType(version: DirectoryVersion): string {
+  requirePqc(version === 1 || version === 2, 'directory_version');
+  return version === 2 ? SCOPED_READINESS_REPLY_TYPE : READINESS_REPLY_TYPE;
+}
 export const MAX_READINESS_TOKEN_BYTES = 16 * 1024;
 const MAX_PAYLOAD_BYTES = 8 * 1024;
 
@@ -34,6 +44,7 @@ export interface PendingReadiness {
   requester: ServingInstance;
 }
 export interface VerifiedReadinessRequest {
+  version: DirectoryVersion;
   issuer: string;
   peer: string;
   kid: string;
@@ -48,7 +59,7 @@ export interface VerifiedReadinessRequest {
 /** Historical verification evidence, not a live directory cache or proof that
  * every replica is ready. Persistence and inventory coverage belong to adapters. */
 export interface ReadinessProofRecord {
-  version: 1;
+  version: DirectoryVersion;
   binding: ReadinessBinding;
   requester: ServingInstance;
   responder: ServingInstance;
@@ -152,12 +163,12 @@ export async function beginReadiness(snapshotInput: DirectorySnapshot, publisher
   requirePqc(entry.state === phase && Object.hasOwn(snapshot.peers, principal(peer)), 'readiness_phase_or_peer_invalid');
   assertPublisherFloor(snapshot, publisherFloor);
   const requester = instance(serving);
-  const pending = challenges.issue(peer, snapshot.issuer, clock.read());
+  const pending = challenges.issue(peer, snapshot.issuer, clock.read(), snapshot.version);
   const contentDigest = directoryDigest(snapshot);
-  const payload = { v: 1, iss: snapshot.issuer, aud: peer, nonce: pending.request.nonce, phase,
+  const payload = { v: snapshot.version, iss: snapshot.issuer, aud: peer, nonce: pending.request.nonce, phase,
     key_kid: entry.publicKey.kid, key_thumbprint: entry.publicKey.kid,
     revision: snapshot.revision, digest: contentDigest, build: requester.build, instance: requester.instance };
-  const requestToken = await sign(payload, signer, READINESS_REQUEST_TYPE);
+  const requestToken = await sign(payload, signer, readinessRequestType(snapshot.version));
   challenges.assertPending(pending, clock.read());
   const result = Object.freeze({ pending, requestToken, requestHash: hash(requestToken), issuer: snapshot.issuer, peer,
     kid: entry.publicKey.kid, phase, revision: snapshot.revision, digest: contentDigest, requester });
@@ -178,10 +189,11 @@ export async function verifyReadinessRequest(token: string, context: ReadinessRe
   requirePqc(context.directory.snapshot.issuer === context.expectedIssuer, 'readiness_issuer_mismatch');
   const expected = instance(context.expectedRequester);
   requirePqc(sameInstance(expected, context.directory.serving), 'readiness_directory_instance_mismatch');
-  const { payload, signerKid } = await verify(token, READINESS_REQUEST_TYPE, context.directory, context.floors,
+  const version = context.directory.snapshot.version;
+  const { payload, signerKid } = await verify(token, readinessRequestType(version), context.directory, context.floors,
     context.expectedAudience, context.clock);
   members(payload, ['v', 'iss', 'aud', 'nonce', 'phase', 'key_kid', 'key_thumbprint', 'revision', 'digest', 'build', 'instance'], 'readiness_request_shape');
-  requirePqc(payload.v === 1 && payload.iss === context.expectedIssuer && payload.aud === context.expectedAudience
+  requirePqc(payload.v === version && payload.iss === context.expectedIssuer && payload.aud === context.expectedAudience
     && payload.key_kid === signerKid && payload.key_thumbprint === signerKid
     && payload.revision === context.directory.snapshot.revision && payload.digest === context.directory.contentDigest,
   'readiness_request_binding');
@@ -189,8 +201,8 @@ export async function verifyReadinessRequest(token: string, context: ReadinessRe
   requirePqc((payload.phase === 'staged' || payload.phase === 'active') && payload.phase === entry.state, 'readiness_phase_mismatch');
   const requester = instance({ build: payload.build as string, instance: payload.instance as string });
   requirePqc(sameInstance(expected, requester), 'readiness_instance_mismatch');
-  const nonce = validateChallenge({ v: 1, issuer: payload.iss, requester: payload.aud, nonce: payload.nonce }).nonce;
-  const result = Object.freeze({ issuer: context.expectedIssuer, peer: context.expectedAudience, kid: signerKid,
+  const nonce = validateChallenge({ v: version, issuer: payload.iss, requester: payload.aud, nonce: payload.nonce }, version).nonce;
+  const result = Object.freeze({ version, issuer: context.expectedIssuer, peer: context.expectedAudience, kid: signerKid,
     phase: payload.phase, revision: counter(payload.revision), digest: digest(payload.digest), nonce,
     requestHash: hash(token), requestToken: token, requester });
   requests.add(result);
@@ -201,15 +213,16 @@ export async function signReadinessReply(request: VerifiedReadinessRequest, ownS
   ownPublisherFloor: TrustFloor, signer: OperationalSigner, serving: ServingInstance): Promise<string> {
   requirePqc(requests.has(request), 'readiness_request_not_verified');
   const ownSnapshot = validateDirectorySnapshot(ownSnapshotInput);
+  requirePqc(ownSnapshot.version === request.version, 'readiness_profile_mismatch');
   ownReadinessKey(ownSnapshot, signer);
   assertPublisherFloor(ownSnapshot, ownPublisherFloor);
   requirePqc(ownSnapshot.issuer === request.peer && Object.hasOwn(ownSnapshot.peers, request.issuer), 'readiness_response_peer');
   const responder = instance(serving);
-  return sign({ v: 1, iss: ownSnapshot.issuer, aud: request.issuer, nonce: request.nonce,
+  return sign({ v: request.version, iss: ownSnapshot.issuer, aud: request.issuer, nonce: request.nonce,
     request_hash: request.requestHash, key_issuer: request.issuer, key_kid: request.kid, key_thumbprint: request.kid,
     phase: request.phase, issuer_revision: request.revision, issuer_digest: request.digest,
     responder_revision: ownSnapshot.revision, responder_digest: directoryDigest(ownSnapshot),
-    build: responder.build, instance: responder.instance }, signer, READINESS_REPLY_TYPE);
+    build: responder.build, instance: responder.instance }, signer, readinessReplyType(request.version));
 }
 
 export interface ReadinessReplyContext {
@@ -227,11 +240,13 @@ export async function verifyReadinessReply(token: string, context: ReadinessRepl
   context.challenges.assertPending(pending.pending, context.clock.read());
   requirePqc(context.directory.snapshot.issuer === pending.peer, 'readiness_responder_mismatch');
   requirePqc(sameInstance(instance(context.expectedResponder), context.directory.serving), 'readiness_directory_instance_mismatch');
-  const { payload, signerKid } = await verify(token, READINESS_REPLY_TYPE, context.directory, context.floors,
+  const version = pending.pending.request.v;
+  requirePqc(context.directory.snapshot.version === version, 'readiness_profile_mismatch');
+  const { payload, signerKid } = await verify(token, readinessReplyType(version), context.directory, context.floors,
     pending.issuer, context.clock);
   members(payload, ['v', 'iss', 'aud', 'nonce', 'request_hash', 'key_issuer', 'key_kid', 'key_thumbprint', 'phase',
     'issuer_revision', 'issuer_digest', 'responder_revision', 'responder_digest', 'build', 'instance'], 'readiness_reply_shape');
-  requirePqc(payload.v === 1 && payload.iss === pending.peer && payload.aud === pending.issuer
+  requirePqc(payload.v === version && payload.iss === pending.peer && payload.aud === pending.issuer
     && payload.nonce === pending.pending.request.nonce && payload.request_hash === pending.requestHash
     && payload.key_issuer === pending.issuer && payload.key_kid === pending.kid && payload.key_thumbprint === pending.kid
     && payload.phase === pending.phase && payload.issuer_revision === pending.revision && payload.issuer_digest === pending.digest
@@ -242,11 +257,12 @@ export async function verifyReadinessReply(token: string, context: ReadinessRepl
   const reading = context.clock.read();
   context.challenges.consume(pending.pending, reading);
   pendingRequests.delete(pending);
-  const binding: ReadinessBinding = Object.freeze({ issuer: pending.issuer, peer: pending.peer, kid: pending.kid,
+  const binding: ReadinessBinding = Object.freeze({ ...(version === 2 ? { profile: 2 as const } : {}),
+    issuer: pending.issuer, peer: pending.peer, kid: pending.kid,
     phase: pending.phase, revision: pending.revision, digest: pending.digest, nonce: pending.pending.request.nonce,
     challengeHash: pending.requestHash, responderRevision: context.directory.snapshot.revision,
     responderDigest: context.directory.contentDigest, build: responder.build, instance: responder.instance });
-  const result: ReadinessProofRecord = Object.freeze({ version: 1, binding, requester: pending.requester, responder,
+  const result: ReadinessProofRecord = Object.freeze({ version, binding, requester: pending.requester, responder,
     requestToken: pending.requestToken, responseToken: token, responseHash: hash(token),
     responderAnchorEpoch: context.directory.snapshot.anchorEpoch, responderKeyId: signerKid,
     verifiedBootId: reading.bootId, verifiedMonotonicMs: reading.monotonicMs });

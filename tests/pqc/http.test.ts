@@ -2,6 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
 import { once } from 'node:events';
+import { Readable } from 'node:stream';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { CompactSign } from 'jose';
+import { rootJwks, ROOT_JWKS_PATH, RequestVerifier, signRequest } from '../../src/pqc/scopedChallenge.js';
+import { advancePublisherFloor, persistReceiverFloor } from '../../src/pqc/policy.js';
+import { scopedDirectorySnapshot, MAX_SIGNED_CHALLENGE_BYTES } from '../../src/pqc/schema.js';
+import { signDirectoryReply } from '../../src/pqc/directory.js';
+import { beginReadiness, requireFreshVerifiedReadinessProof, signReadinessReply, verifyReadinessReply,
+  verifyReadinessRequest } from '../../src/pqc/readiness.js';
+import { FixtureClock, MemoryFloors, material, snapshot } from './fixtures.js';
 import { createDirectoryHttpHandler, type DirectoryHttpOptions } from '../../src/pqc/http.js';
 import { ChallengeBook } from '../../src/pqc/challenge.js';
 import { verifyDirectoryReply } from '../../src/pqc/directory.js';
@@ -99,8 +109,8 @@ test('HTTP global and known-peer rates are bounded and reset only by process-mon
   assert.equal((await send(app.port, PUBLIC_PQ_JWKS_PATH, { method: 'GET' })).status, 200);
   assert.equal((await send(app.port, PUBLIC_PQ_JWKS_PATH, { method: 'GET' })).status, 429);
   const self = { ...value, requester: f.a.issuer };
-  assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(self) })).status, 200);
-  assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(self) })).status, 429);
+  assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(self) })).status, 400);
+  assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(value) })).status, 429);
   instant = 60_000;
   assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(value) })).status, 200);
 });
@@ -159,4 +169,114 @@ test('HTTP readiness uses actual signed request/reply and returns a branded proo
   const proof = await f.a.runtime.completeReadiness(pending, response.body);
   assert.equal(proof.binding.phase, 'active'); assert.equal(proof.binding.peer, f.b.issuer);
   assert.equal(app.businessCalls, 0);
+});
+
+test('the public bootstrap returns only one directory key and has a separate budget', async t => {
+  const f=await runtimePair();t.after(f.close);
+  const anchor={issuer:f.a.issuer,epoch:'1',publicKey:f.a.keys.directoryPublic};
+  let malformed=false;
+  const runtime={issuer:f.a.issuer,hasPeer:(peer:string)=>f.a.runtime.hasPeer(peer),
+    publicJwks:()=>f.a.runtime.publicJwks(), answerReadiness:(token:string)=>f.a.runtime.answerReadiness(token),
+    answerChallenge:(value:unknown)=>f.a.runtime.answerChallenge(value),
+    publicRootJwks:()=>({...rootJwks(anchor),extra:'not for release',keys:[malformed?{...anchor.publicKey,priv:'fixture'}:anchor.publicKey]})};
+  const app=await server({runtime,rootPerMinute:2,publicPerMinute:1});t.after(app.close);
+  const get=(url:string)=>send(app.port,url,{method:'GET'});
+  assert.equal((await get(PUBLIC_PQ_JWKS_PATH)).status,200);
+  assert.equal((await get(PUBLIC_PQ_JWKS_PATH)).status,429);
+  const response=await get(ROOT_JWKS_PATH);
+  assert.equal(response.status,200);
+  assert.equal(response.headers['cache-control'],'no-store');
+  assert.deepEqual(JSON.parse(response.body),rootJwks(anchor));
+  malformed=true;
+  const invalid=await get(ROOT_JWKS_PATH);
+  assert.equal(invalid.status,503);assert(!invalid.body.includes('fixture'));
+  assert.equal((await get(ROOT_JWKS_PATH)).status,429);
+  assert.equal((await get(ROOT_JWKS_PATH+'?other=1')).status,418);
+});
+
+test('signed challenge and readiness use the protected routes and distinct quotas without accepting JSON for managed clients',async t=>{
+  const keys=await material(),remote=await material(),clock=new FixtureClock();
+  const issuer=snapshot(keys).issuer,peer='new-app';
+  const view=scopedDirectorySnapshot({...snapshot(keys),peers:{[peer]:{policy:'pq_only'}}},peer);
+  const reverse=scopedDirectorySnapshot({...snapshot(remote),issuer:peer,peers:{[issuer]:{policy:'pq_only'}}},issuer);
+  const service={build:'synthetic-build',instance:'test-issuer'},rp={build:'synthetic-build',instance:'test-rp'};
+  const anchor={issuer,epoch:'1',publicKey:keys.directoryPublic},rpAnchor={issuer:peer,epoch:'1',publicKey:remote.directoryPublic};
+  const verifier=new RequestVerifier(),floor=advancePublisherFloor(null,view);
+  const delivery=async()=>{
+    const challenges=new ChallengeBook(),pending=challenges.issue(peer,issuer,clock.read(),2);
+    const token=await signDirectoryReply(reverse,pending.request,{issuer:peer,anchorEpoch:'1',key:remote.directory.privateKey,
+      publicKey:remote.directoryPublic,serving:rp},advancePublisherFloor(null,reverse),Math.floor(clock.read().wallTimeMs/1000));
+    const directory=await verifyDirectoryReply(token,{anchor:rpAnchor,challenges,pending,clock});
+    const floors=new MemoryFloors();await persistReceiverFloor(directory,floors,clock);
+    return {directory,floors,clock};
+  };
+  let attempts=0;
+  const runtime={issuer,hasPeer:(id:string)=>id===peer||id==='old-app',isManagedPeer:(id:string)=>id===peer,
+    publicJwks:async()=>({keys:[]}),answerChallenge:async()=>{attempts++;return 'legacy.response.token';},
+    async answerScopedChallenge(token:string){
+      const request=await verifier.verify(token,rpAnchor,issuer,()=>clock.read());
+      return signDirectoryReply(view,request,{issuer,anchorEpoch:'1',publicKey:keys.directoryPublic,key:keys.directory.privateKey,
+        serving:service},floor,Math.floor(clock.read().wallTimeMs/1000));
+    },
+    async answerReadiness(token:string){
+      const request=await verifyReadinessRequest(token,{...await delivery(),expectedIssuer:peer,expectedAudience:issuer,expectedRequester:rp});
+      return signReadinessReply(request,view,floor,{issuer,publicKey:keys.operationalPublic,key:keys.operational.privateKey},service);
+    }};
+  const app=await server({runtime,globalPerMinute:4,peerPerMinute:3,scopedPerMinute:3});t.after(app.close);
+  const jose=(path:string,body:string)=>send(app.port,path,{type:'application/jose',body});
+  const json=(body:unknown)=>send(app.port,DIRECTORY_CHALLENGE_PATH,{body:JSON.stringify(body)});
+  const book=new ChallengeBook(),pending=book.issue(issuer,peer,clock.read(),2);
+  assert.equal((await json(pending.request)).status,400);
+  const legacy={...pending.request,v:1};
+  assert.equal((await json(legacy)).status,400);
+  assert.equal((await json({...legacy,requester:issuer})).status,400);
+  assert.equal(attempts,0);
+  const signed=await signRequest(pending.request,rpAnchor,remote.directory.privateKey,clock.read());
+  const readinessBook=new ChallengeBook(),ack=await beginReadiness(reverse,advancePublisherFloor(null,reverse),
+    {issuer:peer,publicKey:remote.operationalPublic,key:remote.operational.privateKey},issuer,'active',rp,readinessBook,clock);
+  const challenge=await jose(DIRECTORY_CHALLENGE_PATH,signed);
+  assert.equal(challenge.status,200);
+  const directory=await verifyDirectoryReply(challenge.body,{anchor,pending,challenges:book,clock});
+  assert.deepEqual(Object.keys(directory.snapshot.peers),[peer]);
+  const floors=new MemoryFloors();await persistReceiverFloor(directory,floors,clock);
+  const response=await jose(READINESS_PATH,ack.requestToken);
+  assert.equal(response.status,200);
+  const proof=await verifyReadinessReply(response.body,{pending:ack,challenges:readinessBook,directory,floors,clock,expectedResponder:service});
+  requireFreshVerifiedReadinessProof(proof);assert.equal(proof.version,2);
+  assert.equal((await jose(DIRECTORY_CHALLENGE_PATH,signed)).status,400);
+  assert.equal((await jose(DIRECTORY_CHALLENGE_PATH,signed)).status,429);
+  assert.equal((await jose(DIRECTORY_CHALLENGE_PATH,'x'.repeat(MAX_SIGNED_CHALLENGE_BYTES+1))).status,413);
+  assert.equal((await json({...legacy,requester:'old-app'})).status,200);
+  assert.equal(attempts,1);
+});
+
+test('an invalid readiness signature does not drain the v1 challenge quota',async t=>{
+  const f=await runtimePair();t.after(f.close);
+  const app=await server({runtime:f.a.runtime,globalPerMinute:1,peerPerMinute:1});t.after(app.close);
+  const bad=await new CompactSign(Buffer.from(JSON.stringify({iss:f.b.issuer})))
+    .setProtectedHeader({alg:'ML-DSA-65',typ:'pq-key-readiness-request-v1+jwt',kid:f.b.keys.operationalPublic.kid})
+    .sign(f.a.keys.operational.privateKey);
+  assert.notEqual((await send(app.port,READINESS_PATH,{type:'application/jose',body:bad})).status,200);
+  const body=JSON.stringify(new ChallengeBook().issue(f.a.issuer,f.b.issuer,f.clock.read()).request);
+  assert.equal((await send(app.port,DIRECTORY_CHALLENGE_PATH,{body})).status,200);
+});
+
+// The fake port below exercises only rate accounting with synthetic claimed
+// identities. Real authorization and signatures are covered by the tests above.
+test('scoped accounting handles 1,024 distinct identities while bounding per-peer use and response count',async()=>{
+  let count=0;
+  const handler=createDirectoryHttpHandler({runtime:{issuer:'sso',hasPeer:()=>true,isManagedPeer:()=>true,
+    publicJwks:async()=>({keys:[]}),answerChallenge:async()=>{throw Error();},answerReadiness:async()=>{throw Error();},
+    answerScopedChallenge:async()=>{count++;return 'synthetic.signed.response';}},
+    now:()=>0,peerPerMinute:1,scopedPerMinute:1024});
+  async function call(issuer:string){
+    const body=Buffer.from('e30.'+Buffer.from(JSON.stringify({iss:issuer})).toString('base64url')+'.Zg');
+    const input=Object.assign(Readable.from([body]),{url:DIRECTORY_CHALLENGE_PATH,method:'POST',complete:true,
+      headers:{'content-type':'application/jose'}}) as unknown as IncomingMessage;
+    const output={statusCode:0,setHeader(){},end(){}};
+    assert(await handler(input,output as unknown as ServerResponse));
+    return output.statusCode;
+  }
+  for(let i=0;i<1024;i++)assert.equal(await call('pair-'+i),200);
+  assert.equal(await call('pair-0'),429);assert.equal(await call('pair-1024'),429);assert.equal(count,1024);
 });

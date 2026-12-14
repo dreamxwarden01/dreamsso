@@ -1,4 +1,9 @@
-# Enroll a relying party in an existing directory
+# Operator-managed directory membership
+
+For normal registration use [Admin → Clients](ADMIN_DIRECTORY.md). Its
+[scoped protocol](SCOPED_DIRECTORY.md) keeps new identities in individual
+records outside the original static roster. This document describes the
+separate offline procedure for the static roster.
 
 Use [PQ installation](PQ_INSTALL.md) for a new issuer and its Account console.
 Keep the original deployment's public trust records and private state. A new
@@ -96,7 +101,7 @@ generation and digest. Keep the trust file unchanged.
   the disabled OAuth registration can be deleted separately. This last step
   deletes its grants. Retired IDs and anchors cannot be used again.
 
-The directory currently holds at most eight identities including Account and
+The original static roster holds at most eight identities including Account and
 suspended or retired entries. Retired entries remain as rollback protection.
 Their origin may be reused with a new ID and a newly verified root. Preserve
 the original pins and v2 inventory, including historical entries. Do not

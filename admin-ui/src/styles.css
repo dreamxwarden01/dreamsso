@@ -322,3 +322,55 @@ textarea.input { min-height: 110px; resize: vertical; }
 .app-icon-notice-visible .content { padding-bottom: calc(var(--app-icon-notice-space, 180px) + 40px); }
 .app-icon-settings-link { display: inline-block; margin-top: 8px; color: var(--blue); font-size: 12px; font-weight: 500; text-decoration: none; }
 .app-icon-settings-link:hover { text-decoration: underline; }
+
+/* Signing directory, shared by new registrations and active clients. */
+.rp-client-form .rp-standard-paths { margin-top: 22px; }
+.rp-client-form .radio-line { flex-wrap: wrap; margin-bottom: 10px; row-gap: 10px; }
+.rp-root { border-top: 1px solid var(--bd); padding-top: 17px; margin-top: 2px; min-width: 0; overflow-wrap: anywhere; }
+.rp-root h2 { font-size: 15px; font-weight: 600; line-height: 1.45; margin: 0; }
+.rp-root .radio-line { margin-top: 16px; column-gap: 25px; }
+.rp-root .radio-line label { font-weight: 500; }
+.rp-root .radio-line input { margin: 0 2px 0 0; accent-color: var(--blue); width: 15px; height: 15px; }
+.rp-root-line, .rp-root-source { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.rp-root-source .rp-input-wrap { flex: 1; min-width: 0; }
+.rp-root-source .btn, .rp-root-line .addlink { flex-shrink: 0; }
+.rp-root-paste { display: grid; gap: 10px; }
+.rp-root-paste .btn { justify-self: end; }
+.rp-root textarea.input { min-width: 0; height: 133px; display: block; overflow-wrap: anywhere; }
+.rp-root-review { background: #f8fafc; border: 1px solid var(--bd); border-radius: 10px; padding: 14px 16px; margin-top: 14px; animation: rp-pin-reveal .18s ease-out; }
+.rp-root-review p { margin: 10px 0 0; font-size: 13px; }
+.rp-root-fingerprint { margin: 12px 0; }
+.rp-root-fingerprint code { font-size: 12px; line-height: 1.7; user-select: all; min-width: 0; }
+.rp-root .form-actions { margin-top: 12px; flex-wrap: wrap; }
+.rp-root .form-actions .hint { margin: 0; }
+.rp-client-form .rp-form-actions { flex-wrap: wrap; }
+.rp-client-form .rp-action-note { flex: 1 1 160px; }
+@media (max-width: 720px) {
+  .rp-client-form .input, .rp-client-form .input.mono { font-size: 16px; }
+  .rp-client-form .inline-row, .danger-zone > div { flex-wrap: wrap; }
+  .rp-client-form .inline-row .grow { flex-basis: 100%; }
+  .rp-client-form .rp-standard-paths { margin-top: 0; }
+  .rp-root-source { align-items: stretch; flex-direction: column; gap: 8px; }
+  .rp-root-source .btn { align-self: flex-end; }
+  .rp-root .radio-line { column-gap: 15px; }
+  .rp-root-review { padding: 12px; }
+  .rp-root-line { align-items: flex-start; }
+}
+
+/* Only the accepted fingerprint travels across the registration transition. */
+:root[data-pin] { view-transition-name: none; }
+:root[data-pin=out] .content-inner { view-transition-name: client-editor; }
+:root[data-pin=in] .content-inner { view-transition-name: pinned-client; }
+:root[data-pin] .carry-root .rp-root-fingerprint { view-transition-name: verified-root; }
+:root[data-pin]::view-transition { pointer-events: none; }
+::view-transition-old(client-editor) { animation: rp-editor-out 135ms ease-in both; mix-blend-mode: normal; }
+::view-transition-new(pinned-client) { animation: rp-profile-in 225ms cubic-bezier(.19,.73,.24,1) 80ms both; mix-blend-mode: normal; }
+::view-transition-group(verified-root) { animation-duration: 305ms; animation-timing-function: cubic-bezier(.22,.74,.23,1); }
+::view-transition-old(verified-root), ::view-transition-new(verified-root),
+::view-transition-group(client-editor), ::view-transition-group(pinned-client) { animation-duration: 305ms; }
+@keyframes rp-pin-reveal { from { opacity: 0; transform: translateY(-3px); } }
+@keyframes rp-editor-out { to { opacity: 0; transform: translateY(-5px); } }
+@keyframes rp-profile-in { from { opacity: 0; transform: translateY(9px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .rp-root-review, ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+}

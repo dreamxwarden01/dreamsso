@@ -2,15 +2,15 @@ import type { PqRuntime } from './pqc/runtime.js';
 import { requireFreshVerifiedReadinessProof } from './pqc/readiness.js';
 
 type Directory = Pick<PqRuntime,'peerIds'|'peerStatus'|'rotationStatus'|'performReadiness'|'assertPeerActivation'>;
-export async function directorySummary(runtime: Directory | null) {
+export async function directorySummary(runtime: Pick<PqRuntime,'peerStatuses'|'rotationStatus'> | null) {
   if (!runtime) return [];
   const rotation = await runtime.rotationStatus();
-  return Promise.all(runtime.peerIds().map(async id => {
-    const state = await runtime.peerStatus(id);
-    const progress = rotation?.peers.find(row => row.issuer === id);
+  const stages = new Map(rotation?.peers.map(row => [row.issuer,row]));
+  return (await runtime.peerStatuses()).map(state => {
+    const progress = stages.get(state.issuer);
     return { ...state, rotation: progress && rotation ? {phase:rotation.phase, staged:progress.staged,
       active:progress.active, switched:progress.switched} : null };
-  }));
+  });
 }
 
 /** Only operator-installed identities can use directory registration. Never

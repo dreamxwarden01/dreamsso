@@ -14,6 +14,9 @@ export default function IconDialog({ open, title, children, onClose, busy = fals
       if (!node.open) node.showModal();
       frame = requestAnimationFrame(() => setVisible(true));
     } else {
+      // Closed dialogs mount alongside the registration card. Only restore
+      // focus after a dialog that was actually opened.
+      if (!node.open) return;
       setVisible(false);
       const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
       timer = setTimeout(() => {

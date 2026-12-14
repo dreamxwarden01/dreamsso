@@ -5,7 +5,7 @@ import { ChallengeBook, validateChallenge } from './challenge.js';
 import { DIRECTORY_HARD_LIFETIME_MS, DIRECTORY_REFRESH_MS, validateClockReading } from './clock.js';
 import { PqcValidationError, requirePqc } from './errors.js';
 import { importPublicKey, publicKeyForRole } from './publicKey.js';
-import { DIRECTORY_CHALLENGE_TYPE, MAX_DIRECTORY_PAYLOAD_BYTES, MAX_DIRECTORY_TOKEN_BYTES,
+import { directoryChallengeType, MAX_DIRECTORY_KEYS, MAX_DIRECTORY_PAYLOAD_BYTES, MAX_DIRECTORY_TOKEN_BYTES,
   digest, directoryDigest, epochSeconds, members, servingInstance, validateAnchor, validateDirectorySnapshot } from './schema.js';
 import type { BootstrapChallenge, ClockGuard, DirectoryAnchor, DirectorySnapshot, PendingChallenge,
   ServingInstance, TrustFloor, VerifiedDirectory } from './types.js';
@@ -51,7 +51,7 @@ function wireKeys(snapshot: DirectorySnapshot) {
 /** The caller must durably publish this exact content floor before invoking the
  * codec, and serialize publisher state changes with this selection. No IO here. */
 export function assertPublisherFloor(snapshot: DirectorySnapshot, floor: TrustFloor): void {
-  requirePqc(floor && floor.version === 1 && floor.issuer === snapshot.issuer && floor.anchorEpoch === snapshot.anchorEpoch
+  requirePqc(floor && floor.version === snapshot.version && floor.issuer === snapshot.issuer && floor.anchorEpoch === snapshot.anchorEpoch
     && floor.revision === snapshot.revision && floor.contentDigest === directoryDigest(snapshot), 'publisher_floor_mismatch');
 }
 
@@ -59,20 +59,20 @@ export function assertPublisherFloor(snapshot: DirectorySnapshot, floor: TrustFl
 export async function signDirectoryReply(snapshotInput: DirectorySnapshot, challengeInput: BootstrapChallenge,
   signer: DirectorySigner, publisherFloor: TrustFloor, publisherTimeSeconds: number): Promise<string> {
   const snapshot = validateDirectorySnapshot(snapshotInput);
-  const challenge = validateChallenge(challengeInput);
+  const challenge = validateChallenge(challengeInput, snapshot.version);
   const publicKey = publicKeyForRole(signer.publicKey, 'directory');
   requirePqc(snapshot.issuer === signer.issuer && snapshot.anchorEpoch === signer.anchorEpoch
     && challenge.issuer === signer.issuer, 'directory_signer_binding');
   requirePqc(challenge.requester === snapshot.issuer || Object.hasOwn(snapshot.peers, challenge.requester), 'directory_requester_unknown');
   assertPublisherFloor(snapshot, publisherFloor);
-  const payload = { v: 1, iss: snapshot.issuer, aud: challenge.requester, nonce: challenge.nonce,
+  const payload = { v: snapshot.version, iss: snapshot.issuer, aud: challenge.requester, nonce: challenge.nonce,
     anchor_epoch: snapshot.anchorEpoch, revision: snapshot.revision, digest: directoryDigest(snapshot),
     time: epochSeconds(publisherTimeSeconds), serving: servingInstance(signer.serving),
     keys: wireKeys(snapshot), peers: snapshot.peers, revoked: snapshot.revokedKids };
   const bytes = Buffer.from(canonicalJson(payload, { maxBytes: MAX_DIRECTORY_PAYLOAD_BYTES }), 'utf8');
   try {
     const token = await new CompactSign(bytes).setProtectedHeader({ alg: 'ML-DSA-87', kid: publicKey.kid,
-      typ: DIRECTORY_CHALLENGE_TYPE }).sign(signer.key);
+      typ: directoryChallengeType(snapshot.version) }).sign(signer.key);
     tokenShape(token);
     return token;
   } catch (error) {
@@ -93,12 +93,13 @@ export interface DirectoryVerifyContext {
 export async function verifyDirectoryReply(token: string, context: DirectoryVerifyContext): Promise<VerifiedDirectory> {
   tokenShape(token);
   const anchor = validateAnchor(context.anchor);
+  const version = context.pending.request.v;
   context.challenges.assertPending(context.pending, context.clock.read());
   requirePqc(context.pending.request.issuer === anchor.issuer, 'directory_issuer_mismatch');
   let header: ReturnType<typeof decodeProtectedHeader>;
   try { header = decodeProtectedHeader(token); } catch { throw new PqcValidationError('directory_header_invalid'); }
   members(header, ['alg', 'kid', 'typ'], 'directory_header_invalid');
-  requirePqc(header.alg === 'ML-DSA-87' && header.typ === DIRECTORY_CHALLENGE_TYPE && header.kid === anchor.publicKey.kid,
+  requirePqc(header.alg === 'ML-DSA-87' && header.typ === directoryChallengeType(version) && header.kid === anchor.publicKey.kid,
     'directory_header_binding');
   let payloadBytes: Uint8Array;
   try {
@@ -116,15 +117,15 @@ export async function verifyDirectoryReply(token: string, context: DirectoryVeri
     throw new PqcValidationError('directory_payload_invalid');
   }
   members(payload, ['v', 'iss', 'aud', 'nonce', 'anchor_epoch', 'revision', 'digest', 'time', 'serving', 'keys', 'peers', 'revoked'], 'directory_payload_shape');
-  requirePqc(payload.v === 1 && payload.iss === anchor.issuer && payload.aud === context.pending.request.requester
+  requirePqc(payload.v === version && payload.iss === anchor.issuer && payload.aud === context.pending.request.requester
     && payload.nonce === context.pending.request.nonce && payload.anchor_epoch === anchor.epoch, 'directory_response_binding');
-  requirePqc(Array.isArray(payload.keys), 'directory_key_limit');
+  requirePqc(Array.isArray(payload.keys) && payload.keys.length <= MAX_DIRECTORY_KEYS, 'directory_key_limit');
   const keys = payload.keys.map(value => {
     members(value, ['kid', 'alg', 'pub', 'state', 'purposes'], 'directory_wire_key_shape');
     return { publicKey: { kty: 'AKP', use: 'sig', kid: value.kid, alg: value.alg, pub: value.pub },
       state: value.state, purposes: value.purposes };
   });
-  const snapshot = validateDirectorySnapshot({ version: 1, issuer: payload.iss, anchorEpoch: payload.anchor_epoch,
+  const snapshot = validateDirectorySnapshot({ version, issuer: payload.iss, anchorEpoch: payload.anchor_epoch,
     revision: payload.revision, keys, peers: payload.peers, revokedKids: payload.revoked });
   requirePqc(context.pending.request.requester === snapshot.issuer || Object.hasOwn(snapshot.peers, context.pending.request.requester), 'directory_requester_unknown');
   const contentDigest = directoryDigest(snapshot);

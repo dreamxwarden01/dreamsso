@@ -1,6 +1,8 @@
 import type { PqPublicJwk } from './publicKey.js';
 
 export type Counter = string;
+/** Directory wire profile, independent of the application backchannel version. */
+export type DirectoryVersion = 1 | 2;
 export type PeerMode = 'legacy' | 'both' | 'pq_only';
 export const SIGNATURE_PURPOSES = [
   'key-readiness', 'oidc-id-token', 'oidc-access-token', 'client-assertion',
@@ -20,7 +22,7 @@ export interface PeerPolicy { policy: PeerMode }
 
 /** Stable content authority. Revision covers keys, policies and tombstones. */
 export interface DirectorySnapshot {
-  version: 1;
+  version: DirectoryVersion;
   issuer: string;
   anchorEpoch: Counter;
   revision: Counter;
@@ -73,7 +75,7 @@ export interface VerifiedDirectory {
 /** Persist outside ordinary DB restore. Generation belongs to the storage CAS,
  * not to the signed content revision. Live cache leases are never persisted. */
 export interface TrustFloor {
-  version: 1;
+  version: DirectoryVersion;
   issuer: string;
   anchorEpoch: Counter;
   revision: Counter;
@@ -98,7 +100,7 @@ export interface TrustFloorStore {
 }
 
 export interface BootstrapChallenge {
-  v: 1;
+  v: DirectoryVersion;
   nonce: string;
   requester: string;
   issuer: string;
@@ -138,6 +140,8 @@ export interface SignaturePermission {
 /** ACK1 is for staged content; ACK2 names the active revision. No issuance
  * selector may replace the latter with a generic HTTP/JWKS success. */
 export interface ReadinessBinding {
+  /** Present only on scoped ACKs, preserving v1 persisted records byte-for-byte. */
+  profile?: 2;
   issuer: string;
   peer: string;
   kid: string;

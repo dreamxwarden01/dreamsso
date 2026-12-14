@@ -17,6 +17,7 @@ export interface RotationPublisher extends Pick<LocalPublisher, 'stage' | 'recor
   pruneRetired(input: MutationInput & { kid: string }): Promise<MutationResult>;
 }
 export interface RotationDriverOptions {
+  managedBarrier?:(kid:string,phase:'staged'|'active'|'retire')=>Promise<void>;
   publisher: RotationPublisher;
   prepared: PreparedRotationPort;
   performReadiness(peer: string, phase: 'staged' | 'active', options?: { freshDirectory?: boolean }): Promise<ReadinessProofRecord>;
@@ -223,8 +224,13 @@ export class RotationDriver {
       const proof = await this.#options.performReadiness(intent.peer!, intent.kind === 'ack-staged' ? 'staged' : 'active');
       this.#open();
       await publisher.recordVerifiedAck({ ...input, proof });
-    } else if (intent.kind === 'activate') await publisher.activate({ ...input, rotationId: metadata.operationId });
+    } else if (intent.kind === 'activate') {
+      await this.#options.managedBarrier?.(metadata.publicKey!.kid,'staged');
+      this.#open();await publisher.activate({ ...input, rotationId: metadata.operationId });
+    }
     else if (intent.kind === 'switch') {
+      await this.#options.managedBarrier?.(metadata.publicKey!.kid,'active');
+      this.#open();
       // A previously recorded ACK2 can outlive a peer restart. Obtain a new
       // signed proof immediately before the one atomic proof+pointer CAS.
       const activeProof = await this.#options.performReadiness(intent.peer!, 'active', { freshDirectory: true });
@@ -234,7 +240,10 @@ export class RotationDriver {
     }
     else {
       await this.#options.confirmBusinessTime?.(); this.#open();
-      if (intent.kind === 'retire') await publisher.retire({ ...input, kid: intent.kid! });
+      if (intent.kind === 'retire') {
+        await this.#options.managedBarrier?.(intent.kid!,'retire');
+        this.#open();await publisher.retire({ ...input, kid: intent.kid! });
+      }
       else await publisher.pruneRetired({ ...input, kid: intent.kid! });
     }
   }

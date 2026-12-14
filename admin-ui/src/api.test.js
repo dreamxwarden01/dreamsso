@@ -224,3 +224,76 @@ test('uncertain removal retries keep one intent; Cancel then Refresh then a new 
   assert.equal((await removeClientIcon('app',next)).icon_asset,null);
   assert.deepEqual(calls,[intent,next]); assert.equal(applied.size,2);
 });
+
+test('directory review and refresh use same-origin CSRF and reject substituted identities', async t => {
+  const {reviewClientDirectory,refreshClientDirectory} = await import('./api.js');
+  const calls=[];
+  const peer={issuer:'sample',origin:'https://app.invalid',anchorEpoch:'1',state:'active',managed:true,
+    fingerprint:'f'.repeat(64),ready:true};
+  let current=peer;
+  fixture(t, async (path,opts) => {
+    if (path.endsWith('/me')) return json({csrf:'fixture',sub:'sample-user'});
+    calls.push([path,opts]);
+    if (path.endsWith('/review')) return json({...current,ticket:'z'.repeat(43),expires_in:120});
+    return json({peer:current});
+  });
+  await getMe();
+  const input={client_id:'sample',hostname:'app.invalid',directory:{mode:'uri',jwks_uri:'https://app.invalid/root'}};
+  assert.equal((await reviewClientDirectory(input)).issuer, 'sample');
+  assert.equal((await refreshClientDirectory('sample')).fingerprint,peer.fingerprint);
+  assert.deepEqual(calls.map(([p])=>p),['/admin/api/clients/directory/review','/admin/api/clients/sample/directory/refresh']);
+  for (const [,opts] of calls) {
+    assert.equal(opts.method,'POST');
+    assert.equal(opts.credentials,'same-origin');
+    assert.equal(opts.headers['x-csrf-token'],'fixture');
+  }
+  current={...peer,issuer:'different'};
+  await assert.rejects(reviewClientDirectory(input),{code:'invalid_response'});
+  await assert.rejects(refreshClientDirectory('sample'),{code:'invalid_response'});
+});
+
+test('accept a confirmed pending identity separately from OAuth registration, never reuse a delete for a registered client',async t=>{
+  const {deletePendingDirectory} = await import('./api.js');
+  const peer={issuer:'sample',origin:'https://app.invalid',anchorEpoch:'1',state:'active',managed:true,
+    fingerprint:'f'.repeat(64),ready:false};
+  let current=peer,deleted=false;
+  fixture(t, async(path,opts)=>{
+    if(opts.method==='DELETE'){
+      assert.equal(path,'/admin/api/clients/sample');
+      assert.deepEqual(JSON.parse(opts.body),{pending:true}); deleted=true;
+      return new Response(null,{status:204});
+    }
+    return json({pending:true,peer:current},202);
+  });
+  assert.equal((await createClient({client_id:'sample'})).pending,true);
+  current={...peer,managed:false};
+  await assert.rejects(createClient({client_id:'sample'}),{code:'invalid_response'});
+  await deletePendingDirectory('sample');
+  assert.equal(deleted,true);
+});
+
+test('discarded directory reviews cannot redirect a newer form into verification', async t=>{
+  const { reviewClientDirectory } = await import('./api.js');
+  let relevant=true, send;
+  fixture(t, () => new Promise(resolve => {send=resolve;}));
+  const request = reviewClientDirectory({client_id:'sample'}, () => relevant);
+  relevant=false;
+  send(json({error:'step_up_required'},403));
+  await assert.rejects(request,{code:'obsolete_review'});
+  assert.equal(location.reload.mock.callCount(),0);
+  assert.equal(location.href,'');
+});
+
+test('a pinned registration, refresh and enable can outlive the ordinary registration deadline',async t=>{
+  const {refreshClientDirectory,enableClient} = await import('./api.js');
+  const requests=[];
+  fixture(t,(_url,opts)=>new Promise(()=>requests.push(opts.signal)));
+  t.mock.timers.enable({apis:['setTimeout']});
+  const checks=[createClient({client_id:'sample'},{pinned:true}),createClient({directory:{}}),
+    refreshClientDirectory('sample'),enableClient('sample')].map(operation=>assert.rejects(operation,{code:'request_timeout'}));
+  t.mock.timers.tick(44_999);
+  assert.equal(requests.length,4);
+  assert.ok(requests.every(signal=>!signal.aborted));
+  t.mock.timers.tick(1);await Promise.all(checks);
+  assert.ok(requests.every(signal=>signal.aborted));
+});
