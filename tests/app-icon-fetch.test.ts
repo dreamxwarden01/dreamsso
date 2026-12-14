@@ -78,3 +78,10 @@ test('automatic all404 discovery reports no_icon_found while preserving challeng
  await assert.rejects(fixture(html,response('',503,{}),missing)('https://app.example.com/',false),e=>e instanceof AppIconError&&e.code==='http_error'&&e.http_status===503);
  const custom=createIconFetcher({lookup:async()=>answer,request:async url=>response(url.href,404,{}),normalize});await assert.rejects(custom('https://app.example.com/custom.png',true),e=>e instanceof AppIconError&&e.code==='http_not_found');
 });
+
+test('a same-host private DNS homepage is a valid link without expanding icon access',()=>{
+ const fields=normalizeAppDisplay('board.local',{launch_uri:'https://board.local/path',app_icon_url:'https://board.local/icon'});
+ assert.equal(fields.launch_uri,'https://board.local/path');
+ assert.ok(fields.errors.app_icon_url);
+ assert.throws(()=>publicHttpsUrl(fields.launch_uri));
+});

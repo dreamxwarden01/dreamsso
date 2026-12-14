@@ -139,6 +139,7 @@ export interface RuntimePublisher extends Partial<Pick<LocalPublisher,'scopedVie
 }
 export interface RuntimePorts {
   links?:ScopedLinks;
+  authorizeManagedBusiness?:(issuer:string,origin:string)=>Promise<void>;
   serviceProfile: ServiceProfile;
   config: RuntimeTrustConfig;
   origin: string;
@@ -295,53 +296,37 @@ export class PqRuntime {
       if(local.snapshot.peers[pin.issuer]?.policy==='pq_only')await links.upgrade(pin.issuer);
     }finally{this.#upgrading=false;}
   }
-  async reviewPeer(pin:PeerPin){
-    this.open();
-    const links=this.#ports.links;
-    requirePqc(links?.managed&&!this.peerIds().includes(pin.issuer),'managed_reserved_identity');
-    const {ready}=await links.review(pin);
-    return {ready};
-  }
   async enrollPeer(pin:PeerPin,actor:string,assertCurrent:()=>Promise<void>){
     this.open();
-    const links=this.#ports.links;
-    requirePqc(links?.managed,'managed_unavailable');
-    const observed=await links.review(pin);
-    this.open();
-    await links.managed.approve(pin,actor,observed.floor,assertCurrent);
-    if(!observed.ready)return {ready:false};
-    try{return await this.refreshPeer(pin.issuer,assertCurrent);}
-    catch(error){
-      if(this.operatorRequired())throw error;
-      await assertCurrent();
-      // Admission is durable. No issuance pointer is installed by approval.
-      return {ready:false};
-    }
+    const registry=this.#ports.links?.managed;
+    requirePqc(registry,'managed_unavailable');
+    await registry.approve(pin,actor,assertCurrent);
   }
   async suspendPeer(id:string,by:string){
     this.open();
     const registry=this.#ports.links?.managed;
     requirePqc(registry,'managed_unavailable');
-    await this.#manage(()=>registry.hold(id,by));
+    // SQL has committed. Queue this suspension behind any in-flight record()
+    // in the registry, even while a separate rotation owns #manage.
+    await registry.hold(id,by);
   }
   async holdPeer(id:string){
     this.open();
     const registry=this.#ports.links?.managed;
     requirePqc(registry,'managed_unavailable');
-    await this.#manage(()=>registry.hold(id,null));
+    await registry.hold(id,null);
   }
-  async resumePeer(id:string,by:string,assertCurrent:()=>Promise<void>){
-    requirePqc(typeof by==='string'&&by.length>0,'managed_actor_required');
-    return this.#refresh(id,assertCurrent,true);
+  async resumePeer(id:string,assertCurrent:()=>Promise<void>){
+    this.open();
+    const registry=this.#ports.links?.managed;
+    requirePqc(registry,'managed_unavailable');
+    await this.#manage(()=>registry.resume(id,assertCurrent));
   }
   async refreshPeer(id:string,assertCurrent:()=>Promise<void>){
-    return this.#refresh(id,assertCurrent,false);
-  }
-  async #refresh(id:string,assertCurrent:()=>Promise<void>,resume:boolean){
     this.open();
     const registry=this.#ports.links?.managed;
     requirePqc(registry&&registry.has(id),'managed_unknown_peer');
-    requirePqc(resume||!registry.active(id).value.suspendedBy,'managed_suspended');
+    requirePqc(!registry.active(id).value.suspendedBy,'managed_suspended');
     const rotation=await this.rotationStatus();
     requirePqc(!rotation||rotation.phase==='complete','rotation_busy');
     const proof=await this.performReadiness(id,'active',{freshDirectory:true});
@@ -356,7 +341,7 @@ export class PqRuntime {
         requirePqc(!current||current.phase==='complete','rotation_busy');
         const actual=await this.#ports.publisher.readPublic();
         requirePqc(directoryDigest(actual)===directoryDigest(view),'managed_issuance_invalid');
-        await registry.record(id,proof,resume?'resume':'enroll',()=>this.#currentProof(proof),assertCurrent);
+        await registry.record(id,proof,'enroll',()=>this.#currentProof(proof),assertCurrent);
       });
     }
     return {ready:(await this.peerStatus(id)).ready};
@@ -380,6 +365,27 @@ export class PqRuntime {
     const now=this.#ports.clock.read(),age=now.monotonicMs-proof.verifiedMonotonicMs;
     requirePqc(now.bootId===proof.verifiedBootId && age>=0 && age<=30_000 &&
       proof.requester.build===this.serving.build&&proof.requester.instance===this.serving.instance,'managed_proof_stale');
+  }
+  // First business use, never registration or a background timer. Readiness
+  // traffic itself must bypass this path so the two peers can bootstrap.
+  readonly #activating=new Map<string,Promise<void>>();
+  async #ensureBusiness(id:string) {
+    if(!this.isManagedPeer(id))return;
+    const row=this.#ports.links!.managed!.active(id).value;
+    if(row.signingKid!==null)return;
+    const authorize=this.#ports.authorizeManagedBusiness;
+    requirePqc(!row.suspendedBy&&authorize,'managed_not_ready');
+    let task=this.#activating.get(id);
+    if(!task){
+      const check=()=>authorize(id,row.pin.origin);
+      task=(async()=>{
+        await check();
+        await this.refreshPeer(id,check);
+      })().finally(()=>this.#activating.delete(id));
+      this.#activating.set(id,task);
+    }
+    await task;
+    this.#requireBusiness(id);
   }
   #requireBusiness(issuer:string) {
     if(this.isManagedPeer(issuer))
@@ -539,7 +545,10 @@ export class PqRuntime {
     this.open(); principal(peer);
     requirePqc(memberState(this.#membership,peer) === 'active','runtime_peer_inactive');
     await this.#ports.publisher.readPublic();
-    if (purpose !== 'key-readiness') await this.#ownClient.getBusinessDirectory(this.issuer);
+    if (purpose !== 'key-readiness') {
+      await this.#ownClient.getBusinessDirectory(this.issuer);
+      await this.#ensureBusiness(peer);
+    }
     if(this.isManagedPeer(peer)){
       const registry=this.#ports.links!.managed!;
       requirePqc(this.#ports.publisher.scopedSigner,'managed_unavailable');
@@ -557,6 +566,7 @@ export class PqRuntime {
   private async pair(issuer: string, peer: string, readiness = false) {
     if (issuer === this.issuer) await this.#ports.publisher.readPublic();
     requirePqc(memberState(this.#membership,peer) === 'active','runtime_peer_inactive');
+    if(!readiness)await this.#ensureBusiness(issuer===this.issuer?peer:issuer);
     if(issuer===this.issuer&&this.isManagedPeer(peer))return this.#localView(peer);
     if(!readiness)this.#requireBusiness(issuer);
     const client = this.client(issuer);
@@ -830,6 +840,7 @@ export function runtimeStatePaths(directory: string, issuer: string) {
 
 export interface OpenPqRuntimeOptions {
   registration?: ScopedTransport;
+  authorizeManagedBusiness?:NonNullable<RuntimePorts['authorizeManagedBusiness']>;
   /** Trusted startup option; ordinary launchers use the required deployment env. */
   hostTimeReadyFile?: string;
   serviceProfile: ServiceProfile;
@@ -901,6 +912,7 @@ export async function openPqRuntime(options: OpenPqRuntimeOptions): Promise<PqRu
       performReadiness: (peer, phase, options) => runtime.performReadiness(peer, phase, options), confirmBusinessTime: () => runtime.ensureBusinessTime() });
     runtime = new PqRuntime({ serviceProfile: options.serviceProfile, config, origin: options.origin, serving, publisher, publisherFloor, floors, clock, rotation,
       transport: options.transport, channelForPurpose: options.channelForPurpose,
+      ...(options.authorizeManagedBusiness?{authorizeManagedBusiness:options.authorizeManagedBusiness}:{}),
       confirmClock, links, dispose: () => { if (sealing.mode === 'aes-256-gcm') sealing.key.fill(0); } });
     await runtime.initializeLocal(); return runtime;
   } catch (error) { if (sealing.mode === 'aes-256-gcm') sealing.key.fill(0); throw error; }

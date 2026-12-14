@@ -335,7 +335,6 @@ textarea.input { min-height: 110px; resize: vertical; }
 .rp-root-source .rp-input-wrap { flex: 1; min-width: 0; }
 .rp-root-source .btn, .rp-root-line .addlink { flex-shrink: 0; }
 .rp-root-paste { display: grid; gap: 10px; }
-.rp-root-paste .btn { justify-self: end; }
 .rp-root textarea.input { min-width: 0; height: 133px; display: block; overflow-wrap: anywhere; }
 .rp-root-review { background: #f8fafc; border: 1px solid var(--bd); border-radius: 10px; padding: 14px 16px; margin-top: 14px; animation: rp-pin-reveal .18s ease-out; }
 .rp-root-review p { margin: 10px 0 0; font-size: 13px; }

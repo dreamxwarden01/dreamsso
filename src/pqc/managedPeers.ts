@@ -127,7 +127,7 @@ export class ManagedPeers {
     this.#tail=task.then(()=>{},()=>{});
     return task;
   }
-  async approve(input:PeerPin,approvedBy:string,observed:TrustFloor,assertCurrent:()=>Promise<void>){
+  async approve(input:PeerPin,approvedBy:string,assertCurrent:()=>Promise<void>){
     const pin=validatePin(input);
     return this.#serial(async()=>{
       this.scan();
@@ -138,8 +138,7 @@ export class ManagedPeers {
       }
       this.#unique(pin);
       await assertCurrent();
-      requirePqc(observed.revision!=='0','managed_floor_missing');
-      return this.#store({pin,actor:actor(approvedBy),createdAt:Date.now(),suspendedBy:null,retiredBy:null,retiredAt:null,floor:observed,
+      return this.#store({pin,actor:actor(approvedBy),createdAt:Date.now(),suspendedBy:null,retiredBy:null,retiredAt:null,floor:initialFloor(pin,this.#identity.issuer),
         signingKid:null,acceptance:null,staged:null},null);
     });
   }
@@ -153,11 +152,11 @@ export class ManagedPeers {
       await this.#store({...record.value,floor:next},record);return true;
     });
   }
-  async record(id:string,proof:ReadinessProofRecord,change:'enroll'|'resume'|'staged'|'active',check:()=>void,authorize?:()=>Promise<void>){
+  async record(id:string,proof:ReadinessProofRecord,change:'enroll'|'staged'|'active',check:()=>void,authorize?:()=>Promise<void>){
     return this.#serial(async()=>{
       if(authorize)await authorize();
       const old=this.active(id),row=old.value,b=proof.binding;
-      requirePqc(!row.suspendedBy||change==='resume','managed_suspended');
+      requirePqc(!row.suspendedBy,'managed_suspended');
       requireFreshVerifiedReadinessProof(proof);check();
       requirePqc(proof.version===2&&b.issuer===this.#identity.issuer&&b.peer===id&&
         b.phase===(change==='staged'?'staged':'active')&&proof.responderAnchorEpoch===row.pin.anchor.epoch&&
@@ -179,6 +178,15 @@ export class ManagedPeers {
       const previous=this.active(id);
       if(previous.value.signingKid===null&&(by===null||previous.value.suspendedBy))return;
       await this.#store({...previous.value,suspendedBy:by===null?null:actor(by),signingKid:null,staged:null},previous);
+    });
+  }
+  async resume(id:string,assertCurrent:()=>Promise<void>){
+    return this.#serial(async()=>{
+      const previous=this.active(id);
+      await assertCurrent();
+      // Restoring registration never restores an old issuance decision.
+      if(previous.value.suspendedBy||previous.value.signingKid)
+        await this.#store({...previous.value,suspendedBy:null,signingKid:null,staged:null},previous);
     });
   }
   async retire(id:string,by:string){

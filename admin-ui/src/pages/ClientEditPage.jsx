@@ -1,7 +1,7 @@
 import ClientDirectory, { DirectoryReview, KeyMode } from './ClientDirectory.jsx';
 import { currentApproval, hasPrivateMaterial, pendingPeers, PRIVATE_MATERIAL } from '../directoryRoot.js';
 import { showPinned } from '../pinTransition.js';
-import { directoryActions, directorySelection } from '../clientDirectory.js';
+import { awaitingContact, directoryActions, directorySelection } from '../clientDirectory.js';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useOutletContext, useSearchParams } from 'react-router-dom';
 import {
@@ -309,7 +309,7 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
   const set = (patch) => {
     const changed = changedClientFields(f, patch);
     if (Object.keys(changed).length === 0) return;
-    setReview(null);
+    if (Object.hasOwn(changed, 'client_id') || Object.hasOwn(changed, 'hostname')) setReview(null);
     stopRecoveredObservation();
     setDraftSettled(false);
     const next = { ...f, ...changed };
@@ -463,7 +463,7 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
     const fields = normalizeClientErrors(errors);
     setServerErrs(fields); setOutcomeErrors(fields);
     setOutcomeOpen(!!errors);
-    setTechnical(''); setSaveErr(errors ? 'Review the marked fields before verifying the root.' : null);
+    setTechnical(''); setSaveErr(errors ? 'Review the marked fields before fetching the root.' : null);
     setAlertMessage(errors ? 'Review the marked fields.' : '');
   };
   const save = async () => {
@@ -488,14 +488,14 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
     try {
       if (isNew) {
         const body = { client_id: f.client_id, ...buildBody() };
-        if (signing.enroll) body.directory = {...approval.directory, ticket:approval.ticket};
+        if (signing.enroll) body.directory = approval.directory;
         else if (signing.legacy) {
           if (body.jwks_uri === undefined) body.jwks_uri = null;
           if (body.jwks === undefined) body.jwks = null;
         }
         const created = await createClient(body, { pinned: signing.managed });
-        // An acknowledged pin may still need both directions to activate.
-        // Retain non-key fields until the OAuth registration actually commits.
+        // Older servers may return a pin without an OAuth registration.
+        // Keep the non-key fields available to finish that registration.
         settleMutation(operation, !created.pending);
         if (!mounted.current) return;
         if (created.pending) {
@@ -552,7 +552,8 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
     } catch (e) {
       settleMutation(operation, false, Boolean(e.uncertain));
       if (!mounted.current) return;
-      if (signing.enroll && !e.uncertain) setReview(null);
+      if (signing.enroll && approval.directory.mode === 'uri' &&
+          ['directory_review_expired','directory_root_changed','directory_client_changed'].includes(e.code)) setReview(null);
       if (['unauthenticated', 'step_up_required'].includes(e.code || e.message)) { feedback.reset(); return; }
       setSaveUncertain(Boolean(draftState.current?.uncertain));
       setTechnical(feedbackTechnical(e));
@@ -688,7 +689,9 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
         {isNew ? 'Register client' : row?.name}{' '}
         {!isNew && row?.is_system && <span className="pill pill-mut">System</span>}{' '}
         {!isNew &&
-          (row?.disabled_at ? <span className="pill pill-warn">Disabled</span> : <span className="pill pill-ok">Active</span>)}
+          (row?.disabled_at ? <span className="pill pill-warn">Disabled</span>
+            : awaitingContact(signing.peer) ? <span className="pill pill-warn">Awaiting first contact</span>
+            : <span className="pill pill-ok">Active</span>)}
       </h1>
       <p className="sub">{isNew ? 'Register an application to sign in through DreamSSO.' : 'OIDC client registration.'}</p>
 
@@ -932,13 +935,13 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
             </div>
           </div>
 
-          {signing.enroll && <DirectoryReview key={JSON.stringify([sourceRevision, f.client_id, f.hostname])}
-            form={f} buildBody={buildBody} approval={approval} setApproval={setReview}
-            disabled={formLocked || hasErrors || formMissing.length > 0 || !!draftOmitted.length || draftSettled}
+          {signing.enroll && <DirectoryReview key={sourceRevision}
+            form={f} approval={approval} setApproval={setReview}
+            disabled={formLocked || !!errs.client_id || !!errs.hostname || draftSettled}
             onFields={reviewFields} onDirty={setSourceDirty} />}
         </fieldset>
           <div className="form-actions rp-form-actions">
-            <SaveButton state={feedback.state} label={signing.enroll ? 'Register & pin root' : pending && !signing.ready ? 'Check & register' : isNew ? 'Register client' : 'Save changes'}
+            <SaveButton state={feedback.state} label={signing.enroll ? 'Register & pin root' : pending ? 'Finish registration' : isNew ? 'Register client' : 'Save changes'}
               disabled={!canSave} onClick={save} describedBy={'rp-action-note' + (showOutcome ? ' rp-outcome-title' : '')} />
             <span className="rp-action-note" id="rp-action-note">
               {draftSettled ? 'Previous action confirmed. Check the registration before editing.' : draftOmitted.length > 0 ? 'Re-enter the omitted fields or discard this draft.' : missing.length > 0 ? `Required: ${missing.join(', ')}.`
@@ -1059,7 +1062,7 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
       )}
       {modal === 'enable' && (
         <Modal title={`Enable ${row?.name}?`} onClose={() => setModal(null)}>
-          <p className="modal-msg">{signing.dynamic ? 'DreamSSO will verify the pinned directory and signing keys before restoring access.' : 'Sign-ins to this application resume immediately.'}</p>
+          <p className="modal-msg">{signing.dynamic ? 'The directory root stays pinned. DreamSSO checks the signing keys when the app connects.' : 'Sign-ins to this application resume immediately.'}</p>
           <div className="modal-actions">
             <button className="btn btn-primary" onClick={() => lifecycle('enable')} disabled={busy || feedback.state !== 'idle'}>
               {busy ? 'Enabling…' : 'Enable'}

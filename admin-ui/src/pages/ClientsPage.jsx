@@ -1,5 +1,5 @@
 import { pendingPeers } from '../directoryRoot.js';
-import { signingLabel } from '../clientDirectory.js';
+import { awaitingContact, signingLabel } from '../clientDirectory.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
 import { apiErrorMessage, listClients } from '../api.js';
@@ -93,6 +93,8 @@ export default function ClientsPage() {
                 {c.is_system && <span className="pill pill-mut">System</span>}
                 {c.disabled_at ? (
                   <span className="pill pill-warn">Disabled</span>
+                ) : awaitingContact(c.peer) ? (
+                  <span className="pill pill-warn">Awaiting first contact</span>
                 ) : (
                   <span className="pill pill-ok">Active</span>
                 )}

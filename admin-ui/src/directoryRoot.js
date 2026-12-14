@@ -57,12 +57,31 @@ export function rootSource(mode, text, clientId, hostname) {
   return {mode, jwks_uri: origin + path};
 }
 
+// Match bootstrapFingerprint() and publicKeyThumbprint() on the server. Only
+// public, fixed-shape objects are serialized here, with keys in canonical order.
+async function sha256(text) {
+  const bytes = new TextEncoder().encode(text);
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+export async function pastedRoot(text, clientId, hostname) {
+  const directory = rootSource('paste', text, clientId, hostname);
+  const key = directory.jwks.keys?.[0] ?? directory.jwks;
+  const {alg, kty, pub} = key;
+  const digest = await sha256(JSON.stringify({alg, kty, pub}));
+  const kid = btoa(String.fromCharCode(...digest)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  if (key.kid && key.kid !== kid) throw new Error('The key ID does not match the public key.');
+  const anchor = {algorithm:alg, anchorEpoch:'1', issuer:clientId, jwkThumbprint:kid, role:'directory'};
+  const bytes = await sha256('owned-pq-directory-bootstrap/v1\0' + JSON.stringify(anchor));
+  const fingerprint = Array.from(bytes, byte => byte.toString(16).padStart(2,'0')).join('');
+  return { clientId, hostname, directory, fingerprint };
+}
+
 export function validReview(review, input) {
   return !!review && review.issuer === input.client_id && review.origin === 'https://' + input.hostname &&
-    review.anchorEpoch === '1' && typeof review.ready === 'boolean' &&
+    review.anchorEpoch === '1' &&
     typeof review.ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(review.ticket) &&
-    typeof review.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(review.fingerprint) &&
-    Number.isSafeInteger(review.expires_in) && review.expires_in > 0 && review.expires_in <= 600;
+    typeof review.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(review.fingerprint);
 }
 
 export function validDirectoryPeer(peer, id) {
@@ -77,8 +96,8 @@ export function validDirectoryPeer(peer, id) {
   } catch { return false; }
 }
 
-export function currentApproval(review, form, now = Date.now()) {
-  return review && review.form === form && review.deadline > now ? review : null;
+export function currentApproval(review, form) {
+  return review && review.clientId === form?.client_id && review.hostname === form?.hostname ? review : null;
 }
 
 export function pendingPeers(clients, directory) {

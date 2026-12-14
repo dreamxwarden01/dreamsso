@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPair, jwtVerify, SignJWT } from 'jose';
 import { runtimePair } from './runtime-fixtures.js';
 import { requireVerifiedReadinessProof, requireFreshVerifiedReadinessProof } from '../../src/pqc/readiness.js';
-import { runtimeStatePaths } from '../../src/pqc/runtime.js';
+import { runtimeStatePaths, PqRuntime, type RuntimePorts } from '../../src/pqc/runtime.js';
 import { material } from './fixtures.js';
 
 async function token(fixture: Awaited<ReturnType<typeof runtimePair>>, key = fixture.a.keys.operational.privateKey,
@@ -243,4 +243,26 @@ test('registration requires a fresh reply from an active, fully capable PQ-only 
     if (scenario === 'active') await result;
     else await assert.rejects(result);
   }
+});
+
+
+test('committed suspension and failed-registration holds survive a concurrent management operation',async t=>{
+  const holds:Array<[string,string|null]>=[];
+  const {promise:blocked,resolve:release}=Promise.withResolvers<void>();
+  class BusyRuntime extends PqRuntime {
+    constructor(ports:RuntimePorts){
+      super({...ports,links:{managed:{
+        resume:async()=>blocked,
+        hold:async(id:string,actor:string|null)=>{holds.push([id,actor]);}
+      },close:async()=>{}} as unknown as RuntimePorts['links']});
+    }
+  }
+  const f=await runtimePair(BusyRuntime);
+  t.after(f.close);
+  const active=f.a.runtime.resumePeer('other',async()=>{});
+  try {
+    await f.a.runtime.suspendPeer('board','admin');
+    await f.a.runtime.holdPeer('orphan');
+    assert.deepEqual(holds,[['board','admin'],['orphan',null]]);
+  }finally{release();await active;}
 });

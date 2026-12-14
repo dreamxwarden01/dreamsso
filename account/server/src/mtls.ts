@@ -14,38 +14,23 @@ import 'reflect-metadata'; // @peculiar/x509's CJS build needs the polyfill load
 import * as x509 from '@peculiar/x509';
 import fs from 'node:fs';
 import path from 'node:path';
+import { readMtlsState, selectMtlsIdentity, type MtlsState } from './mtlsIdentity.js';
 import { webcrypto, X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
 
 x509.cryptoProvider.set(webcrypto as unknown as Crypto);
 
-const STATE_FILE = process.env.MTLS_STATE_FILE || path.resolve(process.cwd(), '.mtls.json');
+const STATE_FILE = process.env.MTLS_STATE_FILE ?? path.resolve(process.cwd(), '.mtls.json');
 
 const EC_ALG = { name: 'ECDSA', namedCurve: 'P-384', hash: 'SHA-384' };
 
-interface MtlsState {
-  cn?: string;
-  cert?: string; // PEM chain, normalized LEAF-FIRST
-  key?: string; // PEM PKCS#8 private key (plaintext — no KEK on the BFF)
-  pendingKey?: string; // written at CSR time, promoted when the cert lands
-  pendingCn?: string;
-  enforce?: boolean;
-}
-
-// Cached in memory: outboundIdentity() runs on every S2S call, so we never hit the
-// disk per request. Writes update both.
+// Every local change replaces the cache only after the write succeeds.
 let cache: MtlsState | null = null;
 function read(): MtlsState {
-  if (cache) return cache;
-  try {
-    cache = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as MtlsState;
-  } catch {
-    cache = {};
-  }
-  return cache;
+  return cache ??= readMtlsState(STATE_FILE);
 }
 function write(s: MtlsState): void {
-  cache = s;
   fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2) + '\n', { mode: 0o600 });
+  cache = s;
 }
 
 const randomCn = () =>
@@ -125,10 +110,16 @@ function validateCertAgainstKey(
 
 export function getStatus() {
   const s = read();
-  const pending = !!s.pendingKey;
-  if (!s.cert) return { state: 'not_configured' as const, enforce: false, pending };
-  const info = certInfo(s.cert);
-  return { state: 'configured' as const, enforce: !!s.enforce && !info.expired, pending, ...info };
+  const pending = !!s.pendingKey, enforce = s.enforce === true;
+  if (s.cert) {
+    try {
+      const info=certInfo(s.cert);
+      if(!info.expired)selectMtlsIdentity({...s,enforce:true});
+      return {state:'configured' as const,enforce,pending,...info};
+    }
+    catch { /* A broken certificate must not hide the enforcement setting. */ }
+  }
+  return { state: 'not_configured' as const, enforce, pending };
 }
 
 // Step 1: generate an ECC key (kept) + CSR (shown). Auto-names the CN if blank.
@@ -160,8 +151,8 @@ export function installCert(certPemIn: string) {
   }
   // Auto-enable enforcement on EVERY valid install — setup or renew (a
   // cryptographically valid cert should be immediately active). validateCertAgainstKey
-  // already proved key-match + not-expired; getStatus/outboundIdentity still mask it
-  // off if the cert later expires.
+  // already proved key-match + not-expired. Later expiry stops outbound calls
+  // until the identity is renewed or enforcement is explicitly turned off.
   write(next);
   return { ok: true as const, ...info };
 }
@@ -169,8 +160,11 @@ export function installCert(certPemIn: string) {
 export function setEnforce(enabled: boolean) {
   const s = read();
   if (enabled) {
-    if (!s.cert) return { ok: false as const, reason: 'not_configured' };
-    if (certInfo(s.cert).expired) return { ok: false as const, reason: 'expired' };
+    if (!s.cert || !s.key) return { ok: false as const, reason: 'not_configured' };
+    try {
+      if (certInfo(s.cert).expired) return { ok: false as const, reason: 'expired' };
+      selectMtlsIdentity({...s, enforce:true});
+    } catch { return { ok: false as const, reason: 'invalid_identity' }; }
   }
   write({ ...s, enforce: enabled });
   return { ok: true as const };
@@ -181,11 +175,7 @@ export function reset() {
   return { ok: true as const };
 }
 
-// Material for the outbound S2S dispatcher (s2sFetch): null unless enforcement is on
-// and a live cert + key are present.
+// Only disabled or unconfigured clients may use HTTPS without a client cert.
 export function outboundIdentity(): { cert: string; key: string } | null {
-  const s = read();
-  if (!s.enforce || !s.cert || !s.key) return null;
-  if (certInfo(s.cert).expired) return null;
-  return { cert: s.cert, key: s.key };
+  return selectMtlsIdentity(read());
 }

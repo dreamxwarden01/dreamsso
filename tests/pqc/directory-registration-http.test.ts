@@ -41,7 +41,6 @@ async function fixture(){
   const runtime={
     peerIds(){return state.peer?[id]:[];},hasPeer(){return !!state.peer&&state.peer.state!=='removed';},
     peerOrigin(){return origin;},isManagedPeer(){return !!state.peer;},
-    async reviewPeer(){state.reads++;if(state.invalidateAfterProof)state.authorized=false;return {ready:state.ready};},
     async enrollPeer(pin:any,subject:string,guard:()=>Promise<void>){
      state.duringProof();await guard();
      assert.equal(subject,actor);assert.equal(pin.origin,origin);state.confirmed++;
@@ -53,9 +52,9 @@ async function fixture(){
      assert.equal(chosen,id);assert.equal(state.peer.state,'active');
      state.reads++;state.duringProof();await guard();state.peer.ready=state.ready;return {ready:state.ready};
     },
-    async resumePeer(chosen:string,subject:string,guard:()=>Promise<void>){
-      assert.equal(chosen,id);assert.equal(subject,actor);assert.ok(state.client.disabled_at);
-      state.duringProof();await guard();state.resumed++;state.peer.state='active';state.peer.ready=state.ready;
+    async resumePeer(chosen:string,guard:()=>Promise<void>){
+      assert.equal(chosen,id);assert.ok(state.client.disabled_at);
+      state.duringProof();await guard();state.resumed++;state.peer.state='active';state.peer.ready=false;
       return {ready:state.ready};
     },
     async holdPeer(chosen:string){
@@ -99,7 +98,10 @@ async function fixture(){
       stepupSatisfies:(_methods:any,_method:any,fresh:boolean)=>fresh},
     '../rbac/index.js':{hasPerm:async()=>state.authorized},'../settings.js':{getSetting:async()=> 'false'},
     '../pqcBootstrap.js':{currentPqRuntime:()=>runtime},
-    '../directoryEnrollment.js':enrollment,'../clientNormalize.js':normalize,'../appDisplay.js':display,
+    '../directoryEnrollment.js':{...enrollment,async resolvePin(parsed:any){
+      state.reads++;if(state.invalidateAfterProof)state.authorized=false;
+      return enrollment.resolvePin(parsed,async()=>null,async()=>({keys:[key]}));
+    }},'../clientNormalize.js':normalize,'../appDisplay.js':display,
     '../events.js':{kickDrain(){}},
     '../events/clientDelivery.js':{ClientDeliveryError:class extends Error{constructor(readonly status:number,readonly code:string){super(code);}},
       setClientEnabled:async(_db:any,_id:any,on:boolean)=>{
@@ -127,15 +129,16 @@ async function fixture(){
       end(){resolve({status:this.statusCode,body:null});return this;}};
     server.adminRouter.handle(req,res,(err:unknown)=>reject(err??Error('No matching route')));
   });
-  return {input,state,request,held,async reviewed(){
-    const reply=await request('POST',reviewPath,input);
+  const preview={client_id:id,hostname:draft.hostname,directory:{mode:'uri',jwks_uri:origin+'/pq-directory/v2/jwks'}};
+  return {input,preview,state,request,held,async reviewed(){
+    const reply=await request('POST',reviewPath,preview);
     assert.equal(reply.status,200);
-    return {...input,directory:{...input.directory,ticket:reply.body.ticket}};
+    return {...draft,directory:{...preview.directory,ticket:reply.body.ticket}};
   }};
 }
 
 test('directory verification always requires a live admin, CSRF and recent strong proof even with the optional door off',async()=>{
- const {input,state,request,held}=await fixture();
+ const {preview:input,state,request,held}=await fixture();
  state.validSession=false;assert.equal((await request('POST',reviewPath,input)).status,401);
  state.validSession=true;state.authorized=false;assert.equal((await request('POST',reviewPath,input)).status,403);
  state.authorized=true;assert.equal((await request('POST',reviewPath,input,'wrong')).body.error,'csrf_failed');
@@ -147,30 +150,36 @@ test('directory verification always requires a live admin, CSRF and recent stron
  assert.equal(state.confirmed,0);
 });
 
-test('a pending pin cannot activate on refresh and can finish registration without being overwritten',async()=>{
+test('URL preview only needs the identity and does not re-fetch or challenge the RP at save',async()=>{
  const f=await fixture(),{state,request}=f;
- const command=await f.reviewed();
- assert.equal(state.confirmed,0);
- assert.equal((await request('POST',clients,{...command,name:'changed'})).body.error,'directory_review_expired');
- assert.equal(state.confirmed,0);
- const pending=await request('POST',clients,command);
- assert.equal(pending.status,202);assert.equal(pending.body.peer.ready,false);
- assert.equal(state.client,null);assert.equal(state.confirmed,1);
- assert.equal((await request('POST',clients,command)).status,202);assert.equal(state.confirmed,1);
- assert.equal((await request('POST',clients,draft)).status,202);
- state.ready=true;
- assert.equal((await request('POST',detail+'/directory/refresh')).status,409);
- assert.equal((await request('POST',detail+'/enable')).status,404);
- assert.equal(state.client,null);
- const done=await request('POST',clients,draft);
- assert.equal(done.status,201);assert.equal(done.body.client.client_id,id);
- assert.equal((await request('POST',detail+'/directory/refresh')).body.peer.ready,true);
+ const command={...await f.reviewed(),name:'Changed after preview'};
+ assert.equal(state.confirmed,0);assert.equal(state.reads,1);
+ assert.equal((await request('POST',clients,{...command,directory:{...command.directory,jwks_uri:origin+'/different'}})).status,422);
+ const done=await request('POST',clients,command);
+ assert.equal(done.status,201);assert.equal(done.body.peer.ready,false);
+ assert.equal(done.body.client.client_id,id);assert.equal(done.body.client.name,command.name);
  assert.equal(done.body.client.jwks_uri,null);assert.equal(done.body.client.jwks,null);
  assert.equal((await request('POST',clients,command)).status,201);
- assert.equal(state.confirmed,1);
- assert.equal((await request('POST',reviewPath,f.input)).status,409);
+ assert.equal(state.confirmed,1);assert.equal(state.reads,1);
+ assert.equal((await request('POST',reviewPath,f.preview)).status,409);
+ state.ready=true;
+ assert.equal((await request('POST',detail+'/directory/refresh')).body.peer.ready,true);
+ assert.equal(state.reads,2);
 });
 
+test('offline Paste validates locally and is idempotent without a review, URL fetch or readiness check',async()=>{
+ const {request,state,input}=await fixture();
+ assert.equal((await request('POST',reviewPath,input)).status,422);
+ const bad={...input,directory:{...input.directory,jwks:{...input.directory.jwks,d:'bad'}}};
+ assert.equal((await request('POST',clients,bad)).status,422);
+ assert.equal((await request('POST',clients,{...input,directory:{...input.directory,ticket:'bad'}})).status,422);
+ assert.equal(state.confirmed,0);
+ const result=await request('POST',clients,input);
+ assert.equal(result.status,201);assert.equal(result.body.peer.ready,false);
+ assert.equal((await request('POST',clients,input)).status,201);
+ assert.equal((await request('POST',clients,{...input,directory:{...input.directory,jwks:(await material()).directoryPublic}})).status,409);
+ assert.equal(state.confirmed,1);assert.equal(state.reads,0);
+});
 test('dynamic retirement requires explicit pending intent or a disabled client and rejects stale cross-tab deletes',async()=>{
  const f=await fixture(),{state,request}=f;
  const command=await f.reviewed();state.ready=true;
@@ -186,7 +195,7 @@ test('dynamic retirement requires explicit pending intent or a disabled client a
  assert.equal((await request('DELETE',detail)).status,204);
  assert.equal(state.removals,1);assert.equal(state.client,null);
  assert.equal((await request('POST',clients,command)).status,409);
- const g=await fixture();
+ const g=await fixture();g.state.failInsert=true;
  await g.request('POST',clients,await g.reviewed());
  assert.equal((await g.request('DELETE',detail,{pending:true})).status,204);
  assert.equal(g.state.removals,1);
@@ -216,7 +225,7 @@ test('failed OAuth registration holds issuance on the pinned pending record, but
  assert.equal(state.holds,1);assert.equal(state.peer.ready,false);assert.equal(state.client,null);
  state.failInsert=false;state.loseReply=true;
  assert.ok((await request('POST',clients,draft)).status>=400);
- assert.equal(state.holds,1);assert.equal(state.peer.ready,true);assert.equal(state.client.client_id,id);
+ assert.equal(state.holds,1);assert.equal(state.peer.ready,false);assert.equal(state.client.client_id,id);
  assert.equal((await request('POST',clients,command)).status,201);
 });
 
@@ -235,5 +244,5 @@ test('failed proof or SQL enable re-suspends the disabled client and an uncertai
  assert.equal(state.peer.state,'suspended');assert.equal(state.peer.ready,false);assert.ok(state.client.disabled_at);
  state.failEnable=false;state.loseReply=true;
  assert.ok((await request('POST',detail+'/enable')).status>=400);
- assert.equal(state.peer.state,'active');assert.equal(state.peer.ready,true);assert.equal(state.client.disabled_at,null);
+ assert.equal(state.peer.state,'active');assert.equal(state.peer.ready,false);assert.equal(state.client.disabled_at,null);
 });

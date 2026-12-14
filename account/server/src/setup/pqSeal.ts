@@ -21,8 +21,9 @@ function record(file:string) {
 async function seal() {
   const env=process.env, paths=configuredTrustPaths(env), operation=env.PQC_MIGRATION_OPERATION ?? '';
   const held=()=>readMigrationAdmission(env.PQC_MIGRATION_FILE ?? '/pq-migration/admission.json',operation).phase==='attest';
-  if (process.argv.length!==2 || !config.pqFreshInstall || !isConfigured() || !paths || !env.MTLS_STATE_FILE ||
-      !path.isAbsolute(env.MTLS_STATE_FILE) || !held() || !outboundIdentity()) throw Error();
+  if (process.argv.length!==2 || !config.pqFreshInstall || !isConfigured() || !paths || !held() ||
+      (env.MTLS_STATE_FILE !== undefined && !path.isAbsolute(env.MTLS_STATE_FILE))) throw Error();
+  outboundIdentity(); // Optional. A broken enabled identity still refuses sealing.
   const pins=loadRuntimeTrustConfig(paths.file);
   const intent=record(path.join(paths.stateDirectory,'operator-initial-request.json'));
   const receipt=record(path.join(paths.stateDirectory,'provision-complete.json'));

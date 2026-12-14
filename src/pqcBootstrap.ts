@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createLocalJWKSet } from 'jose';
+import { pool } from './db.js';
 import { config } from './config.js';
 import { getExistingSigningKey, getJwks } from './keys.js';
 import { clientKeySet } from './clientKeys.js';
@@ -46,6 +47,16 @@ export async function initializePqTrust(): Promise<void> {
   try {
     runtime = await openPqRuntime({ serviceProfile:'sso', paths, expectedIssuer: config.issuer, origin: new URL(config.issuer).origin,
       build: process.env.PQC_BUILD_ID ?? '', privateSealing: { mode: 'aes-256-gcm', key },
+      // A pin and a client live in separate stores. An orphan after a failed
+      // SQL commit must not be activated by a request or by a background job.
+      async authorizeManagedBusiness(id,origin) {
+        const {rows:[client]}=await pool.query(
+          'SELECT redirect_uris, events_uri FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL AND NOT is_system',[id]);
+        if(!client?.redirect_uris?.length ||
+          !client.redirect_uris.every((uri:string)=>new URL(uri).origin===origin) ||
+          (client.events_uri && new URL(client.events_uri).origin!==origin))
+          throw Error('managed_client_inactive');
+      },
       registration:origin=>createDirectoryTransport(origin,outboundIdentity), transport: s2sFetch, channelForPurpose });
   } finally { key.fill(0); }
   bootPinsDigest = canonicalDigest(pins);

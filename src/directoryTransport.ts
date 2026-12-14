@@ -2,7 +2,8 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import type { LookupAddress } from 'node:dns';
-import { publicHttpsUrl } from './appDisplay.js';
+import ipaddr from 'ipaddr.js';
+import { normalizeHostname } from './clientNormalize.js';
 import { publicAddress } from './appIconFetch.js';
 import type { outboundIdentity } from './mtls.js';
 import { MAX_DIRECTORY_TOKEN_BYTES } from './pqc/schema.js';
@@ -11,7 +12,7 @@ import { MAX_READINESS_TOKEN_BYTES } from './pqc/readiness.js';
 export const ROOT_JWKS_PATH = '/pq-directory/v2/jwks';
 const MAX_ROOT_BYTES = 16 * 1024;
 const MAX_TIME_MS = 10_000;
-type Identity = NonNullable<Awaited<ReturnType<typeof outboundIdentity>>>;
+type Identity = Awaited<ReturnType<typeof outboundIdentity>>;
 type Dependencies = {
   lookupHost?: (name: string) => Promise<LookupAddress[]>;
   request?: typeof https.request;
@@ -25,7 +26,10 @@ function check(condition: unknown, issue: TransportIssue): asserts condition {
 }
 function endpoint(origin: string, uri: string, method: 'POST'|'GET'): URL {
   let url: URL;
-  try { url = publicHttpsUrl(uri); } catch { throw new DirectoryTransportError('origin'); }
+  try { url = new URL(uri); } catch { throw new DirectoryTransportError('origin'); }
+  const host = url.hostname;
+  check(url.protocol==='https:' && !url.port && !isIP(host) && !normalizeHostname(host).error &&
+    host!=='localhost' && !host.endsWith('.localhost') && host.length<=253 && host.split('.').every(label=>label.length<=63), 'origin');
   check(url.origin === origin && uri === origin + url.pathname && uri.length <= 1000, 'origin');
   // This sender can present the SSO client certificate. Never accept an arbitrary
   // method, embedded credentials, non-canonical path, redirect, or encoded path.
@@ -36,15 +40,17 @@ function endpoint(origin: string, uri: string, method: 'POST'|'GET'): URL {
   }
   return url;
 }
-export function validateDirectoryOrigin(origin:string, issuer:string, rpId:string, allowed:string|undefined): void {
-  const host = endpoint(origin,origin + ROOT_JWKS_PATH,'GET').hostname;
+export function validateDirectoryOrigin(origin:string, issuer:string): void {
+  endpoint(origin,origin + ROOT_JWKS_PATH,'GET');
   const base = new URL(issuer);
   check(base.protocol === 'https:' && base.origin !== origin, 'origin');
-  const site = rpId.toLowerCase();
-  const belongs = (value:string) => value === site || value.endsWith('.'+site);
-  const scoped = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(site) && !isIP(site) && belongs(base.hostname);
-  const explicit = (allowed ?? '').split(',').map(value=>value.trim()).includes(origin);
-  check(explicit || (scoped && belongs(host)), 'origin');
+}
+
+// Only the administrator's directory endpoint permits split-horizon DNS.
+// Other URL fetchers, including icons, retain their public-only policy.
+function directoryAddress(value:string) {
+  const range=ipaddr.parse(value).range();
+  return range==='private' || range==='uniqueLocal' || publicAddress(value);
 }
 export function directoryRootUrl(origin:string, uri:unknown): string {
   check(typeof uri === 'string','origin');
@@ -77,10 +83,10 @@ async function fetchPinned(origin:string, uri:string, getIdentity:typeof outboun
     check(!signal.aborted,'timeout');
     const addresses = await withDeadline(dns(url.hostname),signal);
     check(addresses.length && addresses.length<=32 && addresses.every(row=>
-      isIP(row.address)===row.family && [4,6].includes(row.family) && publicAddress(row.address)),'address');
+      isIP(row.address)===row.family && [4,6].includes(row.family) && !row.address.includes('%') && directoryAddress(row.address)),'address');
     const address = addresses.find(a=>a.family===4) ?? addresses[0]!;
-    const identity = await withDeadline(getIdentity(),signal);
-    check(identity?.key && identity.cert,'mtls');
+    const identity = await withDeadline(getIdentity().catch(()=>{throw new DirectoryTransportError('mtls');}),signal);
+    check(identity===null || (identity?.key && identity.cert),'mtls');
     check(!signal.aborted,'timeout');
     return await send(url,address,identity,post?.body,limit,signal,deps.request ?? https.request);
   } catch(error) { throw safeError(error); }
@@ -97,7 +103,7 @@ function send(url:URL,address:LookupAddress,identity:Identity,body:string|undefi
     };
     const post = body !== undefined;
     const req=request(url,{
-      method:post?'POST':'GET',agent:false,signal,maxHeaderSize:16384,cert:identity.cert,key:identity.key,
+      method:post?'POST':'GET',agent:false,signal,maxHeaderSize:16384,...(identity?{cert:identity.cert,key:identity.key}:{}),
       servername:url.hostname,minVersion:'TLSv1.2',rejectUnauthorized:true,family:address.family,
       lookup:(_host,_opts,done)=>done(null,address.address,address.family),
       headers:{Accept:post?'application/jose':'application/json, application/jwk-set+json', 'Accept-Encoding':'identity',

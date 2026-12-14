@@ -8,22 +8,24 @@ import {stopStateWriters} from '../pqc/stateFile.js';
 import {requiredSigningPurposes,type ServiceProfile} from '../pqc/serviceProfile.js';
 import {need,hash} from './attestation.js';
 import type {Init} from './attestationCli.js';
-/** Existing mTLS identity, fixed pinned origins/routes and no cache/DB writes. */
-export function operatorTransport(origins:readonly string[],cert:string|Buffer,key:string|Buffer){
- const ownedCert=Buffer.from(cert),ownedKey=Buffer.from(key);
+/** Configured HTTPS transport, fixed pinned origins/routes and no cache/DB writes. */
+export function operatorTransport(origins:readonly string[],cert:string|Buffer|null,key:string|Buffer|null){
+ need((cert===null)===(key===null),'policy_unavailable');
+ const ownedCert=cert===null?null:Buffer.from(cert),ownedKey=key===null?null:Buffer.from(key);
  try {
- const leaf=new X509Certificate(ownedCert),privateKey=createPrivateKey(ownedKey);need(leaf.checkPrivateKey(privateKey),'policy_unavailable');
+ const leaf=ownedCert&&new X509Certificate(ownedCert);
+ if(leaf)need(leaf.checkPrivateKey(createPrivateKey(ownedKey!)),'policy_unavailable');
  const routes=new Map<string,string>();for(const origin of origins){need(new URL(origin).origin===origin&&origin.startsWith('https://'),'invalid_request');for(const [path,type] of [['/pq-directory/v1/challenge','application/json'],['/pq-directory/v1/readiness','application/jose'],['/backchannel/access-state/v2','application/jwt']])routes.set(origin+path,type!);}
- const dispatcher=new Agent({connections:3,headersTimeout:5000,bodyTimeout:5000,maxResponseSize:262144,connect:{cert:ownedCert,key:ownedKey,minVersion:'TLSv1.2',rejectUnauthorized:true,timeout:5000}});
+ const dispatcher=new Agent({connections:3,headersTimeout:5000,bodyTimeout:5000,maxResponseSize:262144,connect:{...(leaf?{cert:ownedCert!,key:ownedKey!}:{}),minVersion:'TLSv1.2',rejectUnauthorized:true,timeout:5000}});
  return{async request(url:string,init:RequestInit):Promise<Response>{
-  need(process.env.NODE_TLS_REJECT_UNAUTHORIZED!=='0'&&Date.now()>=Date.parse(leaf.validFrom)&&Date.now()<Date.parse(leaf.validTo),'policy_unavailable');
+  need(process.env.NODE_TLS_REJECT_UNAUTHORIZED!=='0'&&(!leaf||Date.now()>=Date.parse(leaf.validFrom)&&Date.now()<Date.parse(leaf.validTo)),'policy_unavailable');
   const type=routes.get(url),headers=new Headers(init.headers);need(type&&init.method==='POST'&&typeof init.body==='string'&&
     (headers.get('content-type')===type||type==='application/json'&&url.endsWith('/pq-directory/v1/challenge')&&
       headers.get('content-type')==='application/jose'&&Buffer.byteLength(init.body)<=MAX_SIGNED_CHALLENGE_BYTES)&&Buffer.byteLength(init.body)<=262144,'invalid_request');
   for(const [name]of headers)need(['content-type','accept'].includes(name),'invalid_request');
   return await undiciFetch(url,{method:'POST',body:init.body as string,headers:Object.fromEntries(headers),redirect:'error',credentials:'omit',cache:'no-store',signal:AbortSignal.any([AbortSignal.timeout(10000),...(init.signal?[init.signal]:[])]),dispatcher}) as unknown as Response;
- },async close(){try{await dispatcher.close();}finally{ownedCert.fill(0);ownedKey.fill(0);}}};
- }catch(error){ownedCert.fill(0);ownedKey.fill(0);throw error;}
+ },async close(){try{await dispatcher.close();}finally{ownedCert?.fill(0);ownedKey?.fill(0);}}};
+ }catch(error){ownedCert?.fill(0);ownedKey?.fill(0);throw error;}
 }
 export async function operatorRuntime(service:ServiceProfile,init:Init,key:Uint8Array,transport:(url:string,init:RequestInit)=>Promise<Response>,identity:{issuer:string;origin:string},env=process.env,registration?:import('../pqc/scopedLinks.js').ScopedTransport){
  const expected=init.participant,paths=configuredTrustPaths(env);need(paths&&env.PQC_REQUIRED==='1'&&env.PQC_MIGRATION_OPERATION===init.operationId,'invalid_request');

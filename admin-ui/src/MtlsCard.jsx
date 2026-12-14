@@ -189,6 +189,12 @@ export default function MtlsCard() {
 
           {!mtls && !loadErr && <div className="skel" style={{ height: 34, width: 220, borderRadius: 8 }} />}
 
+          {mtls?.enforce && !configured && (
+            <div className="err">
+              The configured certificate is unavailable. Service requests are blocked.
+              <button className="btn" disabled={busy} onClick={() => toggleEnforce(false)}>Disable mTLS</button>
+            </div>
+          )}
           {mtls && !configured && (
             <div>
               <button className="btn btn-primary" onClick={() => openModal('setup')} disabled={busy}>
@@ -207,7 +213,7 @@ export default function MtlsCard() {
               </div>
               {expired && (
                 <p className="err" style={{ margin: 0 }}>
-                  This certificate has expired. Renew it (the private key is kept) to re-enable mTLS.
+                  This certificate has expired. Renew it to use mTLS. {mtls.enforce && 'Service requests are blocked until renewal or explicit opt-out.'}
                 </p>
               )}
               <div>
@@ -217,7 +223,7 @@ export default function MtlsCard() {
                     <input
                       type="checkbox"
                       checked={!!mtls.enforce}
-                      disabled={expired || busy}
+                      disabled={(expired && !mtls.enforce) || busy}
                       onChange={(e) => toggleEnforce(e.target.checked)}
                     />
                     <span className="slider" />

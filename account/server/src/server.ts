@@ -214,7 +214,8 @@ app.use((req, res) => {
 
 async function main(): Promise<void> {
   pq=await startAccountPq(config,legacyAccountTrust);
-  if (config.pqFreshInstall && (!pq || !migrationAdmission.enabled || !outboundIdentity()
+  if (config.pqFreshInstall) outboundIdentity(); // Validate mTLS only when enabled.
+  if (config.pqFreshInstall && (!pq || !migrationAdmission.enabled
     || pq.runtime.peerOrigin(config.issuer) !== config.issuer)) throw Error('pq_install_configuration_invalid');
   if(pq)requirePqClientKeyManagement();
   resolveSetupState();
@@ -241,7 +242,8 @@ async function main(): Promise<void> {
     if (config.pqFreshInstall) {
       // The operator completes both signed exchanges while business is held.
       // Do not contact another service during ordinary restarts.
-      if (!pq || !(await pq.runtime.peerStatus(config.issuer)).ready || !outboundIdentity())
+      outboundIdentity();
+      if (!pq || !(await pq.runtime.peerStatus(config.issuer)).ready)
         throw Error('pq_install_trust_incomplete');
       await checkLogoutV2Readiness(config.redisUrl);
     }

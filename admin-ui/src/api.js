@@ -33,7 +33,7 @@ export function apiErrorMessage(e) {
     csrf_failed: 'The page security token has expired. Reload this page before trying again.',
     unauthenticated: 'Your session has expired. Returning to sign in…',
     step_up_required: 'Identity verification is required. Returning to verification…',
-    directory_review_expired: 'This review expired. Verify the directory root again.',
+    directory_review_expired: 'The confirmation is no longer valid. Fetch the directory root again.',
     directory_root_changed: 'The root changed. The replacement was not accepted. Verify it separately before proceeding.',
     directory_not_ready: 'The signing directory is still being activated. Check again in a moment.',
     directory_unavailable: 'The signing directory is unavailable. Check the client and try again.',

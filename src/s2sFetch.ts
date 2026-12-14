@@ -14,6 +14,7 @@ function own(agent:Agent):Agent {agents.add(agent);return agent;}
 
 export async function s2sFetch(url: string, init: RequestInit): Promise<Response> {
   if(stopping)throw Error('Service is shutting down.');
+  if(process.env.NODE_TLS_REJECT_UNAUTHORIZED==='0')throw Error('tls_verification_required');
   const id = await outboundIdentity();
   if(stopping)throw Error('Service is shutting down.');
   if (!id) {

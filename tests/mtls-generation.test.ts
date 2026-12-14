@@ -1,4 +1,7 @@
 import 'reflect-metadata';
+import { randomBytes,createCipheriv } from 'node:crypto';
+import { operatorIdentity } from '../src/ops/operatorIdentity.js';
+import { lazyOperatorTransport } from '../src/pqc/operatorTransport.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPrivateKey, createPublicKey, webcrypto, X509Certificate } from 'node:crypto';
@@ -10,6 +13,7 @@ import { runInNewContext } from 'node:vm';
 import * as x509 from '@peculiar/x509';
 import ts from 'typescript';
 import { readOperatorFile } from '../src/pqc/operatorApplication.js';
+import * as accountMtlsIdentity from '../account/server/src/mtlsIdentity.js';
 import { freshInstallRequested } from '../src/setup/pqInstall.js';
 
 // Exercise both complete source modules, replacing only SSO's persistence
@@ -80,6 +84,7 @@ function fixture(app: 'sso' | 'account', initial: State = {}) {
       exports, Buffer, Date,
       process: { env: { MTLS_STATE_FILE: file }, cwd: () => dir },
       require: (id: string) => {
+        if (app === 'account' && id === './mtlsIdentity.js') return accountMtlsIdentity;
         if (id === './settings.js') return settings;
         if (['reflect-metadata', '@peculiar/x509', 'node:crypto', 'node:fs', 'node:path'].includes(id)) return require(id);
         throw new Error(`Unexpected mTLS test dependency: ${id}`);
@@ -116,7 +121,53 @@ async function checkCsr(csrPem: string, keyPem: string) {
   return csr;
 }
 
+test('Account operator and application distinguish absent state from unreadable or damaged state', async t => {
+  const f = fixture('account');
+  t.after(f.close);
+  const operatorIdentity = () => accountMtlsIdentity.selectMtlsIdentity(
+    accountMtlsIdentity.readMtlsState(f.file, readOperatorFile));
+  unlinkSync(f.file);
+  assert.equal(operatorIdentity(), null);
+  assert.equal(await f.mtls.outboundIdentity(), null);
+  assert.throws(() => statSync(f.file), {code:'ENOENT'});
+  for (const raw of ['{', 'null', '[]', '{"enforce":true}', '{"enforce":"false"}', '{"key":"orphaned"}']) {
+    const damaged = fixture('account');
+    try {
+      writeFileSync(damaged.file, raw);
+      assert.throws(() => accountMtlsIdentity.selectMtlsIdentity(
+        accountMtlsIdentity.readMtlsState(damaged.file,readOperatorFile)), /account_mtls_/);
+      await assert.rejects(async () => damaged.mtls.outboundIdentity(), /account_mtls_/);
+      assert.equal(readFileSync(damaged.file, 'utf8'),raw);
+    } finally { damaged.close(); }
+  }
+  writeFileSync(f.file, '{"enforce":false}', {mode:0o600});
+  assert.equal(operatorIdentity(), null);
+  assert.throws(() => accountMtlsIdentity.readMtlsState(f.file, () => { throw Error(); }), /account_mtls_/);
+});
+
 for (const app of ['sso', 'account'] as const) {
+  test(app + ': disabled mTLS can use HTTPS, but a missing or expired enabled identity must stop the call', async () => {
+    const {key,keys} = await pair();
+    const mismatched=await issue((await pair()).keys.publicKey,'other');
+    const cert = await issue(keys.publicKey,'expired',true);
+    for (const state of [{enforce:true,key,cert:mismatched},{enforce:true,cert:mismatched},{enforce:true},{enforce:true,key},{enforce:true,cert},{enforce:true,key,cert},{enforce:true,key,cert:'broken'}]) {
+      const f = fixture(app,state);
+      try {
+        await assert.rejects(async () => f.mtls.outboundIdentity());
+        assert.equal((await f.mtls.getStatus()).enforce,true);
+        if(state.cert===mismatched)assert.equal((await f.mtls.getStatus()).state,'not_configured');
+        assert.equal((await f.mtls.setEnforce(true)).ok,false);
+        assert.ok(f.unchangedSinceRead());
+        assert.equal((await f.mtls.setEnforce(false)).ok,true);
+        assert.equal((await f.mtls.getStatus()).enforce,false);
+        assert.equal(await f.mtls.outboundIdentity(),null);
+      } finally { f.close(); }
+    }
+    const disabled = fixture(app,{enforce:false,key,cert});
+    try { assert.equal(await disabled.mtls.outboundIdentity(),null); }
+    finally { disabled.close(); }
+  });
+
   test(`${app}: fresh setup creates a verified P-384/SHA-384 CSR and a matching pending key`, async () => {
     const f = fixture(app);
     try {
@@ -275,3 +326,24 @@ for (const app of ['sso','account'] as const) {
     sameIdentity(await f.mtls.outboundIdentity(),state.pendingKey!,cert);
   });
 }
+
+test('operator accepts the SSO settings adapter with or without mTLS and never falls back on bad material',async()=>{
+  const {key,keys}=await pair();
+  const cert=await issue(keys.publicKey,'operator');
+  const kek=randomBytes(32),iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',kek,iv);
+  const body=Buffer.concat([cipher.update(key),cipher.final()]);
+  const settings={mtls_enforce:'true',mtls_cert:cert,
+    mtls_private_key:'enc:v1:'+Buffer.concat([iv,cipher.getAuthTag(),body]).toString('base64')};
+  const origins=['https://app.local'];
+  for(const values of [settings,{mtls_enforce:'false'},{}]){
+    const transport=lazyOperatorTransport(async()=>operatorIdentity(values,kek,origins));
+    try {
+      // Reach the path check after preparing the identity. No socket is opened.
+      await assert.rejects(transport.request(origins[0]+'/unrelated',{}),{code:'operator_transport_scope'});
+    } finally { await transport.close(); }
+  }
+  for(const values of [{mtls_enforce:'true'},{...settings,mtls_cert:'broken'},{...settings,mtls_enforce:'invalid'}])
+    assert.throws(()=>operatorIdentity(values,kek,origins));
+  assert.throws(()=>operatorIdentity(settings,randomBytes(32),origins));
+  kek.fill(0);
+});

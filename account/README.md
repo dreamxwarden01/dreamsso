@@ -10,6 +10,17 @@ Runs **natively on the host** (like the SSO), behind Caddy:
 
 ## First-time setup
 
+For new deployments with directory signing, follow the [SSO and Account installation guide](../docs/PQ_INSTALL.md).
+Account allows private DNS for the pinned SSO HTTPS origin. The service and the operator
+use normal HTTPS when the client certificate is unconfigured or enforcement is off.
+If mTLS is enabled, a damaged or expired identity stops outbound requests. Client
+certificate settings do not change the signing policy, sealed identity or activation checks.
+Keep the private configuration directory persistent even without a client certificate.
+It stores `account-directory.binding` beside `MTLS_STATE_FILE` (the image default is
+`/config/.mtls.json`).
+
+### Legacy development setup
+
 ```sh
 # 1. Register the `account` OIDC client + mint its private_key_jwt key.
 #    (writes server/.account-client-key.json — gitignored)

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {currentApproval, hasPrivateMaterial, parsePublicRoot, pendingPeers, rootSource, validDirectoryPeer, validReview} from './directoryRoot.js';
+import {currentApproval, hasPrivateMaterial, parsePublicRoot, pastedRoot, pendingPeers, rootSource, validDirectoryPeer, validReview} from './directoryRoot.js';
 import {directorySelection} from './clientDirectory.js';
 import {writeClientDraft} from './clientDraft.js';
 
@@ -8,9 +8,9 @@ const id = 'sample-app';
 const hostname = 'sample.example.invalid';
 const root = { kty: 'AKP', alg: 'ML-DSA-87', pub: 'A'.repeat(3456) };
 const form = { client_id:id, hostname };
-const receipt = { issuer:id, origin:'https://' + hostname, ready:true, anchorEpoch:'1',
-  fingerprint:'a'.repeat(64), ticket:'b'.repeat(43), expires_in:120 };
-const peer = {...receipt, state:'active', managed:true};
+const receipt = { issuer:id, origin:'https://' + hostname, anchorEpoch:'1',
+  fingerprint:'a'.repeat(64), ticket:'b'.repeat(43) };
+const peer = {...receipt, state:'active', managed:true, ready:true};
 
 test('a registration can accept only a same-origin HTTPS path for the first trust check', () => {
   const url = 'https://' + hostname + '/.well-known/keys/root.json';
@@ -46,15 +46,34 @@ test('private, including escaped or nested, and unrecognised members cannot be s
   assert.throws(() => parsePublicRoot(JSON.stringify({...root, unrecognised:'synthetic'}),id));
 });
 
-test('approval must match the exact client, origin and current form, and expires without extending the review', () => {
+test('paste computes the same fingerprint as the server without contacting the client', async t => {
+  const request = t.mock.method(globalThis,'fetch',() => { throw new Error('Unexpected fetch'); });
+  // Synthetic vector from publicKeyFromMaterial() and bootstrapFingerprint().
+  const kid = 'mJeWMNhJ3Um1HblSE1KALHN27OuZEMAqVkSuoxb9toM';
+  const fingerprint = '81cbb267ddf4d6c9d18bfe9f2133b401e6baeed06512d00a7aa810cc38f086e8';
+  const full = {...root,kid,use:'sig'};
+  for (const jwks of [root, full, {keys:[root]}, {keys:[full], issuer:id, anchor_epoch:'1'}]) {
+    const result = await pastedRoot(JSON.stringify(jwks), id, 'app.local');
+    assert.deepEqual(result,{clientId:id, hostname:'app.local', directory:{mode:'paste',jwks}, fingerprint});
+  }
+  await assert.rejects(pastedRoot(JSON.stringify({...full,kid:'x'.repeat(43)}), id, hostname), /key ID/);
+  await assert.rejects(pastedRoot(JSON.stringify({...full,priv:'synthetic'}), id, hostname), /public key material/);
+  assert.notEqual((await pastedRoot(JSON.stringify(root),'another',hostname)).fingerprint,fingerprint);
+  assert.equal(request.mock.callCount(),0);
+});
+
+test('a fetched root is scoped to the identity and can precede other registration fields', () => {
   assert.equal(validReview(receipt,form),true);
   for (const change of [{origin:'https://other.invalid'}, {issuer:'foreign'}, {anchorEpoch:'2'},
-    {ticket:'bad'}, {expires_in:0}, {expires_in:999999}, {fingerprint:'invalid'}, {ready:undefined}])
+    {ticket:'bad'}, {fingerprint:'invalid'}])
     assert.equal(validReview({...receipt,...change},form),false);
-  const approval={...receipt,form,deadline:100};
-  assert.equal(currentApproval(approval,form,99),approval);
-  assert.equal(currentApproval(approval,form,100),null);
-  assert.equal(currentApproval(approval,{...form},99),null);
+  const directory = rootSource('uri','/root',id,'app.local');
+  assert.deepEqual(directory,{mode:'uri', jwks_uri:'https://app.local/root'});
+  const approval={clientId:id, hostname, directory:{mode:'uri',jwks_uri:receipt.origin+'/root',ticket:receipt.ticket}};
+  assert.equal(currentApproval(approval,form),approval);
+  assert.equal(currentApproval(approval,{...form,name:'Display name',redirect_paths:['/auth']}),approval);
+  assert.equal(currentApproval(approval,{...form,hostname:'app.local'}),null);
+  assert.equal(currentApproval(approval,{...form,client_id:'changed'}),null);
   assert.equal(directorySelection([],null,form,true).enroll,true);
   assert.deepEqual(directorySelection([],null,form,true,true).missing,[]);
   assert.equal(directorySelection([peer],null,form,true).enroll,false);
@@ -65,7 +84,7 @@ test('only unregistered active dynamic pins can resume, even if their business k
   assert.deepEqual(pendingPeers([form],[waiting]),[]);
   assert.deepEqual(pendingPeers([], [waiting,{...peer,managed:false},{...peer,state:'removed'},{...peer,state:'suspended'}]),[waiting]);
   assert.deepEqual(directorySelection([waiting],null,form,true).missing,[]);
-  assert.ok(directorySelection([{...waiting,managed:false}],null,form,true).missing.length);
+  assert.deepEqual(directorySelection([{...waiting,managed:false}],null,form,true).missing,[]);
   assert.ok(directorySelection([{...waiting,state:'suspended'}],null,form,true).missing.length);
   assert.deepEqual(pendingPeers([],undefined),[]);
 });

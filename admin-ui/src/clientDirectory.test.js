@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {directoryActions, directorySelection, signingLabel} from './clientDirectory.js';
+import {awaitingContact, directoryActions, directorySelection, signingLabel} from './clientDirectory.js';
 import {missingClientFields} from './clientFormErrors.js';
 
 const form={client_id:'test-app',name:'Test',hostname:'app.invalid',redirect_paths:['/callback'],key_mode:'uri',jwks_path:''};
@@ -10,7 +10,7 @@ test('new directory clients require matching identity and origin, not legacy key
   assert.equal(selected.legacy,false);
   assert.deepEqual(selected.missing,[]);
   assert.deepEqual(missingClientFields(form,{isNew:true,directoryOnly:!selected.legacy}),[]);
-  for (const item of [[],[{...peer,state:'removed'}],[{...peer,ready:false}],[{...peer,origin:'https://other.invalid'}]])
+  for (const item of [[],[{...peer,state:'removed'}],[{...peer,state:'suspended'}],[{...peer,origin:'https://other.invalid'}]])
     assert.ok(directorySelection(item,null,form,true).missing.length);
   assert.ok(missingClientFields(form,{isNew:true}).includes('JWKS URL'));
 });
@@ -36,4 +36,28 @@ test('managed suspended registrations retain Enable and Delete, without any inde
  assert.equal(controls({...peer,managed:true},disabled).refresh,false);
  assert.equal(controls(suspended,{...disabled,is_system:true}).enable,false);
  assert.equal(controls(suspended,{...disabled,is_system:true}).remove,false);
+});
+
+test('a registered offline client can edit, refresh keys, or re-enable with its pinned root',()=>{
+  const waiting={...peer,managed:true,ready:false};
+  assert.equal(awaitingContact(waiting),true);
+  assert.equal(signingLabel(form,waiting),'Root pinned');
+  const registration=directorySelection([waiting],form,form,false);
+  assert.deepEqual(registration.missing,[]);
+  assert.equal(registration.enroll,false);
+  assert.deepEqual(directoryActions(registration,form,false),{edit:true,refresh:true,enable:false,remove:false});
+  assert.equal(directoryActions(registration,{...form,disabled_at:'fixture'},false).enable,true);
+  for (const other of [null,{...waiting,state:'suspended'},{...waiting,ready:true},{...waiting,managed:false}])
+    assert.equal(awaitingContact(other),false);
+});
+
+test('an active static root can register and re-enable offline without gaining managed controls',()=>{
+  const waiting={...peer,managed:false,ready:false};
+  const register=directorySelection([waiting],null,form,true);
+  assert.deepEqual(register.missing,[]);
+  assert.equal(register.enroll,false);
+  const disabled={...form,disabled_at:'fixture'};
+  const control=directoryActions(directorySelection([waiting],disabled,form,false),disabled,false);
+  assert.equal(control.enable,true);
+  assert.equal(control.remove,false);
 });

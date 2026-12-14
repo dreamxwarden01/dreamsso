@@ -8,6 +8,8 @@ import { publicKeyForRole, publicKeyFromMaterial } from './pqc/publicKey.js';
 import type { PeerPin } from './pqc/runtimeConfig.js';
 import { DirectoryTransportError, directoryRootUrl, fetchDirectoryRoot, validateDirectoryOrigin } from './directoryTransport.js';
 
+export { bootstrapFingerprint as rootFingerprint };
+
 type ReviewActor = { sid: string; userSub: string };
 type Store = Pick<Redis,'get'|'set'|'eval'>;
 type Field = 'client_id' | 'hostname' | 'jwks' | 'jwks_uri';
@@ -16,8 +18,8 @@ export class EnrollmentError extends Error {
     super('Directory registration could not be confirmed.');
   }
 }
-export const invalidReview = () => new EnrollmentError('directory_review_expired','jwks',
-  'The review expired or the registration changed. Verify the root again.');
+export const invalidReview = () => new EnrollmentError('directory_review_expired','jwks_uri',
+  'The review expired or the registration changed. Fetch the root again.');
 export const changedRoot = () => new EnrollmentError('directory_root_changed','jwks',
   'The directory root has changed. The original pin is intact. Verify the replacement separately.');
 export const unavailable = () => new EnrollmentError('directory_unavailable','jwks',
@@ -25,7 +27,8 @@ export const unavailable = () => new EnrollmentError('directory_unavailable','jw
 export const changedClient = () => new EnrollmentError('directory_client_changed','client_id',
   'The registration changed. Reload the client list and review it again.',409);
 
-const REVIEW_SECONDS=120;
+// Cleanup bound matches the console session. Only a URL preview needs a receipt.
+const REVIEW_SECONDS=12*60*60;
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 
 export function transportFailure(error:unknown, field:Field='jwks_uri'):EnrollmentError{
@@ -33,10 +36,10 @@ export function transportFailure(error:unknown, field:Field='jwks_uri'):Enrollme
   if(!(error instanceof DirectoryTransportError))return unavailable();
   const issue=error.issue;
   const message={
-    origin:'Use the registered HTTPS hostname with a public directory path, without credentials, a port, a query or a fragment.',
-    address:'The directory must resolve exclusively to public addresses.',
+    origin:'Use the registered HTTPS hostname with a direct directory path, without credentials, a port, a query or a fragment.',
+    address:'Use a public or private network address. Loopback, link-local and other special addresses are not allowed.',
     request:'The directory request does not match the expected endpoint.',
-    mtls:'Configure a valid client certificate and enable mTLS before adding this client.',
+    mtls:'The configured outbound client certificate is unavailable. Check the mTLS settings.',
     tls:'The client failed HTTPS certificate verification.',
     timeout:'The client did not respond before the deadline. Check its connectivity and retry.',
     size:'The directory response exceeded the size limit.',
@@ -68,17 +71,19 @@ export function parseDirectoryRoot(value:unknown,issuer:string) {
 }
 
 export interface ReviewInput {
-  id:string; hostname:string; form:unknown; directory:unknown;
-  actor:ReviewActor; issuer:string; rpId:string; allowedOrigins?:string;
+  id:string; hostname:string; directory:unknown;
+  actor:ReviewActor; issuer:string;
 }
 export function parseReview(input:ReviewInput,confirm=false) {
   const {actor,id,hostname,directory}=input,origin='https://'+hostname;
-  try{validateDirectoryOrigin(origin,input.issuer,input.rpId,input.allowedOrigins);}
+  try{validateDirectoryOrigin(origin,input.issuer);}
   catch{throw new EnrollmentError('directory_scope_mismatch','hostname',
-    'Use a public HTTPS application within the configured site or an explicitly allowed directory origin.');}
+    'Use the client’s HTTPS hostname, distinct from this issuer.');}
   if(!record(directory)||!['uri','paste'].includes(String(directory.mode)))throw invalidReview();
   const mode=directory.mode;
-  try{members(directory,['mode',mode==='uri'?'jwks_uri':'jwks',...(confirm?['ticket']:[])]);}
+  if(!confirm&&mode!=='uri')throw invalidReview();
+  const receipt=confirm&&mode==='uri';
+  try{members(directory,['mode',mode==='uri'?'jwks_uri':'jwks',...(receipt?['ticket']:[])]);}
   catch{throw invalidReview();}
   let source:string;
   let pasted: PeerPin['anchor'] | undefined;
@@ -89,10 +94,10 @@ export function parseReview(input:ReviewInput,confirm=false) {
     pasted=parseDirectoryRoot(directory.jwks,id);
     source=bootstrapFingerprint(pasted);
   }else throw invalidReview();
-  if(confirm&&(typeof directory.ticket!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(directory.ticket)))throw invalidReview();
+  if(receipt&&(typeof directory.ticket!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(directory.ticket)))throw invalidReview();
   const binding=canonicalDigest({purpose:'directory-review/v1',subject:actor.userSub,session:actor.sid,issuer:input.issuer,
-    id,origin,form:input.form,mode,source});
-  return {binding,pasted,source,origin,id,ticket:confirm?directory.ticket as string:undefined};
+    id,origin,mode,source});
+  return {binding,pasted,source,origin,id,ticket:receipt?directory.ticket as string:undefined};
 }
 
 type ParsedReview=ReturnType<typeof parseReview>;
@@ -115,37 +120,36 @@ const key=(ticket:string)=>'admin:directory:review:'+hash(ticket);
 const claimScript=`if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
 redis.call('SET',KEYS[1],ARGV[2],'XX','KEEPTTL')
 return 1`;
-/** Redis contains a one-way binding, fingerprint and deadline, never the input
- * key, review ticket, HTTP body, raw session identifier or mTLS material. */
-export async function issueReview(store:Store,input:ParsedReview,pin:PeerPin,ready:boolean){
+// Retain the reviewed public root so saving never follows a changed DNS
+// answer or downloads a replacement. Neither the session nor the URL is stored.
+export async function issueReview(store:Store,input:ParsedReview,pin:PeerPin){
   const ticket=randomBytes(32).toString('base64url');
   const fingerprint=bootstrapFingerprint(pin.anchor);
-  const saved=await store.set(key(ticket),JSON.stringify({binding:input.binding,fingerprint,expires:Date.now()+REVIEW_SECONDS*1000,used:false}),
+  const saved=await store.set(key(ticket),JSON.stringify({binding:input.binding,root:pin.anchor.publicKey,fingerprint,expires:Date.now()+REVIEW_SECONDS*1000,used:false}),
     'EX',REVIEW_SECONDS,'NX');
   if(saved!=='OK')throw unavailable();
-  return {ticket,expires_in:REVIEW_SECONDS,issuer:pin.issuer,origin:pin.origin,anchorEpoch:pin.anchor.epoch,fingerprint,ready};
+  return {ticket,issuer:pin.issuer,origin:pin.origin,anchorEpoch:pin.anchor.epoch,fingerprint};
 }
 
 export async function readReview(store:Store,input:ParsedReview){
   if(!input.ticket)throw invalidReview();
   const name=key(input.ticket),raw=await store.get(name);
-  if(!raw||raw.length>500)throw invalidReview();
+  if(!raw||raw.length>8192)throw invalidReview();
   let entry:unknown;
   try{entry=JSON.parse(raw);}catch{throw invalidReview();}
   if(!record(entry)||entry.binding!==input.binding||typeof entry.used!=='boolean'||
     typeof entry.fingerprint!=='string'||!/^[a-f0-9]{64}$/.test(entry.fingerprint)||
     typeof entry.expires!=='number'||!Number.isSafeInteger(entry.expires)||entry.expires<=Date.now())throw invalidReview();
   const {fingerprint,used,expires}=entry;
+  const pin={issuer:input.id,origin:input.origin,anchor:parseDirectoryRoot(entry.root,input.id)};
+  if(bootstrapFingerprint(pin.anchor)!==fingerprint)throw changedRoot();
   const claimed=JSON.stringify({...entry,used:true});
-  return {fingerprint,used,
+  return {pin,fingerprint,used,
     async assertCurrent(){
       if(await store.get(name)!==claimed||Date.now()>=expires)throw invalidReview();
     },
-    async claim(pin:PeerPin){
+    async claim(){
       if(used||Date.now()>=expires||await store.eval(claimScript,1,name,raw,claimed)!==1)
         throw invalidReview();
-      // Changed roots burn this approval. A later return to the earlier source
-      // still requires a new, visible administrator decision.
-      if(bootstrapFingerprint(pin.anchor)!==fingerprint)throw changedRoot();
     }};
 }

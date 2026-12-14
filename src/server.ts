@@ -39,7 +39,6 @@ import { sessionActivityRouter } from './routes/sessionActivity.js';
 import { orgRouter } from './routes/org.js';
 import { setupGate, setupRouter, useDirectoryInstaller } from './routes/setup.js';
 import { createPqInstall, freshInstallRequested, localSsoBinding, requireEmptyInstallation } from './setup/pqInstall.js';
-import { outboundIdentity } from './mtls.js';
 import { resolveSetupState, isSetupComplete, isSetupConfigured } from './setup/state.js';
 import { ensureSetupToken, SETUP_TOKEN_FILE } from './setup/token.js';
 import { startEventPump,stopEventPump,settleEventPump } from './events.js';
@@ -212,16 +211,14 @@ async function main() {
     const runtime = currentPqRuntime();
     if (!runtime || !migrationAdmission.enabled || !isSetupConfigured() || isSetupComplete()
       || config.accountClientId !== 'account' || process.env.ISSUER !== config.issuer
-      || process.env.ACCOUNT_PORTAL_URL !== runtime.peerOrigin('account')
-      || !await outboundIdentity()) throw Error('pq_install_configuration_invalid');
+      || process.env.ACCOUNT_PORTAL_URL !== runtime.peerOrigin('account')) throw Error('pq_install_configuration_invalid');
     await requireEmptyInstallation(pool);
     await runMigrations({ strict: true });
     await assertEmailChangeSchema();
     directoryOnly = true;
     const binding = localSsoBinding(process.env);
     useDirectoryInstaller(createPqInstall(runtime, async () =>
-      !migrationAdmission.held() && !lifecycle.stopping && binding === localSsoBinding(process.env)
-      && !!await outboundIdentity(), binding));
+      !migrationAdmission.held() && !lifecycle.stopping && binding === localSsoBinding(process.env), binding));
     // While held, only the directory protocol and health checks can run. Once
     // released, allow the token-gated wizard without starting normal services.
     await migrationAdmission.startBusiness(async () => {

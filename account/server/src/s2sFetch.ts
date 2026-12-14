@@ -21,6 +21,7 @@ function drop(): void {
 
 export async function s2sFetch(url: string, init?: RequestInit): Promise<Response> {
   if(stopping)throw Error('Service is shutting down.');
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw Error('Account requires HTTPS certificate verification.');
   const id = outboundIdentity();
   if (!id) {
     drop();

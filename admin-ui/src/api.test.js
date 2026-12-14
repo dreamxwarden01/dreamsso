@@ -234,7 +234,10 @@ test('directory review and refresh use same-origin CSRF and reject substituted i
   fixture(t, async (path,opts) => {
     if (path.endsWith('/me')) return json({csrf:'fixture',sub:'sample-user'});
     calls.push([path,opts]);
-    if (path.endsWith('/review')) return json({...current,ticket:'z'.repeat(43),expires_in:120});
+    if (path.endsWith('/review')) {
+      const {issuer,origin,anchorEpoch,fingerprint} = current;
+      return json({issuer,origin,anchorEpoch,fingerprint,ticket:'z'.repeat(43)});
+    }
     return json({peer:current});
   });
   await getMe();
@@ -250,6 +253,23 @@ test('directory review and refresh use same-origin CSRF and reject substituted i
   current={...peer,issuer:'different'};
   await assert.rejects(reviewClientDirectory(input),{code:'invalid_response'});
   await assert.rejects(refreshClientDirectory('sample'),{code:'invalid_response'});
+});
+
+test('offline paste registers directly without a review ticket or extra request', async t=>{
+  const client = {client_id:'sample',hostname:'app.local',name:'Sample'};
+  const directory = {mode:'paste', jwks:{keys:[{kty:'AKP',alg:'ML-DSA-87',pub:'A'.repeat(3456)}]}};
+  const peer = {issuer:'sample',origin:'https://app.local',anchorEpoch:'1',state:'active',managed:true,
+    fingerprint:'f'.repeat(64),ready:false};
+  const calls=[];
+  fixture(t,async(path,opts)=>{
+    if (path.endsWith('/me')) return json({csrf:'fixture',sub:'sample-user'});
+    calls.push([path, opts.method,JSON.parse(opts.body)]);
+    return json({client, peer},201);
+  });
+  await getMe();
+  const body = {...client,directory};
+  assert.deepEqual(await createClient(body),{client,peer});
+  assert.deepEqual(calls,[['/admin/api/clients','POST',body]]);
 });
 
 test('accept a confirmed pending identity separately from OAuth registration, never reuse a delete for a registered client',async t=>{

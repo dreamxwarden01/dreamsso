@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { signingLabel } from '../clientDirectory.js';
 import { apiErrorMessage, refreshClientDirectory, reviewClientDirectory } from '../api.js';
-import { hasPrivateMaterial, PRIVATE_MATERIAL, ROOT_PATH, rootSource } from '../directoryRoot.js';
+import { hasPrivateMaterial, pastedRoot, PRIVATE_MATERIAL, ROOT_PATH, rootSource } from '../directoryRoot.js';
 import { ErrorInput } from '../SaveFeedback.jsx';
 
 export function KeyMode({ mode, onChange }) {
@@ -46,24 +46,23 @@ function directoryError(error) {
     : apiErrorMessage({code:error.code,status:error.status}));
 }
 
-// Keep root text and proof out of the ordinary registration draft. Every review
-// belongs to exactly one source, one form object and one bounded lifetime.
-export function DirectoryReview({ form, buildBody, approval, setApproval, disabled, onFields, onDirty }) {
+// Keep the public key and confirmation out of drafts. Only changing the
+// identity or source invalidates a result while this form stays open.
+export function DirectoryReview({ form, approval, setApproval, disabled, onFields, onDirty }) {
   const [mode, setMode] = useState('uri');
   const [paste, setPaste] = useState('');
   const [customUrl, setUrl] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const sequence = useRef(0);
-  const url = customUrl ?? (form.hostname ? 'https://' + form.hostname + ROOT_PATH : '');
+  const {client_id: clientId, hostname} = form;
+  const url = customUrl ?? (hostname ? 'https://' + hostname + ROOT_PATH : '');
   const isUrl = mode === 'uri';
-  const input = isUrl ? url : paste;
   useLayoutEffect(() => {
-    ++sequence.current;
     setBusy(false);
     setError('');
     return () => { ++sequence.current; };
-  }, [form]);
+  }, [clientId, hostname]);
   useEffect(() => {
     const hide = () => {
       ++sequence.current;
@@ -73,13 +72,14 @@ export function DirectoryReview({ form, buildBody, approval, setApproval, disabl
     return () => window.removeEventListener('pagehide', hide);
   }, [setApproval, onDirty]);
   useEffect(() => {
-    if (!approval) return;
-    const expire = () => {
-      setApproval(null); setError('This review expired. Verify the directory root again.');
-    };
-    const timer = setTimeout(expire, Math.max(0, approval.deadline - Date.now()));
-    return () => clearTimeout(timer);
-  }, [approval, setApproval]);
+    if (isUrl || !paste.trim() || !clientId || !hostname) return;
+    const seq = ++sequence.current;
+    pastedRoot(paste, clientId, hostname).then(result => {
+      if (seq === sequence.current) setApproval(result);
+    }).catch(e => {
+      if (seq === sequence.current) setError(e.message);
+    });
+  }, [isUrl, paste, clientId, hostname, setApproval]);
   const edit = () => {
     ++sequence.current;
     setApproval(null); setBusy(false); setError(''); onDirty(true);
@@ -90,20 +90,18 @@ export function DirectoryReview({ form, buildBody, approval, setApproval, disabl
     else if (hasPrivateMaterial(value)) { setPaste(''); setError(PRIVATE_MATERIAL); }
     else setPaste(value);
   };
-  const check = async () => {
-    if (disabled || busy || !input.trim()) return;
+  const canFetch = isUrl && !disabled && !busy && clientId && hostname && url.trim();
+  const fetchRoot = async () => {
+    if (!canFetch) return;
     const seq = ++sequence.current;
     setApproval(null); setBusy(true); setError(''); onFields(null);
     try {
-      const directory = rootSource(isUrl ? 'uri' : 'paste', input, form.client_id, form.hostname);
-      const body = { client_id: form.client_id, ...buildBody(), directory };
-      const started = Date.now();
+      const directory = rootSource('uri', url, clientId, hostname);
+      const body = { client_id:clientId, hostname, directory };
       const reply = await reviewClientDirectory(body, () => seq === sequence.current);
       if (seq !== sequence.current) return;
-      const deadline = started + reply.expires_in * 1000;
-      if (Date.now() >= deadline) { setError('This review expired. Verify the directory root again.'); return; }
       onDirty(true);
-      setApproval({ form, directory, ticket: reply.ticket, fingerprint: reply.fingerprint, ready: reply.ready, deadline });
+      setApproval({ clientId, hostname, directory:{...directory, ticket:reply.ticket}, fingerprint:reply.fingerprint });
     } catch (e) {
       if (seq !== sequence.current || ['unauthenticated','step_up_required'].includes(e.code)) return;
       if (!e.code) setError(e.message);
@@ -112,30 +110,30 @@ export function DirectoryReview({ form, buildBody, approval, setApproval, disabl
       else setError(directoryError(e));
     } finally { if (seq === sequence.current) setBusy(false); }
   };
-  return <section className="rp-root" aria-label="Verify signing directory">
+  return <section className="rp-root" aria-label="Signing directory">
     <DirectoryHeading><span className="k mono">ML-DSA-87</span></DirectoryHeading>
-    <p className="hint">Verify the directory root once. DreamSSO will follow signing key rotations automatically.</p>
+    <p className="hint">Choose the directory root to pin. DreamSSO will follow signing key rotations automatically.</p>
     <KeyMode mode={mode} onChange={value => { edit(); setMode(value); setPaste(''); }} />
     <div className={isUrl ? 'rp-root-source' : 'rp-root-paste'}>
-      {isUrl ?
+      {isUrl ? <>
         <ErrorInput type="url" className="input mono" errorKey="jwks_path" aria-label="Root JWKS URL"
           spellCheck={false} autoComplete="off" value={url} placeholder={ROOT_PATH} onChange={e => changeSource(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void check(); } }} />
-        : <ErrorInput as="textarea" className="input mono" errorKey="jwks" aria-label="Public directory root JWK or JWKS"
+          onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void fetchRoot(); } }} />
+        <button type="button" className="btn" disabled={!canFetch} onClick={fetchRoot}>
+          {busy ? 'Fetching…' : approval ? 'Fetch again' : 'Fetch'}
+        </button>
+      </> : <ErrorInput as="textarea" className="input mono" errorKey="jwks" aria-label="Public directory root JWK or JWKS"
           spellCheck={false} autoComplete="off" value={paste} onChange={e => changeSource(e.target.value)}
           placeholder='{"keys":[{"kty":"AKP","alg":"ML-DSA-87","pub":"…"}]}' />}
-      <button type="button" className="btn" disabled={busy || disabled || !input.trim()} onClick={check}>
-        {busy ? 'Checking…' : isUrl ? 'Fetch & verify' : 'Verify key'}
-      </button>
     </div>
-    <p className="hint">{isUrl ? 'Use the root JWKS URL on the client’s HTTPS host.' : 'Paste one public directory root. Never paste a private key.'}</p>
+    <p className="hint">{isUrl ? 'Use an HTTPS URL on the client’s host.' : 'Paste one public root JWK or JWKS. The app can be offline. Never paste a private key.'}</p>
     {error && <p role="alert" className="err">{error}</p>}
     <div aria-live="polite">
       {approval && <div className="rp-root-review">
-        <div className="rp-root-line"><strong>{form.hostname}</strong><span className="pill pill-ok">Root verified</span></div>
+        <div className="rp-root-line"><strong>{hostname}</strong><span className="pill pill-mut">{isUrl ? 'Fetched' : 'Pasted'}</span></div>
         <Fingerprint value={approval.fingerprint} />
-        <p>Registering pins this root to <b>{form.client_id}</b>. A different root requires a separate review.</p>
-        {!approval.ready && <p className="hint">Sign-in stays off until the app activates its signing key and registration finishes.</p>}
+        <p>Registering pins this root to <b>{clientId}</b>. A different root requires a separate review.</p>
+        <p className="hint">DreamSSO checks the signing keys on first contact.</p>
       </div>}
     </div>
   </section>;
@@ -176,11 +174,12 @@ export default function ClientDirectory({ peer, isNew, showRefresh, onRefresh, l
     <p className="hint">ML-DSA-87 root · Received revision {peer.receivedRevision} · Published revision {peer.publishedRevision}
       {peer.rotation && <> · SSO key rotation {peer.rotation.phase}</>}</p>
     {peer.state === 'removed' ? <p className="hint">This identity has been retired. Use a new client ID for a new registration.</p>
-      : peer.state === 'suspended' ? <p className="hint">{peer.managed ? 'Signing is suspended. Enable this client to verify both sides and restore access.' : 'An operator must resume this directory identity before you can enable access.'}</p>
-      : !peer.ready ? <p className="hint">{peer.managed && isNew ? 'The root is pinned. Activate the client’s signing key and choose Check & register.' : 'The root is pinned. Activate the client’s signing key, then check readiness again.'}</p>
-      : isNew ? <p className="hint">Saving verifies the client using its pinned directory.</p> : null}
+      : peer.state === 'suspended' ? <p className="hint">{peer.managed ? 'Signing is suspended. Enable this client to restore access.' : 'An operator must resume this directory identity before you can enable access.'}</p>
+      : isNew && peer.managed ? <p className="hint">Finish registration with the pinned root. The app can be offline.</p>
+      : !peer.ready ? <p className="hint">{peer.managed ? 'DreamSSO will check the signing keys on first contact. You can also refresh them now.' : 'Activate the client’s signing key, then refresh the keys.'}</p>
+      : isNew ? <p className="hint">Registration uses the pinned directory root.</p> : null}
     {showRefresh && <div className="form-actions">
-      <button className="btn" type="button" onClick={refresh} disabled={locked}>{peer.ready ? 'Refresh keys' : 'Check readiness'}</button>
+      <button className="btn" type="button" onClick={refresh} disabled={locked}>Refresh keys</button>
       <span className="hint" role="status">{message}</span>
     </div>}
     {error && <p role="alert" className="err">{error}</p>}

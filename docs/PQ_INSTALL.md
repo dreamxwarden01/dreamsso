@@ -12,9 +12,11 @@ Use this path for a **new** identity provider and a new Account service. It star
 | Service | Required configuration for this path |
 |---|---|
 | SSO | `ISSUER`, `ACCOUNT_PORTAL_URL`, `DATABASE_URL`, `REDIS_URL`, a new stable 32-byte hex `KEY_ENCRYPTION_KEY`, `SSO_BACKCHANNEL_V2_CLIENTS=account`, and a writable private `SETUP_TOKEN_FILE` path. Set normal WebAuthn RP ID and origins for the deployment. |
-| Account | `PUBLIC_URL` matching the SSO Account origin, `SSO_ISSUER` matching the SSO issuer, `OIDC_CLIENT_ID=account`, `OIDC_REDIRECT_URI` equal to the Account origin plus `/auth/callback`, `SSO_BACKCHANNEL_PROTOCOL=2`, `REDIS_URL` and an absolute `MTLS_STATE_FILE` in a private service-owned directory (0700). Leave `SSO_INTERNAL` unset or equal to the issuer. Leave `OIDC_CLIENT_PRIVATE_STORE_FILE` unset. |
+| Account | `PUBLIC_URL` matching the SSO Account origin, `SSO_ISSUER` matching the SSO issuer, `OIDC_CLIENT_ID=account`, `OIDC_REDIRECT_URI` equal to the Account origin plus `/auth/callback`, `SSO_BACKCHANNEL_PROTOCOL=2`, `REDIS_URL` and a private service-owned directory (0700) for the installation binding. Use an absolute `MTLS_STATE_FILE` path there, or keep the default `.mtls.json` in a private working directory. The seal lives beside that path even on installations without a certificate. Leave `SSO_INTERNAL` unset or equal to the issuer. Leave `OIDC_CLIENT_PRIVATE_STORE_FILE` unset. |
 
-## Enroll the two mTLS clients
+## Optional mTLS setup
+
+If the edge accepts normal HTTPS, skip this section. Each service follows its own outbound mTLS setting. If the edge requires client certificates, configure them before exchanging signed messages. An enabled but unusable identity stops outbound requests. The service still verifies the HTTPS server certificate and directory signatures in both modes.
 
 With the application listeners stopped, run the following commands once in **each** service's own image, using its normal UID, environment and persistent mounts. Run the request and install steps separately. Store only the public CSR and issued certificate in your local staging area.
 

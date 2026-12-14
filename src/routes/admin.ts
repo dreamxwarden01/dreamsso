@@ -17,7 +17,7 @@ import { countPasskeys } from '../webauthn.js';
 import { getJwks, rotateSigningKey, getSigningKeyStatus } from '../keys.js';
 import {readClientKeyStatus} from '../clientKeyStatus.js';
 import * as enrollment from '../directoryEnrollment.js';
-import {directoryAdmission,directorySummary} from '../clientTrust.js';
+import {directoryAdmission,directorySummary,localDirectoryAdmission} from '../clientTrust.js';
 import {currentPqRuntime} from '../pqcBootstrap.js';
 import {operationId} from '../pqc/preparedRotation.js';
 import {relayKeyControl} from '../pqc/keyControlRelay.js';
@@ -421,6 +421,10 @@ function directoryError(res:Response, error:unknown) {
 function directoryRequest(req: AdminRequest, res: Response,confirm=false) {
   const body=(req.body??{}) as Record<string,unknown>;
   const {errors,value}=validateClientInput(body,true);
+  if(!confirm){
+    // URL preview depends only on the destination and identity.
+    for(const key of Object.keys(errors))if(!['hostname','jwks_uri','jwks'].includes(key))delete errors[key];
+  }
   const id=typeof body.client_id==='string'?body.client_id:'';
   const slug=normalizeSlug(id);
   if(slug.error||slug.value!==id||id==='new'||Object.hasOwn(Object.prototype,id))errors.client_id='Use a lowercase client ID.';
@@ -428,8 +432,8 @@ function directoryRequest(req: AdminRequest, res: Response,confirm=false) {
   if(value.jwks_uri||value.jwks)errors.jwks='Do not include legacy keys when registering a directory identity.';
   if(body.hostname!==value.hostname)errors.hostname='Use the exact registered bare hostname.';
   if(Object.keys(errors).length){res.status(422).json({errors});return null;}
-  const review=enrollment.parseReview({id,hostname:value.hostname,form:value,directory:body.directory,
-    issuer:config.issuer,rpId:config.webauthnRpId,actor:req.adminSession!,allowedOrigins:process.env.SSO_DIRECTORY_BOOTSTRAP_ORIGINS},
+  const review=enrollment.parseReview({id,hostname:value.hostname,directory:body.directory,
+    issuer:config.issuer,actor:req.adminSession!},
     confirm);
   return {id,value,review};
 }
@@ -449,9 +453,8 @@ adminRouter.post('/admin/api/clients/directory/review',requireCsrf,directoryWrit
     if(runtime.peerIds().includes(id)||await existingClient(id))throw enrollment.changedClient();
     await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
     const pin=await enrollment.resolvePin(review,mtls.outboundIdentity);
-    const {ready}=await runtime.reviewPeer(pin);
     await assertDirectoryAdmin(req);
-    res.json(await enrollment.issueReview(redis,review,pin,ready));
+    res.json(await enrollment.issueReview(redis,review,pin));
   }catch(error){directoryError(res,error);}
 });
 
@@ -461,14 +464,13 @@ adminRouter.post('/admin/api/clients/:id/directory/refresh',requireCsrf,director
     if(!runtime?.hasPeer(id))throw enrollment.changedClient();
     await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
     if(runtime.isManagedPeer(id)){
-      // A pending identity can receive its first issuance only as part of the
-      // explicit registration transaction. Refresh cannot resume disabled access.
+      // Explicit checks may activate a registered peer, never an orphan or a suspended client.
       const current=await existingClient(id);
-      if(!current||current.disabled_at||current.is_system)throw enrollment.changedClient();
+      if(!current||current.disabled_at||current.is_system||new URL(current.redirect_uris[0]).origin!==runtime.peerOrigin(id))throw enrollment.changedClient();
       await runtime.refreshPeer(id,async()=>{
         await assertDirectoryAdmin(req);
         const row=await existingClient(id);
-        if(!row||row.disabled_at||row.is_system)throw enrollment.changedClient();
+        if(!row||row.disabled_at||row.is_system||new URL(row.redirect_uris[0]).origin!==runtime.peerOrigin(id))throw enrollment.changedClient();
       });
     }else{
       const message=await directoryAdmission(runtime,id,new URL(runtime.peerOrigin(id)).hostname,id===config.accountClientId);
@@ -508,23 +510,22 @@ async function reconcileManagedAccess(runtime:DirectoryRuntime,id:string,actor:s
 }
 
 async function finishManagedClient(runtime:DirectoryRuntime,id:string,value:ClientInput,req:AdminRequest,res:Response,
-  activate:(assertCurrent:()=>Promise<void>)=>Promise<{ready:boolean}>,assertReview?:()=>Promise<void>){
+  register?:(assertCurrent:()=>Promise<void>)=>Promise<void>,assertReview?:()=>Promise<void>){
   const assertCurrent=async()=>{
     await assertDirectoryAdmin(req);
     if(assertReview)await assertReview();
   };
   try{
-    const activated=await activate(assertCurrent);
+    if(register)await register(assertCurrent);
     await assertCurrent();
-    // A confirmed pin can exist before the RP has finished its first rotation.
-    // Only the original identity can resume. Never grant OAuth on a pending proof.
+    // Registration and issuance are independent. Only verified first use can
+    // install the signing pointer, after the OAuth row is committed.
     const peer=await runtime.peerStatus(id);
     if(peer.state!=='active'||peer.origin!=='https://'+value.hostname||!runtime.isManagedPeer(id))
       throw enrollment.changedClient();
-    if(!activated.ready || !peer.ready)return res.status(202).json({pending:true,peer});
     const client=await withRoleTransaction(async db=>{
       const current=await runtime.peerStatus(id);
-      if(current.state!=='active'||!current.ready||current.fingerprint!==peer.fingerprint||current.origin!==peer.origin)
+      if(current.state!=='active'||current.fingerprint!==peer.fingerprint||current.origin!==peer.origin)
         throw enrollment.changedClient();
       await assertCurrent();
       const {rows:[saved]}=await insertClient(id,value,db);
@@ -544,29 +545,28 @@ async function confirmDirectoryClient(runtime:DirectoryRuntime,req:AdminRequest,
   const request=directoryRequest(req,res,true);
   if(!request)return;
   const {id,value,review}=request;
-  const receipt=await enrollment.readReview(redis,review);
+  const receipt=review.pasted?null:await enrollment.readReview(redis,review);
+  const pin=receipt?.pin??{issuer:id,origin:review.origin,anchor:review.pasted!};
   const existing=await existingClient(id);
-  if(receipt.used){
+  if(receipt?.used||existing){
     // An exact retry can observe the result of the first attempt. A consumed
     // ticket never authorizes a second trust-store write or another OAuth row.
     if(!runtime.isManagedPeer(id))throw enrollment.invalidReview();
     const peer=await runtime.peerStatus(id);
-    if(peer.state!=='active'||peer.fingerprint!==receipt.fingerprint||peer.origin!==review.origin)
+    if(peer.state!=='active'||peer.fingerprint!==enrollment.rootFingerprint(pin.anchor)||peer.origin!==review.origin)
       throw enrollment.changedClient();
-    if(!existing)return res.status(202).json({pending:true,peer});
+    if(!existing)throw enrollment.changedClient();
     const stored=validateClientInput(decomposeRow(existing),true);
     if(existing.is_system||existing.disabled_at||Object.keys(stored.errors).length||JSON.stringify(value)!==JSON.stringify(stored.value))
       throw enrollment.changedClient();
     return res.status(201).json({client:decomposeRow(existing),peer});
   }
-  if(existing||runtime.peerIds().includes(id))throw enrollment.changedClient();
+  if(runtime.peerIds().includes(id))throw enrollment.changedClient();
   const actor=req.adminSession!.userSub;
-  await enrollment.checkReviewBudget(redis,actor);
-  const pin=await enrollment.resolvePin(review,mtls.outboundIdentity);
   await assertDirectoryAdmin(req);
-  await receipt.claim(pin);
+  await receipt?.claim();
   return finishManagedClient(runtime,id,value,req,res,
-    guard=>runtime.enrollPeer(pin,actor,guard),receipt.assertCurrent);
+    guard=>runtime.enrollPeer(pin,actor,guard),receipt?.assertCurrent);
 }
 
 adminRouter.post('/admin/api/clients', requireCsrf,directoryWrite,async (req: AdminRequest, res: Response) => {
@@ -584,14 +584,12 @@ adminRouter.post('/admin/api/clients', requireCsrf,directoryWrite,async (req: Ad
     if(runtime&&slug.value===config.accountClientId)errors.client_id='This client ID is reserved.';
     if(Object.keys(errors).length)return res.status(422).json({errors});
     if(runtime){
-      await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
       if(runtime.isManagedPeer(slug.value)){
         if(await existingClient(slug.value)||!runtime.hasPeer(slug.value)||runtime.peerOrigin(slug.value)!=='https://'+value.hostname)
           throw enrollment.changedClient();
-        return await finishManagedClient(runtime,slug.value,value,req,res,
-          guard=>runtime.refreshPeer(slug.value,guard));
+        return await finishManagedClient(runtime,slug.value,value,req,res);
       }
-      const message=await directoryAdmission(runtime,slug.value,value.hostname);
+      const message=await localDirectoryAdmission(runtime,slug.value,value.hostname);
       if(message)return res.status(422).json({errors:{client_id:message}});
       await assertDirectoryAdmin(req);
     }else if(value.jwks_uri){
@@ -779,20 +777,18 @@ adminRouter.post('/admin/api/clients/:id/enable', requireCsrf, directoryWrite, a
       if (!client)return res.status(404).json({error:'not_found'});
       if (client.is_system)return res.status(409).json({error:'system_client'});
       if(!client.disabled_at)return res.status(204).end();
-      await enrollment.checkReviewBudget(redis,actor);
       const hostname=new URL(client.redirect_uris[0]).hostname;
       if(runtime.isManagedPeer(id)){
         if(!runtime.hasPeer(id)||runtime.peerOrigin(id)!=='https://'+hostname)throw enrollment.changedClient();
         resuming=true;
-        const result=await runtime.resumePeer(id,actor,async()=>{
+        await runtime.resumePeer(id,async()=>{
           await assertDirectoryAdmin(req);
           const row=await existingClient(id);
           if(!row?.disabled_at||row.is_system||new URL(row.redirect_uris[0]).hostname!==hostname)
             throw enrollment.changedClient();
         });
-        if(!result.ready)throw new ClientDeliveryError(409,'directory_not_ready');
       }else{
-        const error=await directoryAdmission(runtime,id,hostname);
+        const error=await localDirectoryAdmission(runtime,id,hostname);
         if(error)return res.status(409).json({error:'directory_not_ready'});
       }
       await assertDirectoryAdmin(req);
@@ -800,7 +796,7 @@ adminRouter.post('/admin/api/clients/:id/enable', requireCsrf, directoryWrite, a
     await withRoleTransaction(async db=>{
       if(runtime?.isManagedPeer(id)){
         const peer=await runtime.peerStatus(id);
-        if(peer.state!=='active'||!peer.ready)throw enrollment.changedClient();
+        if(peer.state!=='active')throw enrollment.changedClient();
         await assertDirectoryAdmin(req);
       }
       await setClientEnabled(db,id,true);

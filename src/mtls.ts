@@ -1,6 +1,6 @@
 import 'reflect-metadata'; // @peculiar/x509's CJS build needs the polyfill loaded first
 import * as x509 from '@peculiar/x509';
-import { webcrypto, X509Certificate, createPublicKey, randomBytes } from 'node:crypto';
+import { webcrypto, X509Certificate, createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
 import { getSetting, setSetting, getSecretSetting, setSecretSetting } from './settings.js';
 
 x509.cryptoProvider.set(webcrypto as Crypto);
@@ -103,18 +103,26 @@ function validateCertAgainstKey(certPem: string, keyPem: string): Validation {
   return { ok: true, chain };
 }
 
+async function checkedIdentity(cert:string) {
+  const key=await getSecretSetting(K.activeKey);
+  const leaf=new X509Certificate(cert);
+  if (!key || !(Date.now()>=Date.parse(leaf.validFrom) && Date.now()<Date.parse(leaf.validTo)) ||
+    !leaf.checkPrivateKey(createPrivateKey(key))) throw Error('mtls_identity_unavailable');
+  return {cert,key};
+}
+
 export async function getStatus(): Promise<Record<string, unknown>> {
   const cert = await getSetting(K.cert);
-  if (!cert) {
-    return {
-      state: 'not_configured',
-      enforce: false,
-      pending: !!(await getSecretSetting(K.pendingKey)),
-    };
-  }
-  const info = certInfo(cert);
   const enforce = (await getSetting(K.enforce, 'false')) === 'true';
-  return { state: 'configured', enforce: enforce && !info.expired, ...info };
+  if (cert) {
+    try {
+      const info=certInfo(cert);
+      if(!info.expired)await checkedIdentity(cert);
+      return { state: 'configured', enforce, ...info };
+    }
+    catch { /* Keep reset and explicit opt-out available after a bad import. */ }
+  }
+  return {state:'not_configured', enforce, pending:!!(await getSecretSetting(K.pendingKey))};
 }
 
 // Generate a fresh key + CSR as PENDING — the active key/cert (if any) stay
@@ -147,8 +155,8 @@ export async function installCert(certPem: unknown): Promise<{ ok: false; reason
   await setSetting(K.cn, info.cn ?? '');
   // Auto-enable enforcement on EVERY valid install — setup or renew (product
   // decision: a new cryptographically valid cert should be immediately active).
-  // validateCertAgainstKey already proved key-match + not-expired; getStatus/
-  // outboundIdentity still mask it off if the cert later expires.
+  // validateCertAgainstKey already proved key-match + not-expired; getStatus reports expiry and
+  // outbound requests fail closed until renewal or an explicit opt-out.
   await setSetting(K.enforce, 'true');
   return { ok: true, ...info };
 }
@@ -157,7 +165,10 @@ export async function setEnforce(enabled: boolean): Promise<{ ok: true } | { ok:
   if (enabled) {
     const cert = await getSetting(K.cert);
     if (!cert) return { ok: false, reason: 'not_configured' };
-    if (certInfo(cert).expired) return { ok: false, reason: 'expired' };
+    try {
+      if (certInfo(cert).expired) return { ok: false, reason: 'expired' };
+      await checkedIdentity(cert);
+    } catch { return {ok:false,reason:'invalid_identity'}; }
   }
   await setSetting(K.enforce, enabled ? 'true' : 'false');
   return { ok: true };
@@ -175,9 +186,10 @@ export async function reset(): Promise<void> {
 // Material for the outbound S2S dispatcher (s2sFetch): null unless enforcement
 // is on and a live cert + key are present.
 export async function outboundIdentity(): Promise<{ cert: string; key: string } | null> {
-  if ((await getSetting(K.enforce, 'false')) !== 'true') return null;
+  const mode = await getSetting(K.enforce,'false');
+  if(mode==='false')return null;
+  if(mode!=='true')throw Error('mtls_identity_unavailable');
   const cert = await getSetting(K.cert);
-  const key = await getSecretSetting(K.activeKey);
-  if (!cert || !key || certInfo(cert).expired) return null;
-  return { cert, key };
+  if (!cert) throw Error('mtls_identity_unavailable');
+  return checkedIdentity(cert);
 }

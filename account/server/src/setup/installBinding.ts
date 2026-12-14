@@ -36,7 +36,8 @@ export function checkAccountBinding(id: Identity, env: NodeJS.ProcessEnv): void 
   // A retained seal must close the legacy installer even if both PQ flags were lost.
   const file = sealFile(env);
   if (!fs.lstatSync(file, {throwIfNoEntry:false}) && !id.pqFreshInstall) return;
-  if (env.PQC_REQUIRED !== '1' || !id.pqFreshInstall || !env.MTLS_STATE_FILE)
+  if (env.PQC_REQUIRED !== '1' || !id.pqFreshInstall ||
+      (env.MTLS_STATE_FILE !== undefined && !path.isAbsolute(env.MTLS_STATE_FILE)))
     throw Error('pq_install_binding_required');
   const paths = configuredTrustPaths(env);
   if (!paths) throw Error('pq_install_binding_required');

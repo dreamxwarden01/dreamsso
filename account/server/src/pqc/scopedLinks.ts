@@ -3,7 +3,7 @@ import { requirePqc } from './errors.js';
 import { advanceReceiverFloor, persistReceiverFloor, upgradeReceiverFloor, validateTrustFloor } from './policy.js';
 import { RequestVerifier, candidateIssuer } from './scopedChallenge.js';
 import { SCOPED_DIRECTORY_CHALLENGE_PATH, validateAnchor } from './schema.js';
-import { initialFloor, validatePin, type ManagedPeers } from './managedPeers.js';
+import type { ManagedPeers } from './managedPeers.js';
 import type { LocalPublisher } from './localPublisher.js';
 import type { PeerPin, RuntimeTrustConfig } from './runtimeConfig.js';
 import type { ClockGuard, TrustFloorStore, TrustFloor, VerifiedDirectory } from './types.js';
@@ -24,7 +24,6 @@ export class ScopedLinks {
   readonly #active = new Set<string>();
   readonly #verifier=new RequestVerifier();
   readonly #options:LinkOptions;
-  readonly #requests=new Set<DirectoryClient>();
   #closed=false;
   constructor(options:LinkOptions){this.#options=options;}
   get managed(){return this.#options.managed;}
@@ -40,14 +39,14 @@ export class ScopedLinks {
       this.#active.add(id);
     }else requirePqc(!this.#active.has(id),'directory_profile_rollback');
   }
-  #client(pin:PeerPin,floors:TrustFloorStore,managed:boolean,review=false){
+  #client(pin:PeerPin,floors:TrustFloorStore,managed:boolean){
     const options=this.#options;
     const transport=managed?options.registration?.(pin.origin):options.transport;
     requirePqc(transport&&!this.#closed,'directory_transport_unavailable');
     return new DirectoryClient({requester:options.config.issuer,clock:options.clock,floors,
       issuers:[{issuer:pin.issuer,anchor:pin.anchor,challengeUrl:pin.origin+SCOPED_DIRECTORY_CHALLENGE_PATH,version:2,
         signChallenge:challenge=>options.publisher.signRequest(challenge)}],transport,
-      confirmClock:review?async()=>{}:options.confirmClock,...(options.wait?{wait:options.wait}:{}),
+      confirmClock:options.confirmClock,...(options.wait?{wait:options.wait}:{}),
       ...(!managed?{persistVerified:(value:VerifiedDirectory)=>this.#acceptStatic(value)}:{})});
   }
   async #acceptStatic(value:VerifiedDirectory) {
@@ -92,21 +91,6 @@ export class ScopedLinks {
     const transport=this.#options.registration?.(origin);
     requirePqc(transport,'directory_transport_unavailable');return transport;
   }
-  async review(candidate:PeerPin) {
-    const pin=validatePin(candidate),settings=this.#options.config;
-    requirePqc(this.managed&&!settings.peers.some(peer=>peer.issuer===pin.issuer||peer.origin===pin.origin||
-      peer.anchor.publicKey.kid===pin.anchor.publicKey.kid)&&pin.issuer!==settings.issuer&&pin.anchor.publicKey.kid!==settings.ownAnchor.publicKey.kid,'managed_reserved_identity');
-    let floor=initialFloor(pin,settings.issuer);
-    const client=this.#client(pin,{
-      read:async()=>({generation:'0',floor}),compareAndSwap:async(_id,_gen,next)=>{floor=next;return true;}
-    },true,true);
-    this.#requests.add(client);
-    try{
-      const result=await client.getVerified(pin.issuer);
-      const ready=result.snapshot.keys.some(key=>key.state==='active'&&RP_PURPOSES.every(p=>key.purposes.includes(p)));
-      return {ready,floor};
-    }finally{this.#requests.delete(client);await client.close();}
-  }
   async answer(token:string){
     const id=candidateIssuer(token),{config,clock,publisher}=this.#options;
     const request=await this.#verifier.verify(token,validateAnchor(this.pin(id).anchor),config.issuer,()=>clock.read());
@@ -122,7 +106,7 @@ export class ScopedLinks {
   }
   async close(){
     this.#closed=true;
-    await Promise.allSettled([...this.#requests,...this.#clients.values()].map(client=>client.close()));
+    await Promise.allSettled([...this.#clients.values()].map(client=>client.close()));
     await this.managed?.close();
   }
 }

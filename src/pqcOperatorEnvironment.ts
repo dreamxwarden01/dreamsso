@@ -1,6 +1,6 @@
 import {createDirectoryTransport} from './directoryTransport.js';
 import pg from 'pg';
-import {createDecipheriv} from 'node:crypto';
+import {operatorIdentity} from './ops/operatorIdentity.js';
 import {createOperatorApplication,existingOperatorEnv,existingOperatorKek,operatorOrigin} from './pqc/operatorApplication.js';
 import {lazyOperatorTransport} from './pqc/operatorTransport.js';
 import {loadRuntimeTrustConfig} from './pqc/runtimeConfig.js';
@@ -23,17 +23,14 @@ export async function createOperatorEnvironment():Promise<OperatorApplication>{
    const target=(await db.query('SELECT current_database() AS database,current_schema() AS schema')).rows[0],expected=decodeURIComponent(new URL(env.DATABASE_URL).pathname.slice(1));
    requirePqc(expected&&target.database===expected&&target.schema==='public','operator_database_target');
    const rows=(await db.query("SELECT key,value FROM settings WHERE key IN ('mtls_enforce','mtls_cert','mtls_private_key')")).rows;
-   requirePqc(rows.length===3,'operator_mtls_unavailable');values=Object.fromEntries(rows.map(row=>[row.key,row.value]));
+   values=Object.fromEntries(rows.map(row=>[row.key,row.value]));
   }finally{await db.query('ROLLBACK').catch(()=>{});db.release(true);}}finally{await pool.end();}
-  requirePqc(values.mtls_enforce==='true'&&typeof values.mtls_cert==='string'&&typeof values.mtls_private_key==='string'&&values.mtls_private_key.startsWith('enc:v1:'),'operator_mtls_unavailable');
-  const sealed=Buffer.from(values.mtls_private_key.slice(7),'base64');requirePqc(sealed.length>28&&sealed.length<=16384,'operator_mtls_unavailable');
-  const decipher=createDecipheriv('aes-256-gcm',app.sealing.key,sealed.subarray(0,12));decipher.setAuthTag(sealed.subarray(12,28));
-  let head:Buffer|undefined;try{head=decipher.update(sealed.subarray(28));const secret=Buffer.concat([head,decipher.final()]);return{cert:values.mtls_cert,key:secret,origins:pin.peers.map(peer=>peer.origin),dispose:()=>secret.fill(0)};}finally{head?.fill(0);sealed.fill(0);}
+  return operatorIdentity(values,app.sealing.key,pin.peers.map(peer=>peer.origin));
  };
  const transport=lazyOperatorTransport(loadIdentity);
  const registration=(origin:string)=>createDirectoryTransport(origin,async()=>{
    const id=await loadIdentity();
-   try{return {cert:id.cert,key:id.key.toString('utf8')};}finally{id.dispose();}
+   try{return id.mtls?{cert:id.cert,key:id.key.toString('utf8')}:null;}finally{id.dispose();}
  });
  try{
   requirePqc(env.ISSUER&&env.SSO_BACKCHANNEL_V2_CLIENTS?.trim(),'operator_protocol_required');

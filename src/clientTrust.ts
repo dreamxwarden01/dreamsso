@@ -13,13 +13,20 @@ export async function directorySummary(runtime: Pick<PqRuntime,'peerStatuses'|'r
   });
 }
 
-/** Only operator-installed identities can use directory registration. Never
- * accept an anchor, issuer origin or algorithm preference from the browser. */
+/** An existing static pin is already trusted. Registration checks local
+ * membership and hostname. Proofs are needed only for actual communication. */
+export async function localDirectoryAdmission(runtime:Pick<Directory,'peerIds'|'peerStatus'>,id:string,hostname:string) {
+  if(!runtime.peerIds().includes(id))return 'Add this client to the signing directory first.';
+  const peer=await runtime.peerStatus(id);
+  if(peer.state!=='active')return 'This directory participant is inactive.';
+  return peer.origin==='https://'+hostname?null:'Use the hostname registered in the signing directory.';
+}
+
 export async function directoryAdmission(runtime: Directory, id: string, hostname: string, account = false): Promise<string | null> {
   if (!runtime.peerIds().includes(id)) return 'Add this client to the signing directory first.';
   try {
     const before = await runtime.peerStatus(id);
-    if (before.state !== 'active' || !before.ready) return 'Complete the signing directory setup first.';
+    if (before.state !== 'active') return 'Complete the signing directory setup first.';
     if (before.origin !== 'https://' + hostname) return 'Use the hostname registered in the signing directory.';
     const proof = await runtime.performReadiness(id,'active',{freshDirectory:true});
     requireFreshVerifiedReadinessProof(proof);

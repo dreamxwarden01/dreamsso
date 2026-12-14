@@ -13,7 +13,7 @@ protocol versions and signed back-channel event versions are separate.
 2. Give the application its own persistent directory signing identity. Pin
    the issuer's existing directory root and origin at the RP. Never trust a
    key from an unauthenticated request, token header or arbitrary redirect.
-   Configure mutual TLS and a trusted host clock. Start the isolated directory
+   Use a trusted host clock and follow the deployment’s mTLS setting. Start the isolated directory
    listener before opening business endpoints.
 3. Serve the public directory root at `GET /pq-directory/v2/jwks`. Return
    `issuer` (the client ID), `anchor_epoch` (initially the string `1`) and
@@ -26,9 +26,10 @@ protocol versions and signed back-channel event versions are separate.
    message type select the protocol. Keep legacy and scoped message types
    separate. In particular, the path segment v1 does not select a weaker
    signing algorithm.
-5. Confirm the RP root in DreamSSO. The pending record allows authenticated
-   directory and readiness exchanges. It grants no OAuth registration.
-   Complete the RP's staged and active key checks, then finish registration.
+5. Register the RP and pin its root in DreamSSO. Paste works before the
+   RP listener starts. Fetch contacts only the HTTPS root resource.
+   Complete the RP's staged and active key checks. The first business exchange
+   verifies the pinned directory and active readiness before allowing use.
    The active responder must support client assertions, event envelopes,
    event receipts and access-state queries. Confirm role synchronization and
    a real login after commissioning. No other application's key must rotate

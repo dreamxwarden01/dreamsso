@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {readMtlsState,selectMtlsIdentity} from './mtlsIdentity.js';
 import {createOperatorApplication,existingOperatorEnv,operatorOrigin,readOperatorFile} from './pqc/operatorApplication.js';
 import {lazyOperatorTransport} from './pqc/operatorTransport.js';
 import {loadRuntimeTrustConfig} from './pqc/runtimeConfig.js';
@@ -15,11 +16,12 @@ export async function createOperatorEnvironment():Promise<OperatorApplication>{
  let app:OperatorApplication;
  const transport=lazyOperatorTransport(async()=>{
   const pins=loadRuntimeTrustConfig(app.paths.file);requirePqc(pins.peers.length===1&&pins.peers[0]!.issuer===env.SSO_ISSUER,'operator_identity_mismatch');
-  const bytes=readOperatorFile(env.MTLS_STATE_FILE??path.resolve(process.cwd(),'.mtls.json'),128*1024);
-  try{const state=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(bytes));
-   requirePqc(state&&state.enforce===true&&typeof state.cert==='string'&&typeof state.key==='string','operator_mtls_unavailable');
-   const key=Buffer.from(state.key);return{cert:state.cert,key,origins:pins.peers.map(peer=>peer.origin),dispose:()=>key.fill(0)};
-  }finally{bytes.fill(0);}
+  const origins=pins.peers.map(peer=>peer.origin);
+  const state=readMtlsState(env.MTLS_STATE_FILE??path.resolve(process.cwd(),'.mtls.json'),readOperatorFile);
+  const identity=selectMtlsIdentity(state);
+  if(!identity)return{mtls:false as const,origins,dispose(){}};
+  const key=Buffer.from(identity.key);
+  return{cert:identity.cert,key,origins,dispose:()=>key.fill(0)};
  });
  try{app=createOperatorApplication({requirePqOnly:env.PQC_FRESH_INSTALL==='1',service:'account',env,origin:operatorOrigin(env.PUBLIC_URL),expectedIssuer:env.OIDC_CLIENT_ID||'account',sealing:{mode:'os-protected'},transport:transport.request,close:()=>transport.close()});return app;}catch(error){await transport.close();throw error;}
 }
