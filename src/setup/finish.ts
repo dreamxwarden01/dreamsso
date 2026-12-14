@@ -4,6 +4,7 @@ import { pool } from '../db.js';
 import { SYSTEM_ROLES, PERMISSIONS } from '../rbac/catalog.js';
 import { sealSecret } from '../secretbox.js';
 import { passwordComplexityOk } from '../routes/security.js';
+import { requireEmptyInstallation, type PqInstall } from './pqInstall.js';
 import { markComplete } from './state.js';
 import { clearSetupToken } from './token.js';
 import { startLoginFlow } from '../oidc/loginFlow.js';
@@ -57,22 +58,28 @@ export function validateFinish(input: FinishInput): Record<string, string> {
 
 // The finish transaction — one atomic commit: seed the RBAC catalog, create the
 // first identity + promote it to superadmin, register the `account` client via
-// jwks_uri, and persist the site/email settings + the setup_complete marker. Then
+// the pinned directory or legacy jwks_uri, and persist the site/email settings + the setup_complete marker. Then
 // flip the RAM latch and burn the setup token. createSession is the caller's job
 // (it needs res). Assumes validateFinish passed.
-export async function runFinishTransaction(input: FinishInput): Promise<{ sub: string; loginFlowGeneration: string }> {
+export async function runFinishTransaction(input: FinishInput, pq?: PqInstall): Promise<{ sub: string; loginFlowGeneration: string }> {
   const username = str(input.username);
   const displayName = str(input.displayName);
   const email = str(input.email);
   const siteName = str(input.siteName);
   const portal = str(input.accountPortalUrl).replace(/\/+$/, '');
+  if (pq && portal !== pq.accountOrigin) throw Error('pq_install_origin_mismatch');
   const sub = uuidv7();
   const hash = await argon2.hash(String(input.password), { type: argon2.argon2id });
 
+  if (pq) await pq.verify();
   const c = await pool.connect();
   let loginFlowGeneration: string;
   try {
     await c.query('BEGIN');
+    if (pq) {
+      await c.query('LOCK TABLE identities, oauth_clients, signing_keys, settings IN SHARE ROW EXCLUSIVE MODE');
+      await requireEmptyInstallation(c);
+    }
 
     // RBAC catalog (idempotent) — supersedes scripts/seed-rbac.ts.
     for (const r of SYSTEM_ROLES) {
@@ -100,8 +107,7 @@ export async function runFinishTransaction(input: FinishInput): Promise<{ sub: s
     );
     await c.query(`INSERT INTO user_org_roles (user_sub, org_role_slug) VALUES ($1, 'superadmin')`, [sub]);
 
-    // The account console client — jwks_uri only (BFF self-serves its public key;
-    // the SSO fetches it lazily at /token). Clears any inline jwks on re-run.
+    // Both legacy key columns are empty only after pinned Account verification.
     await c.query(
       `INSERT INTO oauth_clients
          (client_id, name, is_first_party, entry_policy, redirect_uris, post_logout_redirect_uris,
@@ -116,7 +122,7 @@ export async function runFinishTransaction(input: FinishInput): Promise<{ sub: s
         [`${portal}/auth/callback`],
         [`${portal}/`],
         `${portal}/backchannel/events`,
-        `${portal}/.well-known/jwks.json`,
+        pq ? null : `${portal}/.well-known/jwks.json`,
       ],
     );
 
@@ -133,6 +139,11 @@ export async function runFinishTransaction(input: FinishInput): Promise<{ sub: s
       await putSetting('mail_from', str(input.mailFrom));
       await putSetting('cf_account_id', str(input.cfAccountId));
       await putSetting('cf_api_token', ENC_PREFIX + sealSecret(String(input.cfApiToken)).toString('base64'));
+    }
+    if (pq) {
+      if (!/^[a-f0-9]{64}$/.test(pq.binding)) throw Error('pq_install_binding_required');
+      await putSetting('pq_only_install', '1');
+      await putSetting('pq_install_binding', pq.binding);
     }
     await putSetting('setup_complete', new Date().toISOString());
 

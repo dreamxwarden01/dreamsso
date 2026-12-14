@@ -118,3 +118,24 @@ test('invalid clocks, modes, missing directories and unsafe permission states fa
   fs.unlinkSync(intent);fs.symlinkSync(path.join(parent,'missing'),intent);await assert.rejects(tool.inspectInitial(request),code('provision_unavailable'));assert.equal(generated,0);
  }finally{tool.close();fs.rmSync(parent,{recursive:true,force:true});}
 });
+
+test('a PQ-only initial plan binds both directions and cannot be replayed as a legacy request', async () => {
+ const f=await fixture('aes-256-gcm');
+ try {
+  f.request.pqOnly=true;
+  await f.prepare();
+  const {pqOnly,...changed}=f.request;
+  await assert.rejects(f.tool.prepareInitial(changed),code('provision_conflict'));
+  await f.tool.publishInitial(f.request,'/root/pins','classical-integrity-at-bootstrap');
+  const paths=runtimeStatePaths(f.directory,f.request.issuer);
+  const receiver=JSON.parse(f.files.values.get(paths.receiver(f.request.peers[0]!.issuer))!.toString());
+  assert.equal(receiver.value.peers[f.request.issuer].policy,'pq_only');
+  const {decodePrivateStore,clearPrivateStore}=await import('../../src/pqc/privateStore.js');
+  const store=await decodePrivateStore(f.files.values.get(paths.purpose)!,{issuer:f.request.issuer,storeId:f.request.storeId,sealing:f.options.sealing});
+  try {
+   const snapshot=store.state.snapshot as {peers:Record<string,{policy:string}>};
+   assert.equal(snapshot.peers[f.request.peers[0]!.issuer]!.policy,'pq_only');
+   assert.deepEqual(store.slots.map(row=>row.role),['directory']);
+  } finally {clearPrivateStore(store);}
+ } finally {f.close();}
+});

@@ -44,9 +44,15 @@ export interface MutationReceipt {
   sourceGeneration: string;
   sourceDigest: string;
 }
+export type PeerChange = 'add' | 'suspend' | 'resume' | 'remove';
+export interface PeerMembership { pinsDigest: string; suspended: string[]; removed: string[] }
+export function memberState(membership: PeerMembership | undefined, issuer: string) {
+  return membership?.removed.includes(issuer) ? 'removed' : membership?.suspended.includes(issuer) ? 'suspended' : 'active';
+}
 export interface PublisherState extends Record<string, unknown> {
   version: 1;
   snapshot: DirectorySnapshot;
+  membership?: PeerMembership;
   issuance: Issuance;
   retirements: Record<string, RetirementRecord>;
   rotation: RotationRecord | null;
@@ -223,7 +229,7 @@ function retirement(value: unknown): RetirementRecord {
     bootId: value.bootId, retiredAtMonotonicMs: Number(value.retiredAtMonotonicMs) };
 }
 function validatePublisherState(value: unknown): PublisherState {
-  members(value, ['version', 'snapshot', 'issuance', 'retirements', 'rotation', 'lastRotation', 'lastMutation'], 'publisher_state_shape');
+  members(value, ['version', 'snapshot', 'issuance', 'retirements', 'rotation', 'lastRotation', 'lastMutation', ...(record(value) && Object.hasOwn(value,'membership') ? ['membership'] : [])], 'publisher_state_shape');
   requirePqc(value.version === 1, 'publisher_state_version');
   const snapshot = validateDirectorySnapshot(value.snapshot);
   requirePqc(record(value.issuance) && same(Object.keys(value.issuance).sort(), Object.keys(snapshot.peers).sort()), 'publisher_issuance_peers');
@@ -257,11 +263,23 @@ function validatePublisherState(value: unknown): PublisherState {
   let lastMutation: MutationReceipt | null = null;
   if (value.lastMutation !== null) {
     members(value.lastMutation, ['id', 'kind', 'requestDigest', 'sourceGeneration', 'sourceDigest'], 'publisher_mutation_shape');
-    requirePqc(uuid(value.lastMutation.id) && ['stage', 'ack', 'activate', 'switch', 'retire', 'prune', 'revoke', 'policy'].includes(String(value.lastMutation.kind)), 'publisher_operation_invalid');
+    requirePqc(uuid(value.lastMutation.id) && ['stage', 'ack', 'activate', 'switch', 'retire', 'prune', 'revoke', 'policy', 'membership'].includes(String(value.lastMutation.kind)), 'publisher_operation_invalid');
     lastMutation = { id: value.lastMutation.id, kind: value.lastMutation.kind as string,
       requestDigest: digest(value.lastMutation.requestDigest), sourceGeneration: counter(value.lastMutation.sourceGeneration, true), sourceDigest: digest(value.lastMutation.sourceDigest) };
   }
   const result: PublisherState = { version: 1, snapshot, issuance, retirements, rotation: current, lastRotation: last, lastMutation };
+  if (Object.hasOwn(value, 'membership')) {
+    const meta = value.membership;
+    members(meta, ['pinsDigest', 'suspended', 'removed'], 'publisher_membership_shape');
+    requirePqc(Array.isArray(meta.suspended) && Array.isArray(meta.removed), 'publisher_membership_shape');
+    const suspended = meta.suspended.map(principal), removed = meta.removed.map(principal);
+    const blocked = [...suspended, ...removed];
+    requirePqc(new Set(blocked).size === blocked.length && blocked.every(peer =>
+      Object.hasOwn(snapshot.peers, peer) && snapshot.peers[peer]!.policy === 'pq_only'
+      && BUSINESS_PURPOSES.every(purpose => issuance[peer]![purpose] === null) && !current?.peers.includes(peer)),
+      'publisher_membership_invalid');
+    result.membership = { pinsDigest: digest(meta.pinsDigest), suspended, removed };
+  }
   canonicalJson(result, { maxBytes: PRIVATE_STATE_MAX_BYTES }); return result;
 }
 /** Pure operator input builder. It neither generates keys nor writes a file. */
@@ -373,9 +391,9 @@ export class LocalPublisher {
   }
   /** Startup admission only: no CAS/provision, clock confirmation or peer work.
    * Durable reads may fsync existing bytes, but never advance a content floor. */
-  async inspectLocal(): Promise<{ generation: string; digest: string; snapshot: DirectorySnapshot; reconciliation: 'serve' | 'advance_floor' }> {
+  async inspectLocal(): Promise<{ membership?: PeerMembership; issuance: Issuance; generation: string; digest: string; snapshot: DirectorySnapshot; reconciliation: 'serve' | 'advance_floor' }> {
     const loaded = await this.#load();
-    try { return { generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
+    try { return { ...(loaded.state.membership ? {membership:clone(loaded.state.membership)} : {}), issuance: clone(loaded.state.issuance), generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
       reconciliation: publisherReconciliation(loaded.state.snapshot, this.#floor().value) }; }
     finally { clearPrivateStore(loaded.store); }
   }
@@ -387,6 +405,7 @@ export class LocalPublisher {
   }
   #selected(state: PublisherState, peer: string, purpose: SignaturePurpose): string | null {
     requirePqc(Object.hasOwn(state.snapshot.peers, principal(peer)) && SIGNATURE_PURPOSES.includes(purpose), 'publisher_signature_context');
+    requirePqc(memberState(state.membership, peer) === 'active', 'publisher_peer_inactive');
     if (purpose !== 'key-readiness') {
       const selected = state.issuance[peer]![purpose]!;
       requirePqc(!record(selected), 'publisher_issuance_blocked');
@@ -532,6 +551,44 @@ export class LocalPublisher {
       }
     }
   }
+  /** Operator-only, under maintenance admission. All changes preserve the directory root,
+   * historical peer floors and revocations. No peer inherits another peer's issuance. */
+  async changePeer(input: MutationInput & { peer: string; change: PeerChange; previousPinsDigest: string;
+    pinsDigest: string; prepare: () => Promise<void>; guard: () => void }): Promise<MutationResult> {
+    const { change, prepare, guard } = input, peer = principal(input.peer);
+    const previousPinsDigest = digest(input.previousPinsDigest), pinsDigest = digest(input.pinsDigest);
+    requirePqc(['add','suspend','resume','remove'].includes(change) && (change === 'add') === (previousPinsDigest !== pinsDigest),
+      'publisher_membership_invalid');
+    const check = () => {
+      guard();
+      requirePqc(validateClockReading(this.#options.clock.read()).wallTimeTrusted, 'time_uncertain');
+    };
+    check();
+    return this.#mutate('membership', input, { peer, change, previousPinsDigest, pinsDigest }, async loaded => {
+      const state = loaded.state;
+      requirePqc(!state.rotation && peer !== state.snapshot.issuer, 'publisher_rotation_busy');
+      const metadata = state.membership ?? {pinsDigest:previousPinsDigest, suspended:[], removed:[]};
+      requirePqc(metadata.pinsDigest === previousPinsDigest, 'publisher_membership_conflict');
+      const prior = memberState(metadata, peer);
+      const known = Object.hasOwn(state.snapshot.peers, peer);
+      if (change === 'add') {
+        requirePqc(!known && !Object.hasOwn(Object.prototype,peer), 'publisher_peer_exists');
+        state.snapshot.peers[peer] = {policy:'pq_only'};
+      } else {
+        requirePqc(known && state.snapshot.peers[peer]!.policy === 'pq_only' &&
+          prior === (change === 'suspend' ? 'active' : 'suspended'), 'publisher_peer_transition');
+        if (change === 'suspend') metadata.suspended.push(peer);
+        else metadata.suspended = metadata.suspended.filter(item => item !== peer);
+        if (change === 'remove') metadata.removed.push(peer);
+      }
+      state.membership = {...metadata, pinsDigest};
+      state.issuance[peer] = Object.fromEntries(BUSINESS_PURPOSES.map(purpose => [purpose, null]));
+      this.#publish(state);
+      check();
+      await prepare();
+      return check;
+    });
+  }
   async stage(input: MutationInput & { slot: PrivateSlot; purposes: SignaturePurpose[]; peers: string[] }): Promise<MutationResult> {
     input = { ...input };
     const slot = await validatePrivateSlot(input.slot);
@@ -545,7 +602,7 @@ export class LocalPublisher {
         requirePqc(state.rotation === null && state.snapshot.keys.length < MAX_DIRECTORY_KEYS, 'publisher_rotation_busy');
         requirePqc(!state.snapshot.keys.some(key => key.publicKey.kid === slot.publicJwk.kid)
           && !state.snapshot.revokedKids.includes(slot.publicJwk.kid), 'publisher_key_reused');
-        requirePqc(peers.every(peer => Object.hasOwn(state.snapshot.peers, peer)), 'publisher_peer_missing');
+        requirePqc(peers.every(peer => Object.hasOwn(state.snapshot.peers, peer) && memberState(state.membership, peer) === 'active'), 'publisher_peer_missing');
         state.snapshot.keys.push({ publicKey: slot.publicJwk, state: 'staged', purposes: [...allowed, 'key-readiness'].sort() as SignaturePurpose[] });
         loaded.store.slots.push({ ...slot, privateDer: Buffer.from(slot.privateDer) });
         this.#publish(state);

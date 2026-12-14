@@ -228,3 +228,19 @@ test('all close callers wait for in-flight mutation settlement before sealing ma
  await Promise.resolve();await Promise.resolve();assert.equal(f.a.disposeCalls,0);assert.equal(settled,false);assert.equal(closes,1);
  release();await Promise.all([first,second]);assert.equal(f.a.disposeCalls,1);assert.equal(settled,true);
 });
+
+test('registration requires a fresh reply from an active, fully capable PQ-only responder', async t => {
+  for (const scenario of ['staged','legacy-compatible','missing-purpose','active']) {
+    const f = await runtimePair();
+    t.after(f.close);
+    f.publish(f.b, snapshot => {
+      if (scenario !== 'legacy-compatible') snapshot.peers[f.a.issuer]!.policy = 'pq_only';
+      if (scenario === 'staged') snapshot.keys[0]!.state = 'staged';
+      if (scenario !== 'missing-purpose') snapshot.keys[0]!.purposes.push('client-assertion');
+    });
+    const proof = await f.a.runtime.performReadiness(f.b.issuer,'active',{freshDirectory:true});
+    const result = f.a.runtime.assertPeerActivation(f.b.issuer,proof,['client-assertion']);
+    if (scenario === 'active') await result;
+    else await assert.rejects(result);
+  }
+});

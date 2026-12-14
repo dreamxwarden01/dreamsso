@@ -10,8 +10,14 @@ import { fileURLToPath } from 'node:url';
 // these fields at request time, so late population is safe.
 
 const issuer = process.env.SSO_ISSUER ?? '';
+if (process.env.PQC_FRESH_INSTALL !== undefined &&
+    (process.env.PQC_FRESH_INSTALL !== '1' || process.env.PQC_REQUIRED !== '1' ||
+      process.env.OIDC_CLIENT_PRIVATE_STORE_FILE !== undefined || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0')) {
+  throw Error('pq_install_configuration_invalid');
+}
 
 export const config = {
+  pqFreshInstall: process.env.PQC_FRESH_INSTALL === '1',
   port: Number(process.env.PORT ?? 4000),
   backchannelProtocol:protocolVersion(process.env.SSO_BACKCHANNEL_PROTOCOL),
   nodeEnv: process.env.NODE_ENV ?? 'development',
@@ -48,8 +54,13 @@ export const config = {
 };
 
 // Intent seals setup; it is not permission to serve an incomplete configuration.
-export function isSetupSealed():boolean {return config.clientPrivateStoreFile!==undefined;}
+export function isSetupSealed():boolean {return config.pqFreshInstall || config.clientPrivateStoreFile!==undefined;}
 export function isConfigured(): boolean {
+  // The PQ runtime separately verifies the private store, anchors and floors
+  // before opening a listener. A legacy client-key file is never a substitute.
+  if (config.pqFreshInstall) return config.clientId === 'account' && config.backchannelProtocol === 2
+    && !!config.issuer && !!config.publicUrl && config.redirectUri === config.publicUrl + '/auth/callback'
+    && config.internal === config.issuer && config.clientPrivateStoreFile === undefined;
   const file=isSetupSealed()?config.clientPrivateStoreFile:config.clientKeyFile;
   if(isSetupSealed()&&(!file||!path.isAbsolute(file)||path.normalize(file)!==file))return false;
   return (

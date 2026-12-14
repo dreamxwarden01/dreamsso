@@ -147,6 +147,7 @@ export async function probeSso(issuer: string): Promise<{
 // reads the PUBLIC half from our jwks_uri — so we mint it ourselves rather than
 // asking the operator for anything. Idempotent: an existing file is left alone.
 export async function ensureClientKey(): Promise<{ kid: string; created: boolean }> {
+  if (config.pqFreshInstall) throw Error('pq_install_sealed');
   if(config.clientPrivateStoreFile!==undefined){
     const publicKeys=await getClientPublicJwks(config.clientKeyFile,config.clientPrivateStoreFile);
     return{kid:publicKeys.keys[0].kid,created:false};

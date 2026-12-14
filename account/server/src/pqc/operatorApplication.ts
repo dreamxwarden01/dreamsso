@@ -41,11 +41,12 @@ export function operatorOrigin(value:unknown):string{
 }
 /** Non-enumerable capabilities prevent accidental object spread/JSON output
  * from including sealing material or transport callbacks. */
-export function createOperatorApplication(input:{service:ServiceProfile;env:NodeJS.ProcessEnv;origin:string;expectedIssuer?:string;sealing:PrivateSealing;transport:OperatorApplication['transport'];close:()=>void|Promise<void>}):OperatorApplication{
+export function createOperatorApplication(input:{service:ServiceProfile;requirePqOnly?:boolean;expectedTrustConfigDigest?:string;env:NodeJS.ProcessEnv;origin:string;expectedIssuer?:string;sealing:PrivateSealing;transport:OperatorApplication['transport'];close:()=>void|Promise<void>}):OperatorApplication{
  const configured=operatorPaths(input.env);requirePqc(input.env.NODE_TLS_REJECT_UNAUTHORIZED!=='0'&&/^[a-f0-9]{40}$/.test(input.env.PQC_BUILD_ID??''),'operator_configuration_unavailable');
  const sealing:PrivateSealing=input.sealing.mode==='aes-256-gcm'?{mode:'aes-256-gcm',key:Uint8Array.from(input.sealing.key)}:{mode:'os-protected'};
  let closed:Promise<void>|undefined;
- const values={service:input.service,...configured,origin:operatorOrigin(input.origin),...(input.expectedIssuer?{expectedIssuer:input.expectedIssuer}:{}),build:input.env.PQC_BUILD_ID!,sealing,
+ if (input.expectedTrustConfigDigest !== undefined) requirePqc(/^[a-f0-9]{64}$/.test(input.expectedTrustConfigDigest),'operator_pin_change');
+ const values={service:input.service,expectedTrustConfigDigest:input.expectedTrustConfigDigest,requirePqOnly:input.requirePqOnly===true,...configured,origin:operatorOrigin(input.origin),...(input.expectedIssuer?{expectedIssuer:input.expectedIssuer}:{}),build:input.env.PQC_BUILD_ID!,sealing,
   assertQuiesced:(operationId:string)=>{requirePqc(input.env.PQC_MIGRATION_OPERATION===operationId,'operator_quiescence_required');requirePqc(readMigrationAdmission(input.env.PQC_MIGRATION_FILE??'/pq-migration/admission.json',operationId).phase==='attest','operator_quiescence_required');},
   transport:input.transport,close:()=>closed??=Promise.resolve().then(async()=>{try{await input.close();}finally{if(sealing.mode==='aes-256-gcm')sealing.key.fill(0);}})};
  const result=Object.create(null);for(const[name,value]of Object.entries(values))Object.defineProperty(result,name,{value,enumerable:false,writable:false});return result as OperatorApplication;

@@ -10,6 +10,7 @@ import cookieParser from 'cookie-parser';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createClientKeyRouter} from './routes/client-key.js';
+import { outboundIdentity } from './mtls.js';
 import { config, isConfigured, isSetupSealed } from './config.js';
 import { redis } from './redis.js';
 import {rotateClientKey,clientKeyStatus,publicClientJwks,accountVerification,accountKeyControlSigner,legacyAccountTrust,requirePqClientKeyManagement} from './oidc.js';
@@ -54,6 +55,15 @@ app.use((_req, res, next) => {
 });
 // Raw directory protocol must precede every parser, setup gate and cookie/auth flow.
 app.use(async(req,res,next)=>{if(pq&&await pq.http(req,res))return;next();});
+app.use((req,res,next)=>{
+  // The migration gate also has a legacy drain phase. A fresh installation
+  // has nothing to drain and accepts no business requests in that phase.
+  if (config.pqFreshInstall && migrationAdmission.held() && req.path !== '/healthz') {
+    res.status(503).set('Cache-Control','no-store').end();
+    return;
+  }
+  next();
+});
 app.use(cookieParser());
 // A declared but incomplete private deployment is sealed, not first-run and not
 // service-ready. Gate before parsers and all endpoints, including public JWKS.
@@ -81,6 +91,10 @@ app.use((_req, res, next) => {
 
 // Public key methods are resolved before parsers, including malformed non-GET bodies.
 // This route applies the same setup gate before reading any key material.
+app.all('/.well-known/jwks.json', (_req,res,next) => {
+  if (config.pqFreshInstall) { res.status(404).end(); return; }
+  next();
+});
 app.use(createAccountJwksRouter(async()=>JSON.stringify(await publicClientJwks()),setupGate));
 
 // rawBody: the edge gate signs a hash of the exact body BYTES it forwards —
@@ -200,6 +214,8 @@ app.use((req, res) => {
 
 async function main(): Promise<void> {
   pq=await startAccountPq(config,legacyAccountTrust);
+  if (config.pqFreshInstall && (!pq || !migrationAdmission.enabled || !outboundIdentity()
+    || pq.runtime.peerOrigin(config.issuer) !== config.issuer)) throw Error('pq_install_configuration_invalid');
   if(pq)requirePqClientKeyManagement();
   resolveSetupState();
   if(pq&&!isConfigured())throw Error('pq_configuration_unavailable');
@@ -221,7 +237,16 @@ async function main(): Promise<void> {
   // was interrupted between the config step and finish (the portal is usable either
   // way — the latch derives from .env + the client key).
   clearSetupToken();
-  await migrationAdmission.startBusiness(()=>{if(serverListening&&!lifecycle.stopping)pq?.startRotations();},()=>{void lifecycle.stop(1);});
+  await migrationAdmission.startBusiness(async () => {
+    if (config.pqFreshInstall) {
+      // The operator completes both signed exchanges while business is held.
+      // Do not contact another service during ordinary restarts.
+      if (!pq || !(await pq.runtime.peerStatus(config.issuer)).ready || !outboundIdentity())
+        throw Error('pq_install_trust_incomplete');
+      await checkLogoutV2Readiness(config.redisUrl);
+    }
+    if (serverListening && !lifecycle.stopping) pq?.startRotations();
+  }, () => { void lifecycle.stop(1); });
   lifecycle.listen(()=>app.listen(config.port, () => {
     serverListening=true;
     if(!lifecycle.stopping&&!migrationAdmission.held())pq?.startRotations();

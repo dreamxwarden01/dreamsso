@@ -2,13 +2,15 @@ import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPrivateKey, createPublicKey, webcrypto, X509Certificate } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { realpathSync, unlinkSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import * as x509 from '@peculiar/x509';
 import ts from 'typescript';
+import { readOperatorFile } from '../src/pqc/operatorApplication.js';
+import { freshInstallRequested } from '../src/setup/pqInstall.js';
 
 // Exercise both complete source modules, replacing only SSO's persistence
 // boundary. Account uses a real, privately owned temporary state file. No app
@@ -52,7 +54,7 @@ async function pair(algorithm = legacyAlgorithm) {
   return { keys, key };
 }
 function fixture(app: 'sso' | 'account', initial: State = {}) {
-  const dir = mkdtempSync(join(tmpdir(), `mtls-generation-${app}-`));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), `mtls-generation-${app}-`)));
   const file = join(dir, 'state.json');
   const names = {
     key: 'mtls_private_key', cert: 'mtls_cert', cn: 'mtls_cn', enforce: 'mtls_enforce',
@@ -85,7 +87,7 @@ function fixture(app: 'sso' | 'account', initial: State = {}) {
     }, { filename });
   } catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
   return {
-    mtls: exports as Manager,
+    file, values, mtls: exports as Manager,
     snapshot(): State {
       if (app === 'account') return JSON.parse(readFileSync(file, 'utf8')) as State;
       return Object.fromEntries(Object.entries(names).filter(([, name]) => values.has(name)).map(([key, name]) =>
@@ -213,5 +215,63 @@ for (const app of ['sso', 'account'] as const) {
       sameIdentity(await oldSetup.mtls.outboundIdentity(), pending.key, issued);
       assert.equal(oldSetup.snapshot().pendingKey, undefined);
     } finally { oldSetup.close(); }
+  });
+}
+
+// Run the real one-shot CLI logic. Stub only infrastructure, the privileged
+// admission reader and the standard streams. Keep both mTLS implementations.
+for (const app of ['sso','account'] as const) {
+  test(app + ' first-run transport is held, creates one CSR and refuses replacement', async t => {
+    const f = fixture(app);
+    t.after(f.close);
+    if (app === 'account') unlinkSync(f.file);
+    const source = new URL(app === 'sso' ? '../src/setup/pqTransport.ts' :
+      '../account/server/src/setup/pqTransport.ts', import.meta.url);
+    const code = ts.transpileModule(readFileSync(source,'utf8'), {compilerOptions:{
+      target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop:true,
+    }}).outputText;
+    let held = false;
+    const modules: Record<string,unknown> = {
+      '../config.js':{config:{pqFreshInstall:true, databaseUrl:'postgres://localhost/fixture',
+        keyEncryptionKey:'1'.repeat(64)},isConfigured:()=>true},
+      '../pqc/migrationAdmission.js':{readMigrationAdmission:()=>({phase:held?'attest':'released'})},
+      './pqInstall.js':{freshInstallRequested,requireEmptyInstallation:async()=>{}},
+      '../pqc/operatorApplication.js':{readOperatorFile},
+      'node:path':require('node:path'),'node:fs':require('node:fs'),
+      '../mtls.js':f.mtls,
+      '../db.js':{pool:{end:async()=>{},connect:async()=>({
+        query:async (sql:string)=>({rows:sql.includes('pg_try_advisory_lock')?
+          [{locked:true,schema_name:'public',db_name:'fixture'}]:[...f.values.keys()].map(key=>({key}))}),
+        release:()=>{},
+      })}},
+    };
+    async function invoke(command:string, input = '') {
+      let output = '';
+      const processFixture = {argv:['node','fixture',command],exitCode:0,stdin:[Buffer.from(input)],
+        env:{PQC_FRESH_INSTALL:'1',PQC_REQUIRED:'1',MTLS_STATE_FILE:f.file},
+        getuid:()=>process.getuid!(),
+        stdout:{write:(data:string)=>{output+=data;}},stderr:{write:()=>{}}};
+      await runInNewContext('(async()=>{'+code+'})()', {
+        exports:{},process:processFixture,Buffer,URL,
+        require:(id:string)=>{assert.ok(Object.hasOwn(modules,id));return modules[id];},
+      });
+      assert.ok(!output.includes('PRIVATE KEY'));
+      if (processFixture.exitCode) assert.equal(output,'');
+      return {output, success:processFixture.exitCode===0};
+    }
+    assert.equal((await invoke('request')).success,false);
+    held = true;
+    const generated = await invoke('request');
+    assert.equal(generated.success,true);
+    const state = f.snapshot();
+    const parsed = await checkCsr(generated.output, state.pendingKey!);
+    assert.equal((await invoke('request')).success,false);
+    assert.equal((await invoke('install','invalid')).success,false);
+    assert.ok(f.snapshot().pendingKey === state.pendingKey);
+    const cert = await issue(parsed.publicKey, state.pendingCn!);
+    assert.equal((await invoke('install',cert)).success,true);
+    assert.equal((await invoke('request')).success,false);
+    assert.equal((await invoke('install',cert)).success,false);
+    sameIdentity(await f.mtls.outboundIdentity(),state.pendingKey!,cert);
   });
 }

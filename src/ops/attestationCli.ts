@@ -44,7 +44,7 @@ export async function runAttestationCli(service:'sso'|'videosite'|'dreamproxy',f
      fixed(row,'catalog');need(service!=='sso'&&!sealed&&typeof view.catalog==='function'&&evidence.length===0,'invalid_request');
      const eventId=randomUUID(),token=await env!.proofs.signCatalog(await view.catalog!(),eventId);evidence.push({catalogTokenHash:hash(token),eventId});await reply({eventId,token});
     }else if(command==='catalog_compare'){
-     fixed(row,'catalog_compare',['issuer','eventId','token']);need(service==='sso'&&!sealed&&['videosite','dreamproxy'].includes(String(row.issuer))&&uuid(row.eventId)&&typeof row.token==='string','invalid_request');
+     fixed(row,'catalog_compare',['issuer','eventId','token']);need(service==='sso'&&!sealed&&typeof row.issuer==='string'&&env!.identity.peerIssuers.includes(row.issuer)&&uuid(row.eventId)&&typeof row.token==='string','invalid_request');
      const proof=await env!.proofs.verifyCatalog(row.token as string,String(row.issuer),String(row.eventId));const value=await view.compare(proof);evidence.push({digest:proof.digest,evidence:proof.evidence});await reply({comparisonDigest:hash(value)});
     }else if(command==='compare_access'){
      fixed(row,'compare_access');need(service!=='sso'&&!sealed&&view.inventory&&typeof view.page==='function'&&cursor<view.inventory!.count,'invalid_request');

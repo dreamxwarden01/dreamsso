@@ -32,7 +32,7 @@ export async function operatorRuntime(service:ServiceProfile,init:Init,key:Uint8
   channelForPurpose:purpose=>purpose==='key-readiness'?'readiness':['event-envelope','event-receipt','access-state-query','access-state-reply'].includes(purpose)?'backchannel-v2':'oidc'});
  try{
   need(hash(runtime.serving)===hash(expected.serving),'scope_mismatch');
-  const current=async()=>{checkGate();await runtime.initializeLocal();for(const peer of pins.peers)for(const purpose of requiredSigningPurposes(service)){const signer=await runtime.signer(peer.issuer,purpose);need(signer.kind==='pq'&&signer.permission.mode==='pq_only','policy_unavailable');await signer.assertCurrent();}checkGate();};
+  const current=async()=>{checkGate();await runtime.initializeLocal();for(const peer of pins.peers.filter(p=>runtime.hasPeer(p.issuer)))for(const purpose of requiredSigningPurposes(service)){const signer=await runtime.signer(peer.issuer,purpose);need(signer.kind==='pq'&&signer.permission.mode==='pq_only','policy_unavailable');await signer.assertCurrent();}checkGate();};
   await current();return{runtime,assertLive:current,async close(){try{await runtime.close();}finally{await stopStateWriters();}}};
  }catch(error){await runtime.close().catch(()=>{});await stopStateWriters().catch(()=>{});throw error;}
 }

@@ -227,10 +227,17 @@ Secrets (`.env`, private keys, certs, client keys, installer tokens) and real us
 slips through by rotating the affected secret first.
 
 
+### Post-quantum signing and client enrollment
+
+Use [directory-only installation](docs/PQ_INSTALL.md) for a new SSO and Account
+pair. For another application, follow [enrollment and retirement](docs/PQ_PEERS.md).
+The signing directory owns the trust policy. Legacy JWKS entries remain
+available on existing registrations for compatibility.
+
 ### Signed backchannel compatibility profile
 
-The optional v2 profile keeps the current Ed25519 identities and adds signed
-processing receipts. Set `SSO_BACKCHANNEL_V2_CLIENTS` to the exact comma-separated
+The v2 protocol adds signed processing receipts. A legacy deployment can
+select it before migrating its signing identities. Set `SSO_BACKCHANNEL_V2_CLIENTS` to the exact comma-separated
 client IDs and select protocol `2` on those RPs only after coordinated readiness
 checks. Unlisted clients remain on v1; neither side falls back after a failed v2
 request. Stop old serving instances and allow their in-flight work to settle
@@ -257,10 +264,9 @@ binding failure produces no success receipt. This does not promise recovery from
 whole-store loss, asynchronous failover or operator rollback. The application
 does not provision or alter Redis persistence.
 
-This is compatibility preparation, not post-quantum enforcement. Independent PQ
-key profiles, authenticated key-directory bootstrap and rollback floors must be
-implemented before changing the operational signature algorithm. Never publish
-a PQ key on the current legacy JWKS endpoint.
+Enabling v2 alone does not change the signing algorithm. Directory deployments
+enforce the pinned policy and persistent trust floors. Keep the legacy JWKS
+endpoint separate from the authenticated signing directory.
 
 Operational limits before opting in: the sender retains its existing FIFO rule.
 A persistently unavailable head can delay later batches for the retry budget,

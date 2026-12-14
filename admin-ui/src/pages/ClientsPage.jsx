@@ -1,3 +1,4 @@
+import { signingLabel } from '../clientDirectory.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
 import { apiErrorMessage, listClients } from '../api.js';
@@ -17,7 +18,7 @@ export default function ClientsPage() {
     const request = ++sequence.current;
     setErr(null);
     listClients()
-      .then((d) => { if (request === sequence.current) setClients(d.clients); })
+      .then((d) => { if (request === sequence.current) setClients(d.clients.map(client => ({...client, peer:d.directory?.find(p=>p.issuer===client.client_id)}))); })
       .catch((e) => {
         if (request === sequence.current && !['unauthenticated', 'step_up_required'].includes(e.code || e.message)) setErr(e);
       });
@@ -59,7 +60,7 @@ export default function ClientsPage() {
                 <span style={{ minWidth: 0 }}>
                   <p className="row-title" style={c.disabled_at ? { color: 'var(--mut)' } : undefined}>{c.name}</p>
                   <p className="k mono">
-                    {c.client_id} · {c.jwks_uri ? 'jwks_uri' : c.has_inline_jwks ? 'inline key' : 'no key'}
+                    {c.client_id} · {signingLabel(c,c.peer)}
                   </p>
                 </span>
               </span>

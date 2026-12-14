@@ -23,12 +23,13 @@ export function changedClientFields(current, patch) {
   }));
 }
 
-export function missingClientFields(form, { isNew, externalJwksUri, hasInlineJwks } = {}) {
+export function missingClientFields(form, { isNew, externalJwksUri, hasInlineJwks, directoryOnly } = {}) {
   const missing = [];
   if (isNew && !form?.client_id?.trim()) missing.push('Client ID');
   if (!form?.name?.trim()) missing.push('Display name');
   if (!form?.hostname?.trim()) missing.push('Hostname');
   if (!form?.redirect_paths?.some((path) => path.trim())) missing.push('Redirect path');
+  if (directoryOnly) return missing;
   if (form?.key_mode === 'uri') {
     if (!form.jwks_path?.trim() && !externalJwksUri) missing.push('JWKS URL');
   } else if (!form?.jwks_text?.trim() && !hasInlineJwks) missing.push('Public JWKS');

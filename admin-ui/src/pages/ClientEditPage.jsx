@@ -1,3 +1,5 @@
+import ClientDirectory from './ClientDirectory.jsx';
+import { directorySelection } from '../clientDirectory.js';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useOutletContext } from 'react-router-dom';
 import {
@@ -100,7 +102,7 @@ function ClientEditForm({ id, subject }) {
   };
   const [draftNotice, setDraftNotice] = useState('');
   const [draftStorageNotice, setDraftStorageNotice] = useState('');
-  const [draftOmitted, setDraftOmitted] = useState([]);
+  const [omittedFields, setDraftOmitted] = useState([]);
   const draftWarning = (result) => [
     result.restored.length ? 'Unsaved edits restored in this tab. Review them before saving.' : '',
     result.conflicts.length ? 'Some edits were discarded because the registration changed. Review the current server values.' : '',
@@ -145,7 +147,8 @@ function ClientEditForm({ id, subject }) {
   }, []);
 
   const [row, setRow] = useState(null); // server row (edit mode)
-  const [f, setF] = useState(isNew ? emptyForm : null);
+  const [directory, setDirectory] = useState(null);
+  const [f, setF] = useState(null);
   const latestForm = useRef(f);
   latestForm.current = f;
   const [snap, setSnap] = useState(isNew ? surface(emptyForm) : null);
@@ -222,6 +225,14 @@ function ClientEditForm({ id, subject }) {
     return listClients()
       .then((d) => {
         if (!mounted.current || sequence !== loadSequence.current) return;
+        setDirectory(d.directory ?? null);
+        if (isNew) {
+          const recovered = restore(emptyForm);
+          draftState.current = { form: recovered.form, base: emptyForm, uncertain: recovered.uncertain, priorUnknown: recovered.priorUnknown, operationId: null, restoredOperationId: recovered.restoredOperationId, omitted: recovered.omitted, createdAt: recovered.createdAt };
+          setF(recovered.form);
+          setSaveUncertain(recovered.uncertain);
+          return;
+        }
         const c = d.clients.find((x) => x.client_id === id);
         if (!c) {
           const error = new Error('client_not_found');
@@ -258,13 +269,7 @@ function ClientEditForm({ id, subject }) {
       });
   };
   useEffect(() => {
-    if (!isNew) load();
-    else {
-      const recovered = restore(emptyForm);
-      draftState.current = { form: recovered.form, base: emptyForm, uncertain: recovered.uncertain, priorUnknown: recovered.priorUnknown, operationId: null, restoredOperationId: recovered.restoredOperationId, omitted: recovered.omitted, createdAt: recovered.createdAt };
-      setF(recovered.form);
-      setSaveUncertain(recovered.uncertain);
-    }
+    load();
   }, [id, subject]);
 
   const set = (patch) => {
@@ -349,10 +354,12 @@ function ClientEditForm({ id, subject }) {
   };
 
   // --- validity + dirty gating ---
+  const signing = directorySelection(directory, row, f, isNew);
+  const draftOmitted = signing.legacy ? omittedFields : omittedFields.filter(key => !['key_mode','jwks_path','jwks_text'].includes(key));
   const displayErrs = clientErrorsForDisplay(errs, serverErrs);
   const summaryErrors = clientErrorsForDisplay(activeClientErrors(errs, f?.key_mode), serverErrs);
   const hasErrors = hasBlockingClientErrors(errs, f?.key_mode);
-  const missing = missingClientFields(f, { isNew, externalJwksUri, hasInlineJwks: row?.has_inline_jwks });
+  const missing = [...missingClientFields(f, { isNew, externalJwksUri, hasInlineJwks: row?.has_inline_jwks, directoryOnly:!signing.legacy }), ...signing.missing];
   const requiredOk = Boolean(f) && missing.length === 0;
   const dirty = f && surface(f) !== snap;
   const canSave = !busy && !deliveryBusy && !iconBusy && feedback.state === 'idle' && !hasErrors && requiredOk && draftOmitted.length === 0 && !draftSettled && (isNew || dirty);
@@ -386,6 +393,7 @@ function ClientEditForm({ id, subject }) {
       entry_policy: f.entry_policy,
       launch_uri: f.launch_uri.trim() || null, description: f.description.trim() || null, app_icon_url: f.app_icon_url.trim() || null,
     };
+    if (!signing.legacy) return body;
     // The selected radio is the MODE applied on save: fetch = jwks_uri active
     // (the server snapshots the fetched keys into jwks for the paste view);
     // paste = keys pinned inline, jwks_uri cleared -> automatic fetch off.
@@ -428,7 +436,7 @@ function ClientEditForm({ id, subject }) {
     try {
       if (isNew) {
         const body = { client_id: f.client_id, ...buildBody() };
-        // create requires explicit key material
+        // Directory registrations have neither legacy field.
         if (body.jwks_uri === undefined) body.jwks_uri = null;
         if (body.jwks === undefined) body.jwks = null;
         const created = await createClient(body);
@@ -449,6 +457,7 @@ function ClientEditForm({ id, subject }) {
         const sequence = ++loadSequence.current;
         listClients().then((data) => {
           if (!mounted.current || sequence !== loadSequence.current) return;
+          setDirectory(data.directory ?? null);
           const current = data.clients.find((client) => client.client_id === id);
           if (current) {
             const canonical = clientFormFromRow(current);
@@ -741,8 +750,10 @@ function ClientEditForm({ id, subject }) {
             />
           </Field>
 
+          {signing.managed && <ClientDirectory peer={signing.peer} isNew={isNew} />}
+          {signing.legacy && <LegacyRegistration managed={signing.managed}>
           <div className="field">
-            <span>Client key</span>
+            {!signing.managed && <span>Client key</span>}
             <div className="radio-line" style={{ marginBottom: 8 }}>
               <label>
                 <ErrorInput type="radio" checked={f.key_mode === 'uri'} onChange={() => set({ key_mode: 'uri' })} />
@@ -784,12 +795,12 @@ function ClientEditForm({ id, subject }) {
                   className={'input mono'}
                   errorKey="jwks"
                   value={f.jwks_text}
-                  placeholder='{"keys":[{"kty":"OKP","crv":"Ed25519", ...}]}'
+                  placeholder='{"keys":[…]}'
                   onChange={(e) => { set({ jwks_text: e.target.value }); setErr('jwks', null); }}
                   onBlur={blurJwksText}
                 />
-                {row?.jwks_uri && f.jwks_text.trim() && (
-                  <p className="hint">These are the keys last fetched from the jwks_uri.</p>
+                {row?.jwks_uri && f.jwks_text.trim() && f.jwks_text === baseForm.current.jwks_text && (
+                  <p className="hint">Registration snapshot. The remote keys may have changed.</p>
                 )}
                 {row?.has_inline_jwks && !f.jwks_text.trim() && (
                   <p className="hint">Leaving this blank keeps the currently registered keys.</p>
@@ -797,6 +808,7 @@ function ClientEditForm({ id, subject }) {
               </>
             )}
           </div>
+          </LegacyRegistration>}
 
           <div className="grid2">
             <div className="field">
@@ -920,10 +932,11 @@ function ClientEditForm({ id, subject }) {
             <p>
               Disabling blocks all sign-ins for this app immediately. A client must be disabled before it can be
               deleted — deletion is permanent and removes its registration and grants.
+              {signing.managed && signing.peer?.state !== 'removed' && ' A server operator must retire the directory identity before deletion.'}
             </p>
             <span style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
               {row?.disabled_at ? (
-                <button className="btn" onClick={() => setModal('enable')} disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
+                <button className="btn" onClick={() => setModal('enable')} disabled={(signing.managed && !signing.ready) || busy || deliveryBusy || iconBusy || feedback.state !== 'idle'}>
                   Enable
                 </button>
               ) : (
@@ -934,8 +947,8 @@ function ClientEditForm({ id, subject }) {
               <button
                 className="btn btn-danger"
                 onClick={() => { setDeleteConfirm(''); setModal('delete'); }}
-                disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle' || !row?.disabled_at}
-                title={row?.disabled_at ? undefined : 'Disable first'}
+                disabled={busy || deliveryBusy || iconBusy || feedback.state !== 'idle' || !row?.disabled_at || (signing.managed && signing.peer?.state !== 'removed')}
+                title={!row?.disabled_at ? 'Disable first' : signing.managed && signing.peer?.state !== 'removed' ? 'Retire the directory identity first' : undefined}
               >
                 Delete…
               </button>
@@ -1002,4 +1015,14 @@ function ClientEditForm({ id, subject }) {
       <div ref={scrollReserve.spacer} aria-hidden="true" />
     </>
   );
+}
+
+
+function LegacyRegistration({managed,children}) {
+  if (!managed) return children;
+  return <details className="field">
+    <summary style={{cursor:'pointer'}}>Legacy JWKS settings</summary>
+    <p className="hint">These registration settings are kept for compatibility. They cannot override the signing directory.</p>
+    {children}
+  </details>;
 }

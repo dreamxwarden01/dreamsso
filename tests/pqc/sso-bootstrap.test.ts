@@ -9,6 +9,7 @@ function fixture(options:{declared?:boolean;protocol?:number;issuer?:string;fail
  './clientKeys.js':{clientKeySet:()=>async()=>({})},'./backchannel/protocolPolicy.js':{backchannelProtocol:()=>options.protocol??2},
  './s2sFetch.js':{s2sFetch:()=>{remoteReads++;throw Error('no bootstrap network');}},
  './applicationTrust.js':{installApplicationTrust:(value:unknown)=>{installed=value;}},
+ './pqc/canonical.js':{canonicalDigest:JSON.stringify},
  './pqc/runtimeConfig.js':{configuredTrustPaths:()=>options.declared===false?null:{file:'/pins',stateDirectory:'/state'},
  loadRuntimeTrustConfig:()=>({issuer:options.issuer??config.issuer,privateSealing:'aes-256-gcm',peers:[{issuer:'account'}]})},
  './pqc/runtime.js':{openPqRuntime:async(value:any)=>{opens++;assert.equal(value.serviceProfile,'sso');assert.equal(value.privateSealing.key.length,32);assert.equal(value.privateSealing.key.every((n:number)=>n===0xaa),true);if(options.failOpen)throw Error('corrupt floor');return runtime;}},

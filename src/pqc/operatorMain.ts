@@ -1,5 +1,5 @@
 import {canonicalJson} from './canonical.js';
-import {parseOperatorRequest,executeOperator,safeOperatorError,OPERATOR_MAX_INPUT_BYTES,OPERATOR_MAX_OUTPUT_BYTES,type OperatorApplication} from './operatorCli.js';
+import {parseOperatorRequest,executeOperator,safeOperatorError,OPERATOR_MAX_INPUT_BYTES,OPERATOR_MAX_OUTPUT_BYTES,type OperatorApplication,type OperatorRequest} from './operatorCli.js';
 import type {ServiceProfile} from './serviceProfile.js';
 export async function readOperatorInput(input:NodeJS.ReadableStream=process.stdin):Promise<string>{
  return new Promise((resolve,reject)=>{let bytes=0;const parts:Buffer[]=[];
@@ -11,10 +11,10 @@ export async function readOperatorInput(input:NodeJS.ReadableStream=process.stdi
  });
 }
 /** Only the application-owned launcher can choose a service or factory. */
-export async function runOperatorMain(service:ServiceProfile,factory:()=>Promise<OperatorApplication>):Promise<void>{
+export async function runOperatorMain(service:ServiceProfile,factory:(request:OperatorRequest)=>Promise<OperatorApplication>):Promise<void>{
  try{
   if(process.argv.length!==2)throw Error('operator_arguments_invalid');
-  const request=parseOperatorRequest(await readOperatorInput(),service),application=await factory();
+  const request=parseOperatorRequest(await readOperatorInput(),service),application=await factory(request);
   const result=await executeOperator(request,application),output={version:1,ok:true,operationId:request.operationId,service,command:request.command,result};
   process.stdout.write(canonicalJson(output,{maxBytes:OPERATOR_MAX_OUTPUT_BYTES})+'\n');
  }catch(error){process.stdout.write(JSON.stringify({version:1,ok:false,error:safeOperatorError(error)})+'\n');process.exitCode=1;}

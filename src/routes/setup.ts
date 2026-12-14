@@ -14,6 +14,7 @@ import {
   testRedis,
   applyAndPersist,
 } from '../setup/config.js';
+import type { PqInstall } from '../setup/pqInstall.js';
 import { validateFinish, runFinishTransaction } from '../setup/finish.js';
 import { renderWizard } from '../setup/wizard.js';
 import { createSession, clientGeo } from '../oidc/sessions.js';
@@ -22,6 +23,11 @@ import { LoginFlowInvalidatedError } from '../oidc/loginFlow.js';
 const qstr = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 export const setupRouter = express.Router();
+let directoryInstall: PqInstall | undefined;
+export function useDirectoryInstaller(install: PqInstall): void {
+  if (directoryInstall) throw Error('pq_install_already_started');
+  directoryInstall = install;
+}
 
 // Paths that stay reachable while setup is incomplete (besides /setup*).
 const OPEN_PATHS = new Set(['/healthz', '/auth-bg.svg', '/favicon.svg', '/favicon.ico', '/challenge.html']);
@@ -44,6 +50,11 @@ function serveUnavailable(res: Response): void {
 // /setup* and the whitelist pass; everything else gets the neutral 503.
 export function setupGate(req: Request, res: Response, next: NextFunction): void {
   const isSetupPath = req.path === '/setup' || req.path.startsWith('/setup/');
+  if (directoryInstall && isSetupComplete() && !isSetupPath && !OPEN_PATHS.has(req.path)) {
+    // Finish never opens the regular application from the installer process.
+    serveUnavailable(res);
+    return;
+  }
   if (isSetupComplete()) {
     if (isSetupPath) {
       res.status(404).type('text/plain').send('Not found');
@@ -69,7 +80,7 @@ function requireToken(req: Request, res: Response, next: NextFunction): void {
   // A valid ?token= drops a scoped cookie so subsequent SPA/API calls don't need
   // it in the URL.
   if (fromQuery) {
-    res.cookie('setup_token', fromQuery, { httpOnly: true, sameSite: 'strict', path: '/setup' });
+    res.cookie('setup_token', fromQuery, { httpOnly: true, sameSite: 'strict', path: '/setup', secure: !!directoryInstall });
   }
   next();
 }
@@ -96,6 +107,10 @@ setupRouter.get('/setup/state', (_req, res) => {
 // Step 1 data: which infra values are already in .env (3-state UI) + a freshly
 // generated encryption-key candidate when none exists. ?regen=1 rolls the key.
 setupRouter.get('/setup/env', (req, res) => {
+  if (directoryInstall) {
+    res.json({ configured: true, directory: true, accountOrigin: directoryInstall.accountOrigin });
+    return;
+  }
   if (req.query.regen) regenKek();
   res.json({ configured: isSetupConfigured(), ...readEnvState() });
 });
@@ -105,6 +120,7 @@ setupRouter.get('/setup/env', (req, res) => {
 // jwks.json (the endpoint the SSO will read the client key from) and reports whether
 // it's online + serving keys. Only status/reason is returned, never the body.
 setupRouter.get('/setup/probe-portal', async (req, res) => {
+  if (directoryInstall) { res.status(404).end(); return; }
   const raw = typeof req.query.url === 'string' ? req.query.url.trim().replace(/\/+$/, '') : '';
   let target: string;
   try {
@@ -131,6 +147,7 @@ setupRouter.get('/setup/probe-portal', async (req, res) => {
 // Step 1 save: validate → probe DB/Redis → apply schema + write .env + adopt the
 // config in-process (no restart). Field errors mirror the client's red-on-blur.
 setupRouter.post('/setup/config', async (req, res) => {
+  if (directoryInstall) { res.status(404).end(); return; }
   const resolved = resolveInput((req.body ?? {}) as Record<string, unknown>);
   const errors = validateConfig(resolved);
   if (Object.keys(errors).length) {
@@ -166,12 +183,19 @@ setupRouter.post('/setup/finish', async (req, res) => {
   }
   const input = (req.body ?? {}) as Record<string, unknown>;
   const errors = validateFinish(input);
+  if (directoryInstall && input.accountPortalUrl !== directoryInstall.accountOrigin)
+    errors.accountPortalUrl = 'Use the pinned Account origin.';
   if (Object.keys(errors).length) {
     res.status(422).json({ errors });
     return;
   }
   try {
-    const { sub, loginFlowGeneration } = await runFinishTransaction(input);
+    const { sub, loginFlowGeneration } = await runFinishTransaction(input, directoryInstall);
+    if (directoryInstall) {
+      res.clearCookie('setup_token', { path: '/setup', secure: true });
+      res.status(200).json({ restartRequired: true });
+      return;
+    }
     await createSession(res, {
       userSub: sub,
       loginFlowGeneration,

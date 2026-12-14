@@ -16,6 +16,7 @@ import { countAuthenticators } from '../mfa.js';
 import { countPasskeys } from '../webauthn.js';
 import { getJwks, rotateSigningKey, getSigningKeyStatus } from '../keys.js';
 import {readClientKeyStatus} from '../clientKeyStatus.js';
+import {directoryAdmission,directorySummary} from '../clientTrust.js';
 import {currentPqRuntime} from '../pqcBootstrap.js';
 import {operationId} from '../pqc/preparedRotation.js';
 import {relayKeyControl} from '../pqc/keyControlRelay.js';
@@ -255,7 +256,7 @@ interface ClientInput {
 
 // Normalize + validate the full decomposed shape (PATCH merges over the current
 // row first, so validation always sees the complete picture).
-function validateClientInput(body: Record<string, unknown>): { errors: Record<string, string>; value: ClientInput } {
+function validateClientInput(body: Record<string, unknown>, directory = false): { errors: Record<string, string>; value: ClientInput } {
   const errors: Record<string, string> = {};
   const v = {} as ClientInput;
 
@@ -294,7 +295,7 @@ function validateClientInput(body: Record<string, unknown>): { errors: Record<st
     catch { errors.jwks = 'JWKS must contain only public keys.'; }
   }
   v.jwks = (jwks as { keys: unknown[] }) ?? null;
-  if (!v.jwks_uri && !v.jwks && !errors.jwks_uri && !errors.jwks) {
+  if (!directory && !v.jwks_uri && !v.jwks && !errors.jwks_uri && !errors.jwks) {
     errors.jwks = 'Provide jwks_uri or an inline JWKS (the client cannot authenticate without a key)';
   }
 
@@ -365,16 +366,28 @@ const CLIENT_COLS = `client_id, name, is_first_party, entry_policy, redirect_uri
 
 adminRouter.get('/admin/api/clients', async (_req: AdminRequest, res: Response) => {
   const { rows } = await pool.query<ClientRow>(`SELECT ${CLIENT_COLS} FROM oauth_clients ORDER BY created_at`);
-  res.json({ clients: rows.map(decomposeRow) });
+  const runtime = currentPqRuntime();
+  if (!runtime) return res.json({ clients: rows.map(decomposeRow) });
+  try { res.json({ clients: rows.map(decomposeRow), directory: await directorySummary(runtime) }); }
+  catch { res.status(503).json({error:'key_status_unavailable'}); }
 });
 
 adminRouter.post('/admin/api/clients', requireCsrf, async (req: AdminRequest, res: Response) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const { errors, value } = validateClientInput(body);
+  const runtime = currentPqRuntime();
+  const { errors, value } = validateClientInput(body, !!runtime);
   // client_id: username-like slug, immutable after creation (it's the PK and it's
   // baked into the RP's own config).
   const slug = normalizeSlug(typeof body.client_id === 'string' ? body.client_id : '');
   if (slug.error) errors.client_id = slug.error;
+  if (runtime && !Object.keys(errors).length) {
+    if (value.jwks_uri || value.jwks) errors.jwks = 'Register this client through the signing directory.';
+    else if (slug.value === config.accountClientId) errors.client_id = 'This client ID is reserved.';
+    else {
+      const error = await directoryAdmission(runtime,slug.value,value.hostname);
+      if (error) errors.client_id = error;
+    }
+  }
   if (Object.keys(errors).length) return res.status(422).json({ errors });
 
   // Confirm the registration by actually fetching the client's key; keep the
@@ -433,7 +446,17 @@ adminRouter.patch('/admin/api/clients/:id', requireCsrf, async (req: AdminReques
     app_icon_url: current.app_icon_url,
     ...body,
   };
-  const { errors, value } = validateClientInput(merged);
+  const runtime = currentPqRuntime();
+  const pinned = runtime?.peerIds().includes(current.client_id);
+  const { errors, value } = validateClientInput(merged, !!pinned);
+  if (runtime && pinned) {
+    const status = await runtime.peerStatus(current.client_id);
+    if (status.state !== 'active') errors.client_id = 'This directory participant is inactive.';
+    if (value.hostname !== current.hostname && status.origin !== 'https://' + value.hostname)
+      errors.hostname = 'The hostname must match the signing directory.';
+    if (!current.jwks_uri && !current.jwks && (value.jwks_uri || value.jwks))
+      errors.jwks = 'This client is managed by the signing directory.';
+  }
   if (Object.keys(errors).length) return res.status(422).json({ errors });
 
   // Re-confirm the key only when the jwks_uri actually changed; the fetch
@@ -558,6 +581,14 @@ adminRouter.post('/admin/api/clients/:id/disable', requireCsrf, async (req: Admi
 
 adminRouter.post('/admin/api/clients/:id/enable', requireCsrf, async (req: AdminRequest, res) => {
   try {
+    const runtime = currentPqRuntime();
+    if (runtime) {
+      const id=String(req.params.id);
+      const {rows:[client]}=await pool.query('SELECT redirect_uris FROM oauth_clients WHERE client_id=$1',[id]);
+      if (!client) return res.status(404).json({error:'not_found'});
+      const error = await directoryAdmission(runtime,id,new URL(client.redirect_uris[0]).hostname);
+      if (error) return res.status(409).json({error:'directory_not_ready'});
+    }
     await withRoleTransaction(db => setClientEnabled(db, String(req.params.id), true));
     kickDrain();res.status(204).end();
   } catch (error) { deliveryFailure(res, error); }
@@ -569,7 +600,12 @@ adminRouter.delete('/admin/api/clients/:id', requireCsrf, async (req: AdminReque
   if (!rows[0]) return res.status(404).json({ error: 'not_found' });
   if (rows[0].is_system) return res.status(409).json({ error: 'system_client' });
   if (!rows[0].disabled_at) return res.status(409).json({ error: 'must_disable_first' });
-  await pool.query('DELETE FROM oauth_clients WHERE client_id = $1', [req.params.id]);
+  const runtime = currentPqRuntime();
+  const id = String(req.params.id);
+  if (runtime?.peerIds().includes(id) && (await runtime.peerStatus(id)).state !== 'removed')
+    return res.status(409).json({error:'directory_remove_first'});
+  const deleted=await pool.query('DELETE FROM oauth_clients WHERE client_id = $1 AND disabled_at IS NOT NULL AND NOT is_system', [id]);
+  if (!deleted.rowCount) return res.status(409).json({error:'must_disable_first'});
   res.status(204).end();
 });
 
@@ -799,6 +835,8 @@ adminRouter.put('/admin/api/settings', requireCsrf, async (req: AdminRequest, re
       errors.account_portal_url = 'Protocol + bare hostname only (no path or port)';
     } else {
       portal = `${u.protocol}//${host.value}`;
+      if (await getSetting('pq_only_install') === '1' && currentPqRuntime()?.peerOrigin(config.accountClientId) !== portal)
+        errors.account_portal_url = 'This address must match the pinned account origin.';
     }
   }
   // Session windows: whole HOURS — idle 1–2160 (90d), absolute 1–8760 (1y),

@@ -6,6 +6,7 @@ import { clientKeySet } from './clientKeys.js';
 import { backchannelProtocol } from './backchannel/protocolPolicy.js';
 import { s2sFetch } from './s2sFetch.js';
 import { installApplicationTrust } from './applicationTrust.js';
+import { canonicalDigest } from './pqc/canonical.js';
 import { configuredTrustPaths, loadRuntimeTrustConfig } from './pqc/runtimeConfig.js';
 import { openPqRuntime, type PqRuntime } from './pqc/runtime.js';
 import { createDirectoryHttpHandler } from './pqc/http.js';
@@ -14,6 +15,7 @@ import { killStateWriters, stopStateWriters } from './pqc/stateFile.js';
 import type { SignatureContext, SignaturePurpose } from './pqc/types.js';
 
 let runtime: PqRuntime | null = null;
+let bootPinsDigest: string | null = null;
 let handler: ReturnType<typeof createDirectoryHttpHandler> | null = null;
 let initialized = false;
 let rotationScheduler: ReturnType<typeof createRotationScheduler> | null = null;
@@ -44,6 +46,7 @@ export async function initializePqTrust(): Promise<void> {
       build: process.env.PQC_BUILD_ID ?? '', privateSealing: { mode: 'aes-256-gcm', key },
       transport: s2sFetch, channelForPurpose });
   } finally { key.fill(0); }
+  bootPinsDigest = canonicalDigest(pins);
   const selected = runtime;
   installApplicationTrust({
     async signer(peer, purpose) {
@@ -70,6 +73,15 @@ export async function initializePqTrust(): Promise<void> {
   });
   handler = createDirectoryHttpHandler({ runtime: selected });
   rotationScheduler = createRotationScheduler(selected);
+}
+
+/** Recheck the mounted roster and all persisted floors before releasing a held process. */
+export async function confirmDirectoryAdmission(): Promise<void> {
+  if (!runtime) return;
+  const paths = configuredTrustPaths();
+  if (!paths || canonicalDigest(loadRuntimeTrustConfig(paths.file)) !== bootPinsDigest)
+    throw Error('pqc_restart_required');
+  await runtime.initializeLocal();
 }
 
 export function startPqRotationScheduler(): void { rotationScheduler?.start(); }

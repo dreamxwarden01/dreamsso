@@ -8,7 +8,8 @@ import type {OperatorApplication} from './pqc/operatorCli.js';
 /** Offline construction: SQL and TLS credentials are loaded only at first
  * directory request, with a dedicated read-only transaction and no app imports. */
 export async function createOperatorEnvironment():Promise<OperatorApplication>{
- const env=existingOperatorEnv(['ISSUER','KEY_ENCRYPTION_KEY','DATABASE_URL','SSO_BACKCHANNEL_V2_CLIENTS'],process.env,true);
+ const env=existingOperatorEnv(['PQC_FRESH_INSTALL','ISSUER','KEY_ENCRYPTION_KEY','DATABASE_URL','SSO_BACKCHANNEL_V2_CLIENTS'],process.env,true);
+ requirePqc(env.PQC_FRESH_INSTALL===undefined||env.PQC_FRESH_INSTALL==='1'&&env.PQC_REQUIRED==='1','operator_configuration_unavailable');
  const key=existingOperatorKek(env.KEY_ENCRYPTION_KEY);delete env.KEY_ENCRYPTION_KEY;
  let app:OperatorApplication|undefined;
  const transport=lazyOperatorTransport(async()=>{
@@ -30,6 +31,6 @@ export async function createOperatorEnvironment():Promise<OperatorApplication>{
  });
  try{
   requirePqc(env.ISSUER&&env.SSO_BACKCHANNEL_V2_CLIENTS?.trim(),'operator_protocol_required');
-  app=createOperatorApplication({service:'sso',env,origin:operatorOrigin(env.ISSUER),expectedIssuer:env.ISSUER,sealing:{mode:'aes-256-gcm',key},transport:transport.request,close:()=>transport.close()});return app;
+  app=createOperatorApplication({requirePqOnly:env.PQC_FRESH_INSTALL==='1',service:'sso',env,origin:operatorOrigin(env.ISSUER),expectedIssuer:env.ISSUER,sealing:{mode:'aes-256-gcm',key},transport:transport.request,close:()=>transport.close()});return app;
  }catch(error){await transport.close();throw error;}finally{key.fill(0);}
 }

@@ -1,6 +1,7 @@
 import pg from 'pg';
 import {createDecipheriv} from 'node:crypto';
-import {createProofs,need,hash} from './attestation.js';
+import {catalogScope} from './peerScope.js';
+import {createProofs,need} from './attestation.js';
 import {withCatalogAttestation} from './catalogAttestation.js';
 import {operatorRuntime,operatorTransport} from './attestationRuntime.js';
 import {configuredTrustPaths,loadRuntimeTrustConfig} from '../pqc/runtimeConfig.js';
@@ -9,7 +10,9 @@ import type {EnvironmentFactory} from './attestationCli.js';
 /** Dedicated operator composition: no normal startup, migration or role writer. */
 export const createSsoAttestationEnvironment:EnvironmentFactory=async init=>{
  const e=process.env,p=init.participant;need(e.DATABASE_URL&&e.ISSUER&&/^[a-fA-F0-9]{64}$/.test(e.KEY_ENCRYPTION_KEY??''),'invalid_request');
- need(p.databaseTarget?.schema==='public'&&hash(p.peerIssuers.slice().sort())===hash(['account','dreamproxy','videosite'])&&hash((e.SSO_BACKCHANNEL_V2_CLIENTS??'').split(',').map(s=>s.trim()).sort())===hash(['account','dreamproxy','videosite']),'scope_mismatch');
+ need(p.databaseTarget?.schema==='public','scope_mismatch');
+ const account=e.ACCOUNT_CLIENT_ID??'account';
+ catalogScope(p.peerIssuers,e.SSO_BACKCHANNEL_V2_CLIENTS,account,()=>true);
  const pool=new pg.Pool({connectionString:e.DATABASE_URL,max:2,connectionTimeoutMillis:5000,statement_timeout:10000});pool.on('error',()=>{});
  let transport:ReturnType<typeof operatorTransport>|undefined,pq:Awaited<ReturnType<typeof operatorRuntime>>|undefined;const key=Buffer.from(e.KEY_ENCRYPTION_KEY!,'hex');
  const close=async()=>{let failed=false;for(const fn of [()=>pq?.close(),()=>transport?.close(),()=>pool.end()])try{await fn();}catch{failed=true;}key.fill(0);if(failed)throw Error('operator_cleanup_failed');};
@@ -23,7 +26,9 @@ export const createSsoAttestationEnvironment:EnvironmentFactory=async init=>{
   const dec=createDecipheriv('aes-256-gcm',key,sealed.subarray(0,12));dec.setAuthTag(sealed.subarray(12,28));const secret=Buffer.concat([dec.update(sealed.subarray(28)),dec.final()]);
   try{const paths=configuredTrustPaths(e);need(paths,'policy_unavailable');const pin=loadRuntimeTrustConfig(paths!.file);transport=operatorTransport(pin.peers.map(peer=>peer.origin),settings.mtls_cert!,secret);}finally{secret.fill(0);}
   pq=await operatorRuntime('sso',init,key,transport.request,{issuer:e.ISSUER!,origin:new URL(e.ISSUER!).origin});
+  const ids=catalogScope(p.peerIssuers,e.SSO_BACKCHANNEL_V2_CLIENTS,account,id=>pq!.runtime.hasPeer(id));
+  need(ids.length>0 || pq.runtime.hasPeer(account),'scope_mismatch');
   const proofs=createProofs({operationId:init.operationId,startedAt:init.startedAt,ssoIssuer:e.ISSUER!,runtime:pq.runtime,codec});
-  return{identity:p,proofs,assertLive:pq.assertLive,scope:work=>withCatalogAttestation(pool,init.operationId,['videosite','dreamproxy'],work),access:async()=>{throw Error('operator_invalid_command');},close};
+  return{identity:p,proofs,assertLive:pq.assertLive,scope:work=>withCatalogAttestation(pool,init.operationId,ids,work,ids.length===0?'account-only':undefined),access:async()=>{throw Error('operator_invalid_command');},close};
  }catch(error){await close().catch(()=>{});throw error;}
 };

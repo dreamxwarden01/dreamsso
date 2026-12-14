@@ -492,7 +492,7 @@ ${BRAND_HEAD}
   }
 
   // ---- step 1: server configuration (.env) ----
-  var envVerified=false;
+  var envVerified=false, directoryInstall=false;
   var envForm=document.getElementById('env-form'), envReady=document.getElementById('env-ready');
   var envNote=document.getElementById('env-note'), keyInp=document.getElementById('enckey'), keyPill=document.getElementById('key-pill');
   function lockField(id,v){var el=document.getElementById(id);el.value=v||'';el.readOnly=true;var g=el.closest('.grp');g.classList.remove('bad');var lbl=g.querySelector('label');if(lbl&&!lbl.querySelector('.from-env')){var t=document.createElement('span');t.className='from-env';t.textContent='✓ from .env';lbl.appendChild(t);}}
@@ -540,6 +540,16 @@ ${BRAND_HEAD}
   function hideKeyTools(){ var c=document.getElementById('key-copy'); if(c)c.style.display='none'; var h=document.getElementById('key-hint'); if(h)h.style.display='none'; }
   function loadEnv(){
     fetch('/setup/env',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(d){
+      if(d.directory){
+        directoryInstall=true;
+        envVerified=true;
+        portalEl.value=d.accountOrigin;
+        portalEl.readOnly=true;
+        document.querySelector('[data-panel="4"] .outcome').textContent='Finish verifies both signing directories, creates the administrator and locks setup. Restart DreamSSO before signing in.';
+        envReady.textContent='The server is configured for ML-DSA-65. Account is pinned to '+d.accountOrigin+'.';
+        render();
+        return;
+      }
       if(d.configured){
         envVerified=true;
         var f=d.fields||{};
@@ -567,7 +577,17 @@ ${BRAND_HEAD}
       emailEnabled:emailOn.checked, mailFrom:val('mailfrom'), cfAccountId:val('cfacct'), cfApiToken:raw('cftoken') };
     postJSON('/setup/finish',body).then(function(res){
       if(res.status===204){ cur=5; render(); setTimeout(function(){ location.href='/admin/settings'; },1400); return; }
-      return res.json().then(function(d){ finishErrors(d.errors||{}); });
+      return res.json().then(function(d){
+        if(res.ok && d.restartRequired){
+          cur=5;
+          render();
+          document.querySelector('[data-panel="5"] .msg').textContent='Setup is locked. Restart DreamSSO without the first-run option, then enable Account and sign in.';
+          document.getElementById('go-admin').hidden=true;
+          return;
+        }
+        finishErrors(d.errors||{});
+        if(directoryInstall && res.status===500) showBanner('Setup could not finish. Check the Account trust and service status before retrying.');
+      });
     }).catch(function(){ showBanner('Something went wrong — please try again.'); next.disabled=false; next.textContent='Complete setup'; });
   }
   function finishErrors(errors){
@@ -593,6 +613,7 @@ ${BRAND_HEAD}
   // online/serving its key yet, but never blocks (the BFF may come up later).
   var portalEl=document.getElementById('portal'), portalProbe=document.getElementById('portal-probe');
   function probePortal(){
+    if(directoryInstall) return;
     var v=portalEl.value.trim();
     if(!v || ruleMsg(portalEl)){ portalProbe.hidden=true; return; }
     portalProbe.hidden=false; portalProbe.className='probe checking'; portalProbe.innerHTML='<span class="pd"></span>Checking the portal…';

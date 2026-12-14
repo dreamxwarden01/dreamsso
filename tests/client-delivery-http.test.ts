@@ -83,6 +83,7 @@ async function fixture() {
     // Key-management dependencies belong to other admin routes. Keep them
     // explicit and fail on use so delivery/icon guard tests cannot invoke them.
     '../applicationTrust.js': { applicationTrust: unused }, '../signaturePolicy.js': { signSelected: unused },
+    '../clientTrust.js': {directoryAdmission:unused, directorySummary:unused},
     '../pqcBootstrap.js': { currentPqRuntime: unused },
     '../pqc/preparedRotation.js': { operationId: unused }, '../pqc/keyControlRelay.js': { relayKeyControl: unused },
     '../clientKeyStatus.js': { readClientKeyStatus: unused }, '../clientKeys.js': { verifyJwksUri: unused },

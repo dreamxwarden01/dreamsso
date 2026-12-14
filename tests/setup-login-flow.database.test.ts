@@ -74,6 +74,7 @@ test('bootstrap completion binds its original login marker before commit', async
     '../db.js': { pool: database }, '../rbac/catalog.js': { SYSTEM_ROLES, PERMISSIONS },
     '../secretbox.js': { sealSecret() { assert.fail('Email is not configured in this fixture'); } },
     '../routes/security.js': { passwordComplexityOk: () => true },
+    './pqInstall.js': await import('../src/setup/pqInstall.js'),
     './state.js': { markComplete: () => { completeCalls++; } },
     './token.js': { clearSetupToken: () => { clearCalls++; } }, '../oidc/loginFlow.js': flow,
   });
@@ -104,6 +105,26 @@ test('bootstrap completion binds its original login marker before commit', async
     await admin.query(`CREATE SCHEMA ${schema}`); created = true;
     const schemaSql = (await readFile(new URL('../db/schema.sql', import.meta.url), 'utf8')).replace(/^CREATE EXTENSION[^\n]*$/gm, '');
     await pool.query(schemaSql);
+
+    await t.test('directory-only registration requires verified Account, no legacy key and an empty installation', async () => {
+      const registration = input();
+      const fresh = {accountOrigin: registration.accountPortalUrl, binding:'f'.repeat(64), verify: async () => {}};
+      await assert.rejects(finish.runFinishTransaction({...registration, accountPortalUrl:'https://wrong.invalid'},fresh),
+        /pq_install_origin_mismatch/);
+      await assert.rejects(finish.runFinishTransaction(registration, {...fresh,verify:async () => {throw Error('unverified');}}),
+        /unverified/);
+      const attempts = await Promise.allSettled([finish.runFinishTransaction(registration,fresh),finish.runFinishTransaction(input(),fresh)]);
+      assert.equal(attempts.filter(row => row.status === 'fulfilled').length,1);
+      assert.equal((attempts.find(row=>row.status==='rejected') as PromiseRejectedResult).reason.message,'pq_install_not_empty');
+      const rows = (await pool.query('SELECT client_id,jwks_uri,jwks FROM oauth_clients')).rows;
+      assert.deepEqual(rows,[{client_id:'account',jwks_uri:null,jwks:null}]);
+      assert.equal((await pool.query('SELECT 1 FROM signing_keys')).rowCount,0);
+      assert.equal((await pool.query("SELECT value FROM settings WHERE key='pq_only_install'")).rows[0].value,'1');
+      assert.equal((await pool.query("SELECT value FROM settings WHERE key='pq_install_binding'")).rows[0].value,fresh.binding);
+      await pool.query('DELETE FROM identities WHERE sub=$1',[lastSub]);
+      await pool.query("DELETE FROM oauth_clients WHERE client_id='account'");
+      await pool.query("DELETE FROM settings WHERE key IN ('pq_only_install','pq_install_binding','setup_complete')");
+    });
 
     await t.test('the actual finish transaction returns the marker allocated with its uncommitted identity', async () => {
       const before = { completeCalls, clearCalls }, result = await finish.runFinishTransaction(input());

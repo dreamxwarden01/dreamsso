@@ -1,5 +1,5 @@
 import {createMigrationAdmission} from './pqc/migrationAdmission.js';
-import {initializePqTrust,currentPqRuntime,handlePqHttp,pqConfigurationDeclared,closePqTrust,forceClosePqTrust,startPqRotationScheduler,quiescePqRotationScheduler} from './pqcBootstrap.js';
+import {confirmDirectoryAdmission,initializePqTrust,currentPqRuntime,handlePqHttp,pqConfigurationDeclared,closePqTrust,forceClosePqTrust,startPqRotationScheduler,quiescePqRotationScheduler} from './pqcBootstrap.js';
 import {applicationTrust} from './applicationTrust.js';
 import { brandRouter } from './branding.js';
 import {ServiceLifecycle,installShutdownSignals,safeLifecycleError} from './lifecycle.js';
@@ -37,8 +37,10 @@ import { eventsRouter } from './routes/events.js';
 import { EVENT_PATH, eventForm } from './backchannel/eventForm.js';
 import { sessionActivityRouter } from './routes/sessionActivity.js';
 import { orgRouter } from './routes/org.js';
-import { setupGate, setupRouter } from './routes/setup.js';
-import { resolveSetupState, isSetupComplete } from './setup/state.js';
+import { setupGate, setupRouter, useDirectoryInstaller } from './routes/setup.js';
+import { createPqInstall, freshInstallRequested, localSsoBinding, requireEmptyInstallation } from './setup/pqInstall.js';
+import { outboundIdentity } from './mtls.js';
+import { resolveSetupState, isSetupComplete, isSetupConfigured } from './setup/state.js';
 import { ensureSetupToken, SETUP_TOKEN_FILE } from './setup/token.js';
 import { startEventPump,stopEventPump,settleEventPump } from './events.js';
 import { sweepInvitations } from './registration.js';
@@ -56,6 +58,7 @@ import { render404Page } from './views.js';
 
 const migrationAdmission=createMigrationAdmission('sso');
 let serverListening=false;
+let directoryOnly=false;
 const lifecycle=new ServiceLifecycle({
  quiesce:()=>{migrationAdmission.stop();quiescePqRotationScheduler();stopEventPump();stopInvitationMail();appIcons.stop();},
  drain:async()=>{await migrationAdmission.settle();await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);await settleMailReservationCleanup();await closePqTrust();},
@@ -87,6 +90,10 @@ app.use(cookieParser());
 app.use(brandRouter);
 app.use((req,res,next)=>{void handlePqHttp(req,res).then(handled=>{if(!handled)next();},()=>{if(!res.headersSent)res.status(503).json({error:'trust_unavailable'});});});
 app.use(setupGate);
+app.all('/jwks', (_req,res,next) => {
+  if (directoryOnly) { res.status(404).end(); return; }
+  next();
+});
 app.use(createJwksRouter(()=>getJwks()));
 app.use(EVENT_PATH, eventForm);
 app.use(ACCESS_V2_PATH,accessV2Body);
@@ -201,7 +208,43 @@ app.use(async (req, res) => {
 async function main() {
   await initializePqTrust();
   await resolveSetupState();
+  if (freshInstallRequested(process.env)) {
+    const runtime = currentPqRuntime();
+    if (!runtime || !migrationAdmission.enabled || !isSetupConfigured() || isSetupComplete()
+      || config.accountClientId !== 'account' || process.env.ISSUER !== config.issuer
+      || process.env.ACCOUNT_PORTAL_URL !== runtime.peerOrigin('account')
+      || !await outboundIdentity()) throw Error('pq_install_configuration_invalid');
+    await requireEmptyInstallation(pool);
+    await runMigrations({ strict: true });
+    await assertEmailChangeSchema();
+    directoryOnly = true;
+    const binding = localSsoBinding(process.env);
+    useDirectoryInstaller(createPqInstall(runtime, async () =>
+      !migrationAdmission.held() && !lifecycle.stopping && binding === localSsoBinding(process.env)
+      && !!await outboundIdentity(), binding));
+    // While held, only the directory protocol and health checks can run. Once
+    // released, allow the token-gated wizard without starting normal services.
+    await migrationAdmission.startBusiness(async () => {
+      await confirmDirectoryAdmission();
+      if (!(await runtime.peerStatus('account')).ready) throw Error('pq_install_trust_incomplete');
+      await redis.ping();
+      ensureSetupToken();
+      console.log('DreamSSO directory installation ready. Read the one-time setup token locally.');
+    }, () => { void lifecycle.stop(1); });
+    if (!lifecycle.stopping) lifecycle.listen(() => app.listen(config.port));
+    return;
+  }
   if(pqConfigurationDeclared()&&!isSetupComplete())throw Error('pqc_setup_unavailable');
+  if (isSetupConfigured()) {
+    const marker = await getSetting('pq_only_install'), binding = await getSetting('pq_install_binding');
+    if (marker !== null || binding !== null) {
+      const runtime = currentPqRuntime();
+      if (!isSetupComplete() || !runtime || marker !== '1' || binding !== localSsoBinding(process.env)
+        || await getSetting('account_portal_url') !== runtime.peerOrigin('account')
+        || !(await runtime.peerStatus('account')).ready) throw Error('pq_install_trust_incomplete');
+      directoryOnly = true;
+    }
+  }
   if(lifecycle.stopping)return;
 
   // First-run: boot in setup mode (no DB writes, no pumps) and serve only /setup.
@@ -222,6 +265,7 @@ async function main() {
   await assertEmailChangeSchema();
   const signingStatus = currentPqRuntime() ? 'pinned directory trust' : 'signing kid ' + (await getSigningKey()).kid;
   await migrationAdmission.startBusiness(async()=>{
+  await confirmDirectoryAdmission();
   await appIcons.initialize();
   if(lifecycle.stopping)return;
   // Apply current creator/role eligibility to legacy invitations before serving requests.

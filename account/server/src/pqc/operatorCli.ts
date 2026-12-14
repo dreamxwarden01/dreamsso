@@ -26,12 +26,12 @@ export const OPERATOR_MAX_OUTPUT_BYTES=64*1024;
 export const OPERATOR_COMMANDS=['provision-prepare','provision-inspect','provision-publish','rotation-start','rotation-advance','rotation-status','policy-inspect','policy-raise','local-status','canary'] as const;
 export type OperatorCommand=typeof OPERATOR_COMMANDS[number];
 interface Base {version:1;operationId:string;command:OperatorCommand;service:ServiceProfile}
-interface Initial {issuer:string;storeId:string;origin:string;peers:{issuer:string;origin:string}[]}
+interface Initial {pqOnly?:true;issuer:string;storeId:string;origin:string;peers:{issuer:string;origin:string}[]}
 export type OperatorRequest=Base&{initial?:Initial;bootstrapAssurance?:'classical-integrity-at-bootstrap';peer?:string;expectedGeneration?:string;expectedDigest?:string;businessQuiesced?:true};
 /** App launchers supply a fixed service literal and existing server-local
  * configuration. No stdin field can choose a path, module or secret source. */
 export interface OperatorApplication {
- service:ServiceProfile;paths:{file:string;stateDirectory:string};hostTimeReadyFile:string;
+ service:ServiceProfile;requirePqOnly?:boolean;expectedTrustConfigDigest?:string;paths:{file:string;stateDirectory:string};hostTimeReadyFile:string;
  expectedIssuer?:string;origin:string;build:string;
  sealing:PrivateSealing;
  transport(url:string,init:RequestInit):Promise<Response>;
@@ -43,10 +43,11 @@ const uuid=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{
 function origin(value:unknown):string{requirePqc(typeof value==='string'&&value.length<=500,'operator_input_invalid');const parsed=new URL(value);requirePqc(parsed.protocol==='https:'&&parsed.origin===value&&!parsed.username&&!parsed.password&&!parsed.search&&!parsed.hash,'operator_input_invalid');return value;}
 const channel=(purpose:SignaturePurpose):SignatureContext['channel']=>purpose==='key-readiness'?'readiness':['oidc-id-token','oidc-access-token','client-assertion','verdict','key-control'].includes(purpose)?'oidc':'backchannel-v2';
 function initial(value:unknown):Initial{
- members(value,['issuer','storeId','origin','peers'],'operator_input_invalid');requirePqc(uuid(value.storeId)&&Array.isArray(value.peers)&&value.peers.length>0&&value.peers.length<=8,'operator_input_invalid');
+ const strict=!!value&&typeof value==='object'&&'pqOnly' in value&&value.pqOnly===true;
+ members(value,['issuer','storeId','origin','peers',...(strict?['pqOnly']:[])],'operator_input_invalid');requirePqc(uuid(value.storeId)&&Array.isArray(value.peers)&&value.peers.length>0&&value.peers.length<=8,'operator_input_invalid');
  const issuer=principal(value.issuer),peers=value.peers.map(peer=>{members(peer,['issuer','origin'],'operator_input_invalid');return{issuer:principal(peer.issuer),origin:origin(peer.origin)};}).sort((a,b)=>a.issuer<b.issuer?-1:a.issuer>b.issuer?1:0);
  requirePqc(new Set(peers.map(peer=>peer.issuer)).size===peers.length&&!peers.some(peer=>peer.issuer===issuer),'operator_input_invalid');
- return{issuer,storeId:value.storeId,origin:origin(value.origin),peers};
+ return{issuer,storeId:value.storeId,origin:origin(value.origin),peers,...(strict?{pqOnly:true as const}:{})};
 }
 export function parseOperatorRequest(text:string,service:ServiceProfile):OperatorRequest{
  requirePqc(typeof text==='string'&&Buffer.byteLength(text)<=OPERATOR_MAX_INPUT_BYTES,'operator_input_invalid');
@@ -76,16 +77,19 @@ async function initialRecord(request:OperatorRequest,app:OperatorApplication):Pr
   members(value,['version','service','operationId','planDigest','request'],'operator_initial_record_invalid');
   requirePqc(canonicalJson(value)===text&&value.version===1&&value.service===app.service&&value.operationId===request.operationId,'operator_operation_mismatch');
   requirePqc(value.request.operationId===request.operationId&&value.request.sealingMode===app.sealing.mode,'operator_initial_record_invalid');
-  const saved=initial({issuer:value.request.issuer,storeId:value.request.storeId,origin:value.request.origin,peers:value.request.peers});
+  const saved=initial({...(Object.hasOwn(value.request,'pqOnly')?{pqOnly:value.request.pqOnly}:{}),issuer:value.request.issuer,storeId:value.request.storeId,origin:value.request.origin,peers:value.request.peers});
+  requirePqc(!app.requirePqOnly||saved.pqOnly===true,'operator_pq_only_required');
   requirePqc(value.planDigest===canonicalDigest(saved)&&(!request.initial||canonicalDigest(request.initial)===value.planDigest),'operator_operation_mismatch');
   requirePqc(saved.origin===app.origin&&(!app.expectedIssuer||saved.issuer===app.expectedIssuer),'operator_identity_mismatch');return value.request;
  }finally{record.bytes.fill(0);}}
  requirePqc(request.command==='provision-prepare'&&request.initial,'operator_initial_record_missing');
- const plan=request.initial;requirePqc(plan.origin===app.origin&&(!app.expectedIssuer||plan.issuer===app.expectedIssuer),'operator_identity_mismatch');
+ const plan=request.initial;
+ requirePqc(!app.requirePqOnly||plan.pqOnly===true,'operator_pq_only_required');
+ requirePqc(plan.origin===app.origin&&(!app.expectedIssuer||plan.issuer===app.expectedIssuer),'operator_identity_mismatch');
  const value:InitialRecord={version:1,service:app.service,operationId:request.operationId,planDigest:canonicalDigest(plan),request:{version:1,...plan,operationId:request.operationId,sealingMode:app.sealing.mode,clockBaseline:sampleLinuxClock()}};
  const bytes=Buffer.from(canonicalJson(value));try{await compareAndSwapStateFile(file,null,bytes);}finally{bytes.fill(0);}return value.request;
 }
-function publisher(app:OperatorApplication,pins:RuntimeTrustConfig){
+export function operatorPublisher(app:OperatorApplication,pins:RuntimeTrustConfig){
  const paths=runtimeStatePaths(app.paths.stateDirectory,pins.issuer),clock=createLinuxClockGuard(paths.clock,pins.issuer,pins.storeId);
  const value=new LocalPublisher({file:paths.purpose,binding:{issuer:pins.issuer,storeId:pins.storeId,sealing:app.sealing},anchorPin:{storeId:pins.storeId,anchor:pins.ownAnchor},
   publisherFloor:new DurableState(paths.publisher,{issuer:pins.issuer,storeId:pins.storeId,kind:'publisher-floor'},validateTrustFloor),clock,serving:servingInstance(app.build),channelForPurpose:channel,inUsePurposes:()=>requiredSigningPurposes(app.service)});
@@ -102,6 +106,7 @@ export async function executeOperator(request:OperatorRequest,app:OperatorApplic
   request=parseOperatorRequest(canonicalJson(request),app.service);
   if(mutating||request.command==='canary')assertHostTimeReady(app.hostTimeReadyFile);
   if(request.command.startsWith('provision-')){
+   requirePqc(app.expectedTrustConfigDigest===undefined,'operator_already_sealed');
    const saved=await initialRecord(request,app),tool=new InitialProvisioner({directory:app.paths.stateDirectory,sealing:app.sealing});
    try{
     if(request.command==='provision-prepare')return await tool.prepareInitial(saved);
@@ -110,13 +115,15 @@ export async function executeOperator(request:OperatorRequest,app:OperatorApplic
    }finally{tool.close();}
   }
   const pins=loadRuntimeTrustConfig(app.paths.file);requirePqc(pins.privateSealing===app.sealing.mode&&(!app.expectedIssuer||pins.issuer===app.expectedIssuer),'operator_identity_mismatch');
-  const local=publisher(app,pins);
+  if(app.expectedTrustConfigDigest!==undefined)requirePqc(canonicalDigest(pins)===app.expectedTrustConfigDigest,'operator_pin_change');
+  const local=operatorPublisher(app,pins);
   if(request.command==='policy-inspect'||request.command==='local-status'){
    const view=await local.value.inspectLocal();let timeReady=true;try{assertHostTimeReady(app.hostTimeReadyFile);}catch{timeReady=false;}
-   return{issuer:pins.issuer,generation:view.generation,digest:view.digest,revision:view.snapshot.revision,anchorEpoch:view.snapshot.anchorEpoch,publicFingerprint:bootstrapFingerprint(pins.ownAnchor),
+   return{issuer:pins.issuer,generation:view.generation,digest:view.digest,revision:view.snapshot.revision,anchorEpoch:view.snapshot.anchorEpoch,publicFingerprint:bootstrapFingerprint(pins.ownAnchor),pinsDigest:canonicalDigest(pins),
     keys:view.snapshot.keys.map(key=>({kid:key.publicKey.kid,state:key.state,purposes:key.purposes})),peers:Object.entries(view.snapshot.peers).map(([issuer,value])=>({issuer,policy:value.policy})),requiredPurposes:[...requiredSigningPurposes(app.service)],reconciliation:view.reconciliation,timeReady,operatorRequired:stateIoFaulted()};
   }
   runtime=await openPqRuntime({serviceProfile:app.service,paths:app.paths,expectedIssuer:pins.issuer,origin:app.origin,build:app.build,privateSealing:app.sealing,transport:app.transport,channelForPurpose:channel,hostTimeReadyFile:app.hostTimeReadyFile});
+  requirePqc(runtime.trustConfigDigest===canonicalDigest(pins),'operator_pin_change');
   if(request.command==='rotation-start')return await runtime.startRotation(request.operationId);
   if(request.command==='rotation-status')return await runtime.rotationStatus(request.operationId);
   if(request.command==='rotation-advance')return await runtime.advanceRotation(request.operationId);
@@ -143,6 +150,7 @@ export async function runOperatorCanary(runtime:PqRuntime,pins:RuntimeTrustConfi
  const rotation=await runtime.rotationStatus();requirePqc(rotation?.operationId===operationId&&rotation.phase==='complete','operator_rotation_incomplete');
  const results=[];
  for(const peer of pins.peers){
+  if(!runtime.hasPeer(peer.issuer))continue;
   const proof=await runtime.performReadiness(peer.issuer,'active',{freshDirectory:true});requireFreshVerifiedReadinessProof(proof);
   const seen=new Set<string>();let legacyDenied=0;
   for(const purpose of requiredSigningPurposes(service)){
@@ -165,5 +173,6 @@ export async function runOperatorCanary(runtime:PqRuntime,pins:RuntimeTrustConfi
   const now=sample();requirePqc(now.bootId===proof.verifiedBootId&&now.monotonicMs-proof.verifiedMonotonicMs>=0&&now.monotonicMs-proof.verifiedMonotonicMs<=30000,'operator_canary_stale');
   results.push({peer:peer.issuer,policy:'pq_only',purposes:requiredSigningPurposes(service).length,kids:[...seen],legacyAlgorithmsRejected:legacyDenied,servingVerified:true});
  }
+ requirePqc(results.length>0,'operator_empty_scope');
  return{status:'verified',rotationOperationId:rotation.operationId,peers:results,serving:{...runtime.serving}};
 }
