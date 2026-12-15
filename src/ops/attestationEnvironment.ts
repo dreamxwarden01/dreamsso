@@ -1,6 +1,6 @@
 import pg from 'pg';
 import {operatorIdentity} from './operatorIdentity.js';
-import {ManagedPeers} from '../pqc/managedPeers.js';
+import {ManagedPeers,type ManagedPeer} from '../pqc/managedPeers.js';
 import {createDirectoryTransport} from '../directoryTransport.js';
 import {catalogScope} from './peerScope.js';
 import {createProofs,need} from './attestation.js';
@@ -9,6 +9,23 @@ import {operatorRuntime,operatorTransport} from './attestationRuntime.js';
 import {configuredTrustPaths,loadRuntimeTrustConfig} from '../pqc/runtimeConfig.js';
 import * as codec from '../backchannel/protocolV2.js';
 import type {EnvironmentFactory} from './attestationCli.js';
+// An overlaid static identity already belongs to the configured roster.
+// Never count it twice or let a managed record stand in for a missing pin.
+type DirectoryRecords={
+ ids():string[];
+ read(id:string):{value:Pick<ManagedPeer,'staticPin'|'suspendedBy'|'retiredBy'|'signingKid'|'acceptance'>};
+};
+export function attestationClients(configured:string|undefined,managed:DirectoryRecords){
+ const ids=configured?.split(',').map(id=>id.trim())??[];
+ const pins=new Set(ids);
+ for(const id of managed.ids()){
+   const row=managed.read(id).value;
+   if(!row.staticPin&&!row.retiredBy&&!row.suspendedBy&&(row.signingKid!==null||row.acceptance!==null)
+     &&!pins.has(id))ids.push(id);
+ }
+ return ids.join(',');
+}
+
 /** Dedicated operator composition: no normal startup, migration or role writer. */
 export const createSsoAttestationEnvironment:EnvironmentFactory=async init=>{
  const e=process.env,p=init.participant;need(e.DATABASE_URL&&e.ISSUER&&/^[a-fA-F0-9]{64}$/.test(e.KEY_ENCRYPTION_KEY??''),'invalid_request');
@@ -24,23 +41,22 @@ export const createSsoAttestationEnvironment:EnvironmentFactory=async init=>{
   try{await db.query('BEGIN READ ONLY');const identity=(await db.query('SELECT current_database() AS database,current_schema() AS schema')).rows[0];need(identity.database===p.databaseTarget.database&&identity.schema==='public','scope_mismatch');
    const rows=(await db.query("SELECT key,value FROM settings WHERE key IN ('mtls_enforce','mtls_cert','mtls_private_key')")).rows;settings=Object.fromEntries(rows.map(r=>[r.key,r.value]));await db.query('ROLLBACK');
   }finally{db.release();}
-  let managedIds:string[]=[];
+  let clients:string;
   {
    const paths=configuredTrustPaths(e);need(paths,'policy_unavailable');
    const pin=loadRuntimeTrustConfig(paths!.file);
    const managed=new ManagedPeers(paths!.stateDirectory,pin,key);
    try{
-    managedIds=managed.ids().filter(id=>managed.read(id).value.signingKid!==null);
+    clients=attestationClients(e.SSO_BACKCHANNEL_V2_CLIENTS,managed);
    }finally{await managed.close();}
    identity=operatorIdentity(settings,key,pin.peers.map(peer=>peer.origin));
    transport=operatorTransport(identity.origins,identity.mtls?identity.cert:null,identity.mtls?identity.key:null);
   }
-  const clients=[e.SSO_BACKCHANNEL_V2_CLIENTS,...managedIds].join(',');
   catalogScope(p.peerIssuers,clients,account,()=>true);
   pq=await operatorRuntime('sso',init,key,transport.request,{issuer:e.ISSUER!,origin:new URL(e.ISSUER!).origin},e,
    origin=>createDirectoryTransport(origin,async()=>identity?.mtls?{cert:identity.cert,key:identity.key.toString('utf8')}:null));
-  const ids=catalogScope(p.peerIssuers,clients,account,id=>pq!.runtime.hasPeer(id));
-  need(ids.length>0 || pq.runtime.hasPeer(account),'scope_mismatch');
+  const ids=catalogScope(p.peerIssuers,clients,account,id=>pq!.activePeerIds.includes(id));
+  need(ids.length>0 || pq.activePeerIds.includes(account),'scope_mismatch');
   const proofs=createProofs({operationId:init.operationId,startedAt:init.startedAt,ssoIssuer:e.ISSUER!,runtime:pq.runtime,codec});
   return{identity:p,proofs,assertLive:pq.assertLive,scope:work=>withCatalogAttestation(pool,init.operationId,ids,work,ids.length===0?'account-only':undefined),access:async()=>{throw Error('operator_invalid_command');},close};
  }catch(error){await close().catch(()=>{});throw error;}

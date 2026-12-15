@@ -314,7 +314,12 @@ authorizeRouter.get('/authorize', async (req: Request, res: Response) => {
   const forceReauth = prompt.includes('login') || prompt.includes('select_account');
 
   const session = forceReauth ? null : await loadSession(req);
-  const tooOld =
+  // An RP records logout(sid) permanently. Never reuse a session detached
+  // during a root change, even while it is still valid at other clients.
+  const detached = session && (await pool.query(
+    'SELECT 1 FROM rp_retired_sessions WHERE sid=$1 AND client_id=$2',[session.sid,clientId])).rowCount;
+  if(detached&&prompt.includes('none'))return errorRedirect('login_required');
+  const tooOld = !!detached ||
     session != null && maxAge != null && Number.isFinite(maxAge) &&
     Math.floor(Date.now() / 1000) - session.authTime > maxAge;
 

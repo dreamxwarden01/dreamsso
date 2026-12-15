@@ -35,8 +35,9 @@ async function fixture(options: Options = {}) {
         return { rows: ['missing', 'foreign', 'prior_generation'].includes(options.session ?? '') ? [] : [{ persistent: true, created_at: '1000000',
           idle_valid: options.session !== 'idle', absolute_valid: options.session !== 'absolute' }] };
       }
-      if (sql === 'SELECT allowed_scopes FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL') {
-        assert.deepEqual(parameters, ['ordinary-rp']);return { rows: options.clientEnabled === false ? [] : [{ allowed_scopes: options.allowedScopes ?? ['openid', 'profile', 'email'] }] };
+      if (sql.startsWith('SELECT allowed_scopes FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL')) {
+        assert.ok(sql.includes('NOT EXISTS (SELECT 1 FROM rp_retired_sessions WHERE sid=$2 AND client_id=$1)'));
+        assert.deepEqual(parameters, ['ordinary-rp',sid]);return { rows: options.clientEnabled === false ? [] : [{ allowed_scopes: options.allowedScopes ?? ['openid', 'profile', 'email'] }] };
       }
       if (sql.startsWith('SELECT username, display_name')) return { rows: [{ username: 'fixture', display_name: 'Fixture', email: 'fixture@example.invalid', email_verified: true, avatar: null }] };
       if (sql.startsWith('UPDATE sessions SET clients=')) { assert.equal(locked, true);assert.deepEqual(parameters, [sid, 'ordinary-rp']);return { rows: [], rowCount: 1 }; }
@@ -110,4 +111,18 @@ test('wrong client, redirect and verifier never acquire transaction authority', 
 test('signing failure rolls back touched-client update and releases the session lock', async () => {
   const f = await fixture({ signingFails: true });await assert.rejects(redeemAuthorizationCode(f.input, f.deps), /synthetic signing unavailable/);
   assert.ok(f.order.some(sql => sql.startsWith('UPDATE sessions SET clients=')));assert.equal(f.order.at(-1), 'ROLLBACK');assert.equal(f.stats().releases, 1);
+});
+
+test('codes from a retired directory generation cannot cross a root replacement',async()=>{
+ const values=new Map<string,string>();
+ const memory={save:async(k:string,v:string)=>values.set(k,v),getdel:async(k:string)=>{const v=values.get(k);values.delete(k);return v??null;}};
+ let generation='1';
+ const legacy=createCodeStore(memory), live=createCodeStore(memory,id=>id===payload.clientId?generation:'1');
+ const a=await legacy.createCode(payload),b=await live.createCode(payload);
+ const other=await live.createCode({...payload,clientId:'other'});
+ assert.ok(await live.consumeCode(await legacy.createCode(payload)));
+ generation='2';
+ assert.equal(await live.consumeCode(a),null);assert.equal(await live.consumeCode(b),null);
+ assert.equal((await live.consumeCode(other))?.clientId,'other');
+ assert.equal((await live.consumeCode(await live.createCode(payload)))?.trustGeneration,'2');
 });

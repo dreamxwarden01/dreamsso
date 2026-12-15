@@ -19,8 +19,8 @@ operational keys. OAuth registration alone cannot establish trust.
   RP's only peer at SSO. Set protocol 2 in both directions. Do not select keys
   from an untrusted JWKS response or from a request parameter.
 - Implement the authenticated challenge and readiness exchanges at
-  `/pq-directory/v1/challenge` and `/pq-directory/v1/readiness`. Allow mTLS
-  transport for these exchanges before business requests. Keep clock readiness
+  `/pq-directory/v1/challenge` and `/pq-directory/v1/readiness`. Use the deployment’s
+  HTTPS and optional mTLS settings for those exchanges. Keep clock readiness
   and migration admission enforced throughout. The operational RP key needs
   client assertions, event envelopes and receipts, access-state queries and
   readiness. Validate SSO tokens, access-state replies and event receipts
@@ -70,16 +70,16 @@ operational keys. OAuth registration alone cannot establish trust.
    Never reset the trust files to make a retry succeed.
 5. Restart the directory listeners under the held record. Refresh local status.
    The append preserves existing issuance. It gives the new RP no usable
-   business signature until activation. Start a normal coordinated rotation on
-   SSO and the new RP. SSO rotates across **all active peers**. Existing
-   participants must be reachable to acknowledge it. Alternate advances and
-   verify staged and active acknowledgements, completed issuance transitions
-   and signed canaries for both sides as described in the installation guide.
-   Other RP signing keys need no rotation for this change.
+   business signature until activation. For a strict, initialized SSO,
+   start the RP's own rotation and the SSO rollout. Existing peers switch
+   independently, and the new RP must give an active proof before receiving
+   signatures. The [SSO rollout](SCOPED_DIRECTORY.md#sso-signing-key-rotation)
+   differs from the initial two-service installation. Do not bypass a held
+   operation's final checks. Other RPs do not rotate their own keys.
 6. Verify the full active roster, protocol selection and signed canary receipts.
    Release the business gate only after verification. In the SSO admin page
-   create the client with the exact ID and hostname. Saving checks a new signed
-   exchange and requires an active responder key with the necessary purposes.
+   create the client with the exact ID and hostname. Saving validates the local active
+   binding and hostname. Use **Refresh keys** for a signed readiness check.
    Complete the RP installer and confirm its signed role synchronization, access
    state and login. Run full role-catalog comparison only after the RP has
    published a catalog. Held attestation checks the configured roster against
@@ -88,8 +88,19 @@ operational keys. OAuth registration alone cannot establish trust.
 
 ## Suspend, resume or retire
 
+For a static, strict v2 RP you can use the same **Disable**, **Enable** and
+[Replace root](ROOT_TRANSITION.md) controls as an Admin registration.
+Disabling clears issuance. Re-enabling requires a fresh proof before signing.
+The original static file continues to bind deployment membership, and the
+authenticated overlay holds the current signing identity. Retain both.
+An offline roster operation checks the original deployment fingerprint.
+Admin displays the current effective root, which can differ after a replacement.
+The built-in Account client remains protected.
+
+### Offline membership changes
+
 Disable the OAuth client first. This blocks application access while retaining
-its registration. For a directory change, use the same offline procedure,
+its registration. For a static membership change, use the same offline procedure,
 matching identity and admission controls with a fresh operation and current
 generation and digest. Keep the trust file unchanged.
 

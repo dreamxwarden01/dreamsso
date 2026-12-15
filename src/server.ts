@@ -38,7 +38,7 @@ import { EVENT_PATH, eventForm } from './backchannel/eventForm.js';
 import { sessionActivityRouter } from './routes/sessionActivity.js';
 import { orgRouter } from './routes/org.js';
 import { setupGate, setupRouter, useDirectoryInstaller } from './routes/setup.js';
-import { createPqInstall, freshInstallRequested, localSsoBinding, requireEmptyInstallation } from './setup/pqInstall.js';
+import { createPqInstall, freshInstallRequested, localSsoBinding, requireEmptyInstallation, canResumeBoundAccount } from './setup/pqInstall.js';
 import { resolveSetupState, isSetupComplete, isSetupConfigured } from './setup/state.js';
 import { ensureSetupToken, SETUP_TOKEN_FILE } from './setup/token.js';
 import { startEventPump,stopEventPump,settleEventPump } from './events.js';
@@ -238,7 +238,7 @@ async function main() {
       const runtime = currentPqRuntime();
       if (!isSetupComplete() || !runtime || marker !== '1' || binding !== localSsoBinding(process.env)
         || await getSetting('account_portal_url') !== runtime.peerOrigin('account')
-        || !(await runtime.peerStatus('account')).ready) throw Error('pq_install_trust_incomplete');
+        || !canResumeBoundAccount(await runtime.peerStatus('account'))) throw Error('pq_install_trust_incomplete');
       directoryOnly = true;
     }
   }

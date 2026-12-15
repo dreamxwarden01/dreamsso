@@ -22,6 +22,7 @@ export const RP_PURPOSES=['client-assertion','event-envelope','event-receipt','a
 export class ScopedLinks {
   readonly #clients = new Map<string,DirectoryClient>();
   readonly #active = new Set<string>();
+  readonly #bindings = new Map<string,string>();
   readonly #verifier=new RequestVerifier();
   readonly #options:LinkOptions;
   #closed=false;
@@ -71,11 +72,22 @@ export class ScopedLinks {
     }
     this.#active.add(value.snapshot.issuer);
   }
+  binding(id:string) {
+    if(!this.managed?.has(id))return 'static';
+    const row=this.managed.active(id).value;
+    requirePqc(!row.suspendedBy,'managed_suspended');
+    return row.pin.anchor.publicKey.kid+'.'+(row.accessGeneration??'0');
+  }
   client(id:string) {
-    const pin=this.pin(id);
+    const pin=this.pin(id),binding=this.binding(id);
     let client=this.#clients.get(id);
+    if(client&&this.#bindings.get(id)!==binding){
+      this.#clients.delete(id);void client.close().catch(()=>{});client=undefined;
+    }
     if(!client){
-      client=this.#client(pin,this.#options.floors,!!this.managed?.has(id));
+      const managed=this.managed?.has(id)?this.managed:null;
+      client=this.#client(pin,managed?managed.boundFloors(pin):this.#options.floors,!!managed);
+      this.#bindings.set(id,binding);
       this.#clients.set(id,client);
     }
     return client;
@@ -93,15 +105,16 @@ export class ScopedLinks {
   }
   async answer(token:string){
     const id=candidateIssuer(token),{config,clock,publisher}=this.#options;
+    const binding=this.binding(id);
     const request=await this.#verifier.verify(token,validateAnchor(this.pin(id).anchor),config.issuer,()=>clock.read());
     const state=await publisher.readPublic();
     requirePqc(this.managed?.has(id)||state.peers[id]?.policy==='pq_only','directory_scope_mismatch');
     const result=await publisher.answerScoped(request);
-    this.pin(id);
+    requirePqc(this.binding(id)===binding,'managed_access_changed');
     return result;
   }
   async forget(id:string){
-    const client=this.#clients.get(id);this.#clients.delete(id);
+    const client=this.#clients.get(id);this.#clients.delete(id);this.#bindings.delete(id);
     if(client)await client.close();
   }
   async close(){

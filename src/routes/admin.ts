@@ -16,6 +16,7 @@ import { countAuthenticators } from '../mfa.js';
 import { countPasskeys } from '../webauthn.js';
 import { getJwks, rotateSigningKey, getSigningKeyStatus } from '../keys.js';
 import {readClientKeyStatus} from '../clientKeyStatus.js';
+import {verifyRootChange,invalidateClientSessions} from '../rootReplacement.js';
 import * as enrollment from '../directoryEnrollment.js';
 import {directoryAdmission,directorySummary,localDirectoryAdmission} from '../clientTrust.js';
 import {currentPqRuntime} from '../pqcBootstrap.js';
@@ -458,19 +459,86 @@ adminRouter.post('/admin/api/clients/directory/review',requireCsrf,directoryWrit
   }catch(error){directoryError(res,error);}
 });
 
+async function replacementContext(req:AdminRequest){
+  const id=String(req.params.id),runtime=currentPqRuntime(),body=req.body??{};
+  if(!runtime||id===config.accountClientId||!runtime.hasPeer(id))throw enrollment.changedClient();
+  const client=await existingClient(id),peer=await runtime.peerStatus(id);
+  if(!client?.disabled_at||client.is_system||!peer.replaceable||
+      peer.fingerprint!==body.expectedFingerprint||new URL(client.redirect_uris[0]).origin!==peer.origin)
+    throw enrollment.changedClient();
+  const old=runtime.peerPin(id);
+  const input={id,hostname:new URL(peer.origin).hostname,issuer:config.issuer,actor:req.adminSession!,
+    replacement:{fingerprint:peer.fingerprint,epoch:peer.anchorEpoch,generation:peer.trustGeneration}};
+  return {id,runtime,client,peer,old,body,input};
+}
+
+adminRouter.post('/admin/api/clients/:id/directory/review',requireCsrf,directoryWrite,async(req:AdminRequest,res:Response)=>{
+  try{
+    const {input,body}=await replacementContext(req);
+    const review=enrollment.parseReview({...input,directory:{mode:'uri',jwks_uri:body.jwks_uri}});
+    await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
+    const pin=await enrollment.resolvePin(review,mtls.outboundIdentity);
+    await assertDirectoryAdmin(req);await replacementContext(req);
+    return res.json(await enrollment.issueReview(redis,review,pin));
+  }catch(error){directoryError(res,error);}
+});
+
+adminRouter.post('/admin/api/clients/:id/directory/replace',requireCsrf,directoryWrite,async(req:AdminRequest,res:Response)=>{
+  try{
+    const {input,body,peer,client,runtime,old,id}=await replacementContext(req);
+    const review=enrollment.parseReview({...input,directory:body.directory},true);
+    const receipt=review.pasted?null:await enrollment.readReview(redis,review);
+    const pin=receipt?.pin??{issuer:id,origin:peer.origin,anchor:review.pasted!};
+    const proof=await verifyRootChange(body,old,pin,config.issuer);
+    const actor=req.adminSession!.userSub;
+    await receipt?.claim();
+    const check=async()=>{
+      await assertDirectoryAdmin(req);await receipt?.assertCurrent();
+      if(proof.expiresAt!==null&&Date.now()>=proof.expiresAt*1000)throw enrollment.invalidReview();
+    };
+    const audit={mode:proof.mode,previous:peer.fingerprint,next:body.confirmFingerprint,generation:peer.trustGeneration};
+    const locked=async(db:import('pg').PoolClient)=>{
+      const {rows:[row]}=await db.query('SELECT is_system,disabled_at,redirect_uris FROM oauth_clients WHERE client_id=$1 FOR UPDATE',[id]);
+      if(!row?.disabled_at||row.is_system||new Date(row.disabled_at).getTime()!==new Date(client.disabled_at!).getTime()||
+          new URL(row.redirect_uris[0]).origin!==pin.origin||(await runtime.peerStatus(id)).fingerprint!==peer.fingerprint)
+        throw enrollment.changedClient();
+      await check();
+    };
+    // Commit the old client's session cutoff before switching stores. A lost
+    // response leaves a disabled client with durable intent and no old sessions.
+    await withRoleTransaction(async db=>{
+      await locked(db);
+      const count=await invalidateClientSessions(db,id);
+      await db.query(`INSERT INTO org_audit_log(actor_sub,actor_label,target_label,action,detail)
+        VALUES($1::uuid,($1::uuid)::text,$2,'client.root_replacement_requested',$3)`,
+        [actor,id,JSON.stringify({...audit,logoutCount:count})]);
+    },pool,true);
+    const updated=await withRoleTransaction(async db=>{
+      await locked(db);
+      const current=await runtime.replacePeerRoot(pin,peer.fingerprint,actor,check);
+      await db.query(`INSERT INTO org_audit_log(actor_sub,actor_label,target_label,action,detail)
+        VALUES($1::uuid,($1::uuid)::text,$2,'client.root_replaced',$3)`,
+        [actor,id,JSON.stringify({...audit,generation:current.trustGeneration})]);
+      return current;
+    },pool,true);
+    return res.json({peer:updated});
+  }catch(error){directoryError(res,error);}
+});
+
 adminRouter.post('/admin/api/clients/:id/directory/refresh',requireCsrf,directoryWrite,async(req:AdminRequest,res:Response)=>{
   try{
     const id=String(req.params.id),runtime=currentPqRuntime();
     if(!runtime?.hasPeer(id))throw enrollment.changedClient();
     await enrollment.checkReviewBudget(redis,req.adminSession!.userSub);
-    if(runtime.isManagedPeer(id)){
+    const progress=await runtime.peerStatus(id);
+    if(runtime.isManagedPeer(id)||progress.replaceable||(id===config.accountClientId&&progress.rolloutState)){
       // Explicit checks may activate a registered peer, never an orphan or a suspended client.
       const current=await existingClient(id);
-      if(!current||current.disabled_at||current.is_system||new URL(current.redirect_uris[0]).origin!==runtime.peerOrigin(id))throw enrollment.changedClient();
+      if(!current||current.disabled_at||(current.is_system&&id!==config.accountClientId)||new URL(current.redirect_uris[0]).origin!==runtime.peerOrigin(id))throw enrollment.changedClient();
       await runtime.refreshPeer(id,async()=>{
         await assertDirectoryAdmin(req);
         const row=await existingClient(id);
-        if(!row||row.disabled_at||row.is_system||new URL(row.redirect_uris[0]).origin!==runtime.peerOrigin(id))throw enrollment.changedClient();
+        if(!row||row.disabled_at||(row.is_system&&id!==config.accountClientId)||new URL(row.redirect_uris[0]).origin!==runtime.peerOrigin(id))throw enrollment.changedClient();
       });
     }else{
       const message=await directoryAdmission(runtime,id,new URL(runtime.peerOrigin(id)).hostname,id===config.accountClientId);
@@ -498,7 +566,7 @@ function insertClient(id:string,value:ClientInput,db:Pick<typeof pool,'query'>=p
 // Re-read the durable SQL result before compensating a failed/ambiguous commit.
 // Never clear issuance for another request that already registered or enabled it.
 async function reconcileManagedAccess(runtime:DirectoryRuntime,id:string,actor:string,allowHold=false) {
-  if(!runtime.isManagedPeer(id))return;
+  if(!runtime.isManagedPeer(id)&&(!runtime.hasPeer(id)||!(await runtime.peerStatus(id)).replaceable))return;
   await withRoleTransaction(async db=>{
     const {rows:[client]}=await db.query('SELECT is_system,disabled_at FROM oauth_clients WHERE client_id=$1 FOR UPDATE',[id]);
     if(client?.is_system || (client&&!client.disabled_at) || (!client&&!allowHold))return;
@@ -762,7 +830,7 @@ adminRouter.post('/admin/api/clients/:id/disable', requireCsrf, directoryWrite, 
     finally {
       // Also reconcile a lost SQL commit reply. A repeated disable repairs an
       // interrupted suspension. Neither path can suspend an unregistered ID.
-      if(runtime?.isManagedPeer(id))await reconcileManagedAccess(runtime,id,req.adminSession!.userSub);
+      if(runtime&&id!==config.accountClientId)await reconcileManagedAccess(runtime,id,req.adminSession!.userSub);
     }
     res.status(204).end();
   } catch (error) { deliveryFailure(res, error); }
@@ -823,7 +891,7 @@ adminRouter.delete('/admin/api/clients/:id', requireCsrf, directoryWrite, async 
       throw enrollment.changedClient();
     await withRoleTransaction(async db=>{
       const {rows:[client]}=await db.query('SELECT disabled_at,is_system FROM oauth_clients WHERE client_id=$1 FOR UPDATE',[id]);
-      const managed=runtime?.isManagedPeer(id);
+      const managed=runtime?.isManagedPeer(id)&&!(await runtime.peerStatus(id)).staticPin;
       if(pending&&(client||!managed))throw enrollment.changedClient();
       if(!pending&&!client)throw new ClientDeliveryError(404,'not_found');
       if(client?.is_system)throw new ClientDeliveryError(409,'system_client');
@@ -848,7 +916,7 @@ adminRouter.delete('/admin/api/clients/:id', requireCsrf, directoryWrite, async 
 // --- signing keys ---
 adminRouter.get('/admin/api/keys', async (_req: AdminRequest, res: Response) => {
   const pq=currentPqRuntime();
-  if(pq){try{return res.json(await pq.keyStatus());}catch{return res.status(503).json({error:'key_status_unavailable'});}}
+  if(pq){try{return res.json(await pq.adminKeyStatus());}catch{return res.status(503).json({error:'key_status_unavailable'});}}
   const rotation=await getSigningKeyStatus();
   const { rows } = await pool.query(
     `SELECT kid, alg, status, created_at, activated_at, retired_at, published_at, activate_after
@@ -871,15 +939,46 @@ adminRouter.get('/admin/api/keys', async (_req: AdminRequest, res: Response) => 
 
 // Publication precedes activation. Repeated requests while pending keep the
 // existing operation; resolve an uncertain response through GET status first.
-adminRouter.post('/admin/api/keys/rotate', requireCsrf, async (req: AdminRequest, res: Response) => {
+adminRouter.post('/admin/api/keys/rotate', requireCsrf, directoryWrite, async (req: AdminRequest, res: Response) => {
   const pq=currentPqRuntime();
   if(pq){
     let id:string;try{id=operationId(req.body?.operation_id);}catch{return res.status(400).json({error:'invalid_rotation_operation'});}
-    try{await pq.startRotation(id);return res.status(202).json(await pq.keyStatus(id));}
-    catch{return res.status(503).json({error:'key_rotation_unavailable'});}
+    try{
+      await pq.startRotation(id,null,()=>assertDirectoryAdmin(req));
+      return res.status(202).json(await pq.adminKeyStatus(id));
+    }catch(e){
+      if(e instanceof DirectoryAuthError)return directoryError(res,e);
+      return res.status(503).json({error:'key_rotation_unavailable'});
+    }
   }
   const status=await rotateSigningKey();
   res.status(status.state==='pending'?202:200).json(status);
+});
+
+adminRouter.post('/admin/api/keys/revoke',requireCsrf,directoryWrite,async(req:AdminRequest,res:Response)=>{
+  const pq=currentPqRuntime();
+  if(!pq)return res.status(409).json({error:'directory_unavailable'});
+  const {kid,confirm}=req.body??{};
+  let id:string;
+  try{id=operationId(req.body?.operation_id);}catch{return res.status(400).json({error:'invalid_rotation_operation'});}
+  if(typeof kid!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(kid)||kid!==confirm)
+    return res.status(422).json({error:'revocation_confirmation_required'});
+  const actor=req.adminSession!.userSub;
+  const log=(action:string)=>pool.query(`INSERT INTO org_audit_log(actor_sub,actor_label,target_label,action,detail)
+    VALUES($1::uuid,($1::uuid)::text,$2,$3,$4)`,[actor,kid,action,JSON.stringify({operationId:id,kid})]);
+  try{
+    await assertDirectoryAdmin(req);
+    await log('signing.revocation_requested');
+    await pq.startRotation(id,kid,()=>assertDirectoryAdmin(req));
+    await log('signing.revoked');
+    return res.status(202).json(await pq.adminKeyStatus(id));
+  }catch(e){
+    if(e instanceof DirectoryAuthError)return directoryError(res,e);
+    const code=(e as {code?:string}).code;
+    if(code==='publisher_rollout_key_unknown'||code==='rotation_operation_conflict')
+      return res.status(409).json({error:'key_status_changed'});
+    return res.status(503).json({error:'key_revocation_unavailable'});
+  }
 });
 
 // Rotate the ACCOUNT PORTAL's client key. The key is RP-owned (the BFF signs

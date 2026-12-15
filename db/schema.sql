@@ -201,6 +201,14 @@ CREATE TABLE sessions (                           -- the SSO master (browser) se
 CREATE UNIQUE INDEX uq_sessions_token ON sessions (token_hash);
 CREATE INDEX idx_sessions_user ON sessions (user_sub);
 
+-- Logout is terminal for one RP and one master session. Retain the pair
+-- until the session expires so an old receipt cannot evict the next login.
+CREATE TABLE rp_retired_sessions (
+    sid uuid NOT NULL REFERENCES sessions(sid) ON DELETE CASCADE,
+    client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    PRIMARY KEY(sid, client_id)
+);
+
 CREATE TABLE refresh_tokens (
     id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_sub     uuid NOT NULL REFERENCES identities(sub) ON DELETE CASCADE,

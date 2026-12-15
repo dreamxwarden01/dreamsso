@@ -1,4 +1,5 @@
 // Admin API errors retain machine codes; views decide how to present them.
+import { validSigningStatus } from './keyRotation.js';
 import { validReview, validDirectoryPeer } from './directoryRoot.js';
 import { deliverySummary, recoverySummary } from './clientDelivery.js';
 import { iconOperation, iconAssetPath } from './clientIcons.js';
@@ -33,6 +34,8 @@ export function apiErrorMessage(e) {
     csrf_failed: 'The page security token has expired. Reload this page before trying again.',
     unauthenticated: 'Your session has expired. Returning to sign in…',
     step_up_required: 'Identity verification is required. Returning to verification…',
+    key_rotation_unavailable: 'Could not confirm the rotation. Refresh signing keys to check its status.',
+    key_revocation_unavailable: 'Could not confirm revocation. Refresh signing keys to check the key.',
     directory_review_expired: 'The confirmation is no longer valid. Fetch the directory root again.',
     directory_root_changed: 'The root changed. The replacement was not accepted. Verify it separately before proceeding.',
     directory_not_ready: 'The signing directory is still being activated. Check again in a moment.',
@@ -153,6 +156,17 @@ export const reviewClientDirectory = (body, relevant) => req('/clients/directory
   method: 'POST', body: JSON.stringify(body), expectedStatus: 200, timeoutMs: 30_000,
   validate: d => validReview(d, body),
 });
+export const reviewReplacement = (peer, uri, relevant) => req('/clients/' + encodeURIComponent(peer.issuer) + '/directory/review', {
+  relevant, method:'POST', expectedStatus:200,
+  body:JSON.stringify({jwks_uri:uri, expectedFingerprint:peer.fingerprint}),
+  validate: d => validReview(d, {client_id:peer.issuer, hostname:new URL(peer.origin).host},peer.anchorEpoch),
+});
+export const replaceClientRoot = (peer, body, relevant) => req('/clients/' + encodeURIComponent(peer.issuer) + '/directory/replace', {
+  relevant, method:'POST', expectedStatus:200, body:JSON.stringify(body),
+  validate: d => validDirectoryPeer(d?.peer,peer.issuer) && d.peer.origin===peer.origin &&
+    d.peer.fingerprint===body.confirmFingerprint && d.peer.fingerprint!==peer.fingerprint && !d.peer.ready &&
+    d.peer.state!=='removed',
+}).then(d => d.peer);
 export const refreshClientDirectory = (id, relevant) => req('/clients/' + encodeURIComponent(id) + '/directory/refresh', {
   relevant,
   method: 'POST', expectedStatus: 200, timeoutMs: 45_000, validate: d => validDirectoryPeer(d?.peer, id),
@@ -190,8 +204,15 @@ export const recoverClientDelivery = (id, requestId) => req(`/clients/${encodeUR
   method: 'POST', body: JSON.stringify({ request_id: requestId }), timeoutMs: 15_000, expectedStatus: 200,
   validate: (d) => Boolean(deliverySummary(d.delivery) && recoverySummary(d.recovery)),
 }).then((d) => ({ delivery: deliverySummary(d.delivery), recovery: recoverySummary(d.recovery) }));
-export const getKeys = () => req('/keys');
-export const rotateKeys = (operationId) => req('/keys/rotate', { method: 'POST', body: JSON.stringify({ operation_id: operationId }) });
+export const getKeys = () => req('/keys', {validate:validSigningStatus});
+export const rotateKeys = (operationId) => req('/keys/rotate', { method: 'POST', body: JSON.stringify({ operation_id: operationId }),
+  validate: d => d?.profile!=='pq' || validSigningStatus(d),
+});
+export const revokeSigningKey = (operationId, kid, confirm) => req('/keys/revoke', {
+  method:'POST', expectedStatus:202, body:JSON.stringify({operation_id:operationId,kid,confirm}),
+  validate: d => validSigningStatus(d) && d.rollout?.operationId===operationId && d.rollout.emergencyKid===kid &&
+    d.keys.every(key => key.kid!==kid),
+});
 export const getMtls = () => req('/mtls');
 export const mtlsCsr = (cn) => req('/mtls/csr', { method: 'POST', body: JSON.stringify({ cn }) });
 export const mtlsInstall = (cert) => req('/mtls/cert', { method: 'POST', body: JSON.stringify({ cert }) });

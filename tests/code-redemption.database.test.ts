@@ -116,6 +116,19 @@ test('Redis GETDEL and PostgreSQL row locks serialize code redemption with revoc
         await rejected;assert.equal(signed, 0);
       } finally { await revoke.query('ROLLBACK').catch(() => {});revoke.release(); }
     });
+    await t.test('root replacement rejects an in-flight original SID but a new one can sign in',async()=>{
+      await reset();
+      const stale=await input();
+      await database.query("INSERT INTO rp_retired_sessions(sid,client_id) VALUES($1,'fixture-rp')",[sid]);
+      await assert.rejects(redeemAuthorizationCode(stale,deps),(e:unknown)=>e instanceof CodeRedemptionError&&e.code==='invalid_client');
+      assert.equal(signed,0);
+      const fresh=randomUUID();
+      await database.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at) VALUES($1,$2,digest($3::text,'sha256'),now()+interval '1 hour')",[fresh,sub,randomUUID()]);
+      const renewed=await store.createCode({...codeData,sid:fresh});
+      await redeemAuthorizationCode({...stale,code:renewed},deps);
+      assert.ok(signed>0);
+      await database.query("DELETE FROM sessions WHERE sid=$1",[fresh]);
+    });
     await t.test('identity disable before redemption rejects even a previously issued code', async () => {
       await reset();await database.query("UPDATE identities SET status='disabled' WHERE sub=$1", [sub]);
       await assert.rejects(redeemAuthorizationCode(await input(), deps), (error: unknown) => error instanceof CodeRedemptionError && error.status === 403);

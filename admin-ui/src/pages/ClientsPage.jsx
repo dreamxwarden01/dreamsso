@@ -93,6 +93,8 @@ export default function ClientsPage() {
                 {c.is_system && <span className="pill pill-mut">System</span>}
                 {c.disabled_at ? (
                   <span className="pill pill-warn">Disabled</span>
+                ) : c.peer?.rolloutState === 'paused' ? (
+                  <span className="pill pill-warn">Check signing keys</span>
                 ) : awaitingContact(c.peer) ? (
                   <span className="pill pill-warn">Awaiting first contact</span>
                 ) : (

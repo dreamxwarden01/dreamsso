@@ -373,3 +373,53 @@ textarea.input { min-height: 110px; resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
   .rp-root-review, ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
 }
+
+/* Identity and business keys remain separate across narrow and wide views. */
+.signer-heading, .signer-root > .rp-root-line, .key-change > .rp-root-line { flex-wrap: wrap; }
+.signer-heading .btn, .signer-actions .btn { flex-shrink: 0; }
+.signer-heading h1 { scroll-margin-block-start: 76px; }
+.signer-root, .signer-app, .signer-key, .signer-progress code, .root-change-flow { overflow-wrap: anywhere; }
+.signer-root .rp-root-fingerprint:last-child { margin-bottom: 0; }
+.signer-root > .k { margin-top: 4px; }
+.signer-root .rp-root-fingerprint { padding-top: 10px; border-top: 1px solid var(--bd); }
+.signer-root .rp-root-fingerprint .k { margin-bottom: 3px; }
+.signer-key .row-title { font-size: 13px; user-select: all; }
+.signer-actions { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+.signer-progress { margin-block-start: 20px; }
+.signer-progress .hint code, .signer-selection { color: var(--tx); user-select: all; }
+.signer-progress .note-warn { margin: 10px 0 0; }
+.signer-apps { padding: 0; margin: 12px 0 0; list-style: none; }
+.signer-app { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 12px 0; border-top: 1px solid var(--bd); }
+.signer-app:last-child { padding-bottom: 0; }
+.signer-app > div { min-width: 0; }
+.signer-app .mono { font-size: 13px; }
+.signer-app .pill { flex: 0 0 auto; }
+.signer-progress .addlink { margin-top: 12px; }
+.key-change > .rp-root-line > div { flex: 1 1 300px; }
+.key-change h2 { margin: 0; }
+.key-change .form-actions, .root-change-flow .radio-line { flex-wrap: wrap; }
+.root-change-flow .radio-line label { display: inline-flex; align-items: center; gap: 6px; }
+.root-change-flow .radio-line input { accent-color: var(--blue); margin: 0; }
+.root-change-flow .rp-root { margin-top: 16px; }
+.root-change-flow h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.root-change-flow h3 .k { margin-inline-start: 5px; font-weight: 400; }
+.root-change-flow .rp-root-source { margin: 12px 0 0; }
+.root-change-flow .rp-root-review { background: color-mix(in srgb, var(--bg) 55%, var(--card)); }
+.root-change-flow .rp-root-fingerprint { margin-block: 10px; }
+.key-change-step { border-top: 1px solid var(--bd); padding-top: 14px; }
+.key-change-step .field, .app-icon-dialog .signer-selection { margin-top: 14px; }
+.key-change-step textarea { min-height: 78px; }
+.key-change-step .field > span, .app-icon-dialog .field > span { color: var(--tx); }
+.key-notice { background: var(--ok-bg); color: var(--ok-tx); padding: 9px 12px; border-radius: 8px; font-size: 13px; margin: 12px 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .key-notice, .key-change-step, .signer-progress { animation: rp-pin-reveal .18s ease-out; }
+}
+@media (max-width: 720px) {
+  .signer-key { flex-wrap: wrap; gap: 8px; }
+  .signer-key .lhs { align-items: flex-start; }
+  .signer-actions { width: 100%; justify-content: space-between; padding-left: 49px; flex-wrap: wrap; }
+  .signer-root, .signer-progress, .key-change, .signer-key { padding: 15px; }
+  .key-change .rp-root-source .rp-input-wrap { width: 100%; flex: auto; }
+  .root-change-flow .radio-line { row-gap: 12px; }
+  .app-icon-dialog .input.mono { font-size: 16px; }
+}

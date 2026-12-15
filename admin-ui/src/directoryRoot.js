@@ -18,7 +18,14 @@ export function hasPrivateMaterial(text) {
   return false;
 }
 
-export function parsePublicRoot(text, id) {
+// A replacement from a reprovisioned app may have a fresh wire epoch. The
+// server tracks the history of approved roots separately from this value.
+function acceptedEpoch(epoch, previousEpoch) {
+  return epoch === '1' || (typeof previousEpoch === 'string' && /^[1-9]\d{0,18}$/.test(previousEpoch)
+    && epoch === String(BigInt(previousEpoch) + 1n));
+}
+
+export function parsePublicRoot(text, id, previousEpoch) {
   if (typeof text !== 'string' || new TextEncoder().encode(text).length > 16 * 1024)
     throw new Error('Use a directory root under 16 KiB.');
   if (hasPrivateMaterial(text)) throw new Error(PRIVATE_MATERIAL);
@@ -32,7 +39,7 @@ export function parsePublicRoot(text, id) {
       throw new Error('Provide exactly one directory root in the JWKS.');
     if (Object.hasOwn(document,'issuer') || Object.hasOwn(document,'anchor_epoch')) {
       if (document.issuer !== id) throw new Error('The key belongs to a different client ID.');
-      if (document.anchor_epoch !== '1') throw new Error('Check the initial directory root generation.');
+      if (!acceptedEpoch(document.anchor_epoch, previousEpoch)) throw new Error('Check the directory root epoch.');
     }
     key = document.keys[0];
   }
@@ -45,8 +52,8 @@ export function parsePublicRoot(text, id) {
   return document;
 }
 
-export function rootSource(mode, text, clientId, hostname) {
-  if (mode === 'paste') return {mode, jwks: parsePublicRoot(text, clientId)};
+export function rootSource(mode, text, clientId, hostname, previousEpoch) {
+  if (mode === 'paste') return {mode, jwks: parsePublicRoot(text, clientId, previousEpoch)};
   if (mode !== 'uri' || typeof text !== 'string') throw new Error('Choose a public key source.');
   const origin = 'https://' + hostname;
   const trimmed = text.trim();
@@ -64,22 +71,22 @@ async function sha256(text) {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
 }
 
-export async function pastedRoot(text, clientId, hostname) {
-  const directory = rootSource('paste', text, clientId, hostname);
+export async function pastedRoot(text, clientId, hostname, previousEpoch) {
+  const directory = rootSource('paste', text, clientId, hostname, previousEpoch);
   const key = directory.jwks.keys?.[0] ?? directory.jwks;
   const {alg, kty, pub} = key;
   const digest = await sha256(JSON.stringify({alg, kty, pub}));
   const kid = btoa(String.fromCharCode(...digest)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
   if (key.kid && key.kid !== kid) throw new Error('The key ID does not match the public key.');
-  const anchor = {algorithm:alg, anchorEpoch:'1', issuer:clientId, jwkThumbprint:kid, role:'directory'};
+  const anchor = {algorithm:alg, anchorEpoch:directory.jwks.anchor_epoch ?? '1', issuer:clientId, jwkThumbprint:kid, role:'directory'};
   const bytes = await sha256('owned-pq-directory-bootstrap/v1\0' + JSON.stringify(anchor));
   const fingerprint = Array.from(bytes, byte => byte.toString(16).padStart(2,'0')).join('');
   return { clientId, hostname, directory, fingerprint };
 }
 
-export function validReview(review, input) {
+export function validReview(review, input, previousEpoch) {
   return !!review && review.issuer === input.client_id && review.origin === 'https://' + input.hostname &&
-    review.anchorEpoch === '1' &&
+    acceptedEpoch(review.anchorEpoch, previousEpoch) &&
     typeof review.ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(review.ticket) &&
     typeof review.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(review.fingerprint);
 }

@@ -84,6 +84,7 @@ async function fixture() {
     // explicit and fail on use so delivery/icon guard tests cannot invoke them.
     '../applicationTrust.js': { applicationTrust: unused }, '../signaturePolicy.js': { signSelected: unused },
     '../directoryEnrollment.js': {},
+    '../rootReplacement.js': {},
     '../clientTrust.js': {directoryAdmission:unused, directorySummary:unused},
     '../pqcBootstrap.js': { currentPqRuntime: unused },
     '../pqc/preparedRotation.js': { operationId: unused }, '../pqc/keyControlRelay.js': { relayKeyControl: unused },

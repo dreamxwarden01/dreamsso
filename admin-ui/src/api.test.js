@@ -317,3 +317,55 @@ test('a pinned registration, refresh and enable can outlive the ordinary registr
   t.mock.timers.tick(1);await Promise.all(checks);
   assert.ok(requests.every(signal=>signal.aborted));
 });
+
+test('replacing a root sends only the reviewed source, previous fingerprint and exact confirmation',async t=>{
+  const {reviewReplacement,replaceClientRoot}=await import('./api.js');
+  const peer={issuer:'client',origin:'https://client.local',managed:false,state:'suspended',
+    ready:false,fingerprint:'a'.repeat(64),anchorEpoch:'1'};
+  const uri=peer.origin+'/key', fingerprint='b'.repeat(64);
+  const preview={issuer:peer.issuer,origin:peer.origin,anchorEpoch:'2',ticket:'x'.repeat(43),fingerprint};
+  const calls=[];let reply={peer:{...peer,anchorEpoch:'2',fingerprint}};
+  fixture(t,async (url,options)=>{
+    if(url.endsWith('/me'))return json({csrf:'synchronized',sub:'fixture'});
+    assert.equal(options.headers['x-csrf-token'],'synchronized');
+    calls.push([url,JSON.parse(options.body)]);
+    return json(url.endsWith('/review')?preview:reply);
+  });
+  await getMe();
+  const reviewed=await reviewReplacement(peer,uri);
+  const body={mode:'recovery',expectedFingerprint:peer.fingerprint,confirmFingerprint:fingerprint,
+    confirmClientId:peer.issuer,directory:{mode:'uri',jwks_uri:uri,ticket:reviewed.ticket}};
+  assert.equal((await replaceClientRoot(peer,body)).fingerprint,fingerprint);
+  assert.deepEqual(calls,[['/admin/api/clients/client/directory/review',{jwks_uri:uri,expectedFingerprint:peer.fingerprint}],
+    ['/admin/api/clients/client/directory/replace',body]]);
+  for (const patch of [{state:'removed'},{fingerprint:peer.fingerprint},{issuer:'unrelated'},{origin:'https://changed.local'},{ready:true}]){
+    reply={peer:{...peer,fingerprint,...patch}};
+    await assert.rejects(replaceClientRoot(peer,body),{code:'invalid_response',uncertain:true});
+  }
+});
+
+test('emergency revocation requires a matching operation and a retired key to have disappeared from verification',async t=>{
+  const {revokeSigningKey}=await import('./api.js');
+  const id='approved',kid='x'.repeat(43),replacement='y'.repeat(43);
+  const good={profile:'pq',directoryRoot:{issuer:'https://sso.invalid',fingerprint:'a'.repeat(64),
+    epoch:'1',algorithm:'ML-DSA-87',jwks_uri:'https://sso.invalid/pq-directory/v2/jwks'},
+    keys:[{kid:replacement,status:'active'}],rollout:{operationId:id,emergencyKid:kid,kid:replacement,
+      startedAtWallMs:1000,deadlineWallMs:2000,complete:false,peers:[]}};
+  let response=good,calls=0;
+  fixture(t,async(url,options)=>{
+    if(url.endsWith('/me'))return json({csrf:'synchronized',sub:'fixture'});
+    assert.equal(url,'/admin/api/keys/revoke');calls++;
+    assert.equal(options.method,'POST');
+    assert.equal(options.headers['x-csrf-token'],'synchronized');
+    assert.deepEqual(JSON.parse(options.body),{operation_id:id,kid,confirm:kid});
+    return json(response,202);
+  });
+  await getMe();
+  await revokeSigningKey(id,kid,kid);
+  for (const patch of [{rollout:null},{rollout:{...good.rollout,operationId:'other'}},
+    {rollout:{...good.rollout,emergencyKid:replacement}},{keys:[{kid,status:'retiring'}]}]){
+    response={...good,...patch};
+    await assert.rejects(revokeSigningKey(id,kid,kid),{code:'invalid_response',uncertain:true});
+  }
+  assert.equal(calls,5);
+});

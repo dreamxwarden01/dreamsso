@@ -22,6 +22,36 @@ import { SIGNATURE_PURPOSES, type BootstrapChallenge, type ClockGuard, type Dire
   type SignaturePurpose, type TrustFloor, type TrustFloorStore, type VerifiedDirectory } from './types.js';
 
 export const RETIRING_KEY_RETENTION_MS = 24 * 60 * 60 * 1000;
+export const ROLLOUT_GRACE_MS = 24 * 60 * 60 * 1000;
+const ROLLOUT_RECEIPT_LIMIT = 64;
+const rolloutReceipt = (operationId: string): string => canonicalDigest({ domain:'dreamsso/rollout-operation/v1', operationId });
+/** The active public key and the per-RP signing decision are separate.
+ * A completed rollout still identifies the key a returning peer must prove. */
+export interface Rollout {
+  operationId: string;
+  /** Bounded local history, oldest first. No wire or public status field. */
+  recentOperationDigests?: string[];
+  kid: string;
+  previousKids: string[];
+  purposes: SignaturePurpose[];
+  startedAtWallMs: number;
+  deadlineWallMs: number;
+  bootId: string;
+  startedAtMonotonicMs: number;
+  emergencyKid: string | null;
+  complete: boolean;
+}
+export function rolloutReplayed(rollout: Rollout, id: string): boolean {
+  return rollout.recentOperationDigests?.includes(rolloutReceipt(id)) ?? false;
+}
+export function rolloutExpired(rollout: Rollout, clock: ClockGuard): boolean {
+  const now = validateClockReading(clock.read());
+  requirePqc(now.wallTimeTrusted && now.wallTimeMs >= rollout.startedAtWallMs, 'time_uncertain');
+  const sameBoot = now.bootId === rollout.bootId;
+  requirePqc(!sameBoot || now.monotonicMs >= rollout.startedAtMonotonicMs, 'time_uncertain');
+  return now.wallTimeMs >= rollout.deadlineWallMs ||
+    (sameBoot && now.monotonicMs - rollout.startedAtMonotonicMs >= ROLLOUT_GRACE_MS);
+}
 export interface RetirementRecord { retiredAtWallMs: number; retainUntilWallMs: number; bootId: string; retiredAtMonotonicMs: number }
 export const BUSINESS_PURPOSES = SIGNATURE_PURPOSES.filter(purpose => purpose !== 'key-readiness');
 export type IssuancePointer = string | null | { blocked: string };
@@ -62,6 +92,7 @@ export interface PublisherState extends Record<string, unknown> {
   retirements: Record<string, RetirementRecord>;
   rotation: RotationRecord | null;
   lastRotation: RotationRecord | null;
+  rollout?: Rollout;
   lastMutation: MutationReceipt | null;
 }
 export interface PublisherFloor {
@@ -269,8 +300,42 @@ function retirement(value: unknown): RetirementRecord {
   return { retiredAtWallMs: Number(value.retiredAtWallMs), retainUntilWallMs: Number(value.retainUntilWallMs),
     bootId: value.bootId, retiredAtMonotonicMs: Number(value.retiredAtMonotonicMs) };
 }
+function validateRollout(value: unknown, snapshot: DirectorySnapshot): Rollout {
+  const error = 'publisher_rollout_invalid';
+  const history = record(value) && Object.hasOwn(value,'recentOperationDigests');
+  members(value, ['operationId', 'kid', 'previousKids', 'purposes', 'startedAtWallMs', 'deadlineWallMs',
+    'bootId', 'startedAtMonotonicMs', 'emergencyKid', 'complete', ...(history ? ['recentOperationDigests'] : [])], error);
+  const allowed = purposes(value.purposes), selected = kid(value.kid);
+  requirePqc(uuid(value.operationId) && typeof value.complete === 'boolean' && Array.isArray(value.previousKids)
+    && value.previousKids.length < MAX_DIRECTORY_KEYS && typeof value.bootId === 'string'
+    && /^[A-Za-z0-9_.:-]{1,128}$/.test(value.bootId), error);
+  const previousKids = value.previousKids.map(kid), emergencyKid = value.emergencyKid === null ? null : kid(value.emergencyKid);
+  let recentOperationDigests: string[] | undefined;
+  if (history) {
+    requirePqc(Array.isArray(value.recentOperationDigests) &&
+      value.recentOperationDigests.length <= ROLLOUT_RECEIPT_LIMIT, error);
+    recentOperationDigests = value.recentOperationDigests.map(digest);
+    requirePqc(new Set(recentOperationDigests).size === recentOperationDigests.length &&
+      !recentOperationDigests.includes(rolloutReceipt(value.operationId)), error);
+  }
+  requirePqc(new Set(previousKids).size === previousKids.length && !previousKids.includes(selected)
+    && (!emergencyKid || snapshot.revokedKids.includes(emergencyKid))
+    && snapshot.keys.some(k => k.publicKey.kid === selected && k.state === 'active'
+      && same(k.purposes, [...allowed, 'key-readiness'].sort()))
+    && Object.values(snapshot.peers).every(p => p.policy === 'pq_only')
+    && same(snapshot.keys.filter(k => k.state === 'active' && k.publicKey.kid !== selected).map(k => k.publicKey.kid),
+      value.complete ? [] : previousKids), error);
+  requirePqc([value.startedAtWallMs, value.startedAtMonotonicMs, value.deadlineWallMs]
+    .every(ms => Number.isSafeInteger(ms) && Number(ms) >= 0)
+    && value.deadlineWallMs === Number(value.startedAtWallMs) + ROLLOUT_GRACE_MS, error);
+  return { operationId: value.operationId, kid: selected, previousKids, purposes: allowed,
+    ...(recentOperationDigests ? { recentOperationDigests } : {}),
+    startedAtWallMs: Number(value.startedAtWallMs), deadlineWallMs: Number(value.deadlineWallMs),
+    bootId: value.bootId, startedAtMonotonicMs: Number(value.startedAtMonotonicMs), emergencyKid, complete: value.complete };
+}
 function validatePublisherState(value: unknown): PublisherState {
-  members(value, ['version', 'snapshot', 'issuance', 'retirements', 'rotation', 'lastRotation', 'lastMutation', ...(record(value) && Object.hasOwn(value,'membership') ? ['membership'] : [])], 'publisher_state_shape');
+  const optional = ['membership','rollout'].filter(key => record(value) && Object.hasOwn(value,key));
+  members(value, ['version', 'snapshot', 'issuance', 'retirements', 'rotation', 'lastRotation', 'lastMutation', ...optional], 'publisher_state_shape');
   requirePqc(value.version === 1, 'publisher_state_version');
   const snapshot = validateDirectorySnapshot(value.snapshot);
   requirePqc(record(value.issuance) && same(Object.keys(value.issuance).sort(), Object.keys(snapshot.peers).sort()), 'publisher_issuance_peers');
@@ -304,11 +369,16 @@ function validatePublisherState(value: unknown): PublisherState {
   let lastMutation: MutationReceipt | null = null;
   if (value.lastMutation !== null) {
     members(value.lastMutation, ['id', 'kind', 'requestDigest', 'sourceGeneration', 'sourceDigest'], 'publisher_mutation_shape');
-    requirePqc(uuid(value.lastMutation.id) && ['stage', 'ack', 'activate', 'switch', 'retire', 'prune', 'revoke', 'policy', 'membership'].includes(String(value.lastMutation.kind)), 'publisher_operation_invalid');
+    requirePqc(uuid(value.lastMutation.id) && ['stage', 'ack', 'activate', 'switch', 'retire', 'prune', 'revoke', 'policy', 'membership',
+      'rollout', 'accept-rollout', 'finish-rollout', 'clear-issuance'].includes(String(value.lastMutation.kind)), 'publisher_operation_invalid');
     lastMutation = { id: value.lastMutation.id, kind: value.lastMutation.kind as string,
       requestDigest: digest(value.lastMutation.requestDigest), sourceGeneration: counter(value.lastMutation.sourceGeneration, true), sourceDigest: digest(value.lastMutation.sourceDigest) };
   }
   const result: PublisherState = { version: 1, snapshot, issuance, retirements, rotation: current, lastRotation: last, lastMutation };
+  if (Object.hasOwn(value, 'rollout')) {
+    requirePqc(!current, 'publisher_rotation_busy');
+    result.rollout = validateRollout(value.rollout, snapshot);
+  }
   if (Object.hasOwn(value, 'membership')) {
     const meta = value.membership;
     members(meta, ['pinsDigest', 'suspended', 'removed'], 'publisher_membership_shape');
@@ -432,9 +502,11 @@ export class LocalPublisher {
   }
   /** Startup admission only: no CAS/provision, clock confirmation or peer work.
    * Durable reads may fsync existing bytes, but never advance a content floor. */
-  async inspectLocal(): Promise<{ membership?: PeerMembership; issuance: Issuance; generation: string; digest: string; snapshot: DirectorySnapshot; reconciliation: 'serve' | 'advance_floor' }> {
+  async inspectLocal(): Promise<{ membership?: PeerMembership; rollout?: Rollout; issuance: Issuance; generation: string; digest: string; snapshot: DirectorySnapshot; reconciliation: 'serve' | 'advance_floor' }> {
     const loaded = await this.#load();
-    try { return { ...(loaded.state.membership ? {membership:clone(loaded.state.membership)} : {}), issuance: clone(loaded.state.issuance), generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
+    try { return { ...(loaded.state.membership ? {membership:clone(loaded.state.membership)} : {}),
+      ...(loaded.state.rollout ? { rollout:clone(loaded.state.rollout) } : {}),
+      issuance: clone(loaded.state.issuance), generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
       reconciliation: publisherReconciliation(loaded.state.snapshot, this.#floor().value) }; }
     finally { clearPrivateStore(loaded.store); }
   }
@@ -477,8 +549,8 @@ export class LocalPublisher {
       await this.#reconcile(loaded);
       const keyId=(state:PublisherState)=>{
         const selected=resolve();
-        return purpose==='key-readiness' ? state.rotation?.kid ??
-          state.snapshot.keys.find(entry=>entry.state==='active'&&entry.purposes.includes('key-readiness'))?.publicKey.kid : selected;
+        if (purpose==='key-readiness') return this.#readinessKid(state);
+        return this.#eligible(state, selected);
       };
       const kid=keyId(loaded.state);
       requirePqc(kid,'publisher_issuance_blocked');
@@ -507,15 +579,28 @@ export class LocalPublisher {
     const input = validateChallenge(challenge), loaded = await this.#load();
     try { return await this.#directory(loaded, input, await this.#reconcile(loaded)); } finally { clearPrivateStore(loaded.store); }
   }
+  #readinessKid(state: PublisherState): string | null {
+    return state.rotation?.kid ?? state.rollout?.kid ??
+      state.snapshot.keys.find(entry => entry.state === 'active' && entry.purposes.includes('key-readiness'))?.publicKey.kid ?? null;
+  }
+  #eligible(state: PublisherState, selected: string | null): string | null {
+    // The scheduler can be offline. Enforce the cutoff during key selection
+    // and again immediately before accepting any outstanding selection.
+    if (selected && state.rollout && selected !== state.rollout.kid) {
+      requirePqc(state.rollout.previousKids.includes(selected) && !state.rollout.complete &&
+        !rolloutExpired(state.rollout, this.#options.clock), 'publisher_issuance_blocked');
+    }
+    return selected;
+  }
   #selected(state: PublisherState, peer: string, purpose: SignaturePurpose): string | null {
     requirePqc(Object.hasOwn(state.snapshot.peers, principal(peer)) && SIGNATURE_PURPOSES.includes(purpose), 'publisher_signature_context');
     requirePqc(memberState(state.membership, peer) === 'active', 'publisher_peer_inactive');
     if (purpose !== 'key-readiness') {
       const selected = state.issuance[peer]![purpose]!;
       requirePqc(!record(selected), 'publisher_issuance_blocked');
-      return selected as string | null;
+      return this.#eligible(state, selected as string | null);
     }
-    return state.rotation?.kid ?? state.snapshot.keys.find(entry => entry.state === 'active' && entry.purposes.includes('key-readiness'))?.publicKey.kid ?? null;
+    return this.#readinessKid(state);
   }
   async #permission(loaded: Loaded, floor: TrustFloor, peer: string, purpose: SignaturePurpose, selected: string | null) {
     const channel = this.#options.channelForPurpose(purpose);
@@ -544,7 +629,7 @@ export class LocalPublisher {
   }
 
   /** Operator metadata only. Raw readiness tokens and private slots never leave. */
-  async inspect(): Promise<{ generation: string; digest: string; snapshot: DirectorySnapshot;
+  async inspect(): Promise<{ generation: string; digest: string; snapshot: DirectorySnapshot; rollout?: Rollout;
     issuance: Issuance; retirements: Record<string, RetirementRecord>; rotation: { id: string; kid: string; status: string; peers: string[];
       staged: RevisionBinding; active: RevisionBinding | null; acknowledgements: Record<string, { staged: boolean; active: boolean }> } | null;
     lastMutation: MutationReceipt | null }> {
@@ -553,6 +638,7 @@ export class LocalPublisher {
       await this.#reconcile(loaded);
       const current = loaded.state.rotation ?? loaded.state.lastRotation;
       return { generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
+        ...(loaded.state.rollout ? { rollout:clone(loaded.state.rollout) } : {}),
         issuance: clone(loaded.state.issuance), retirements: clone(loaded.state.retirements), lastMutation: clone(loaded.state.lastMutation),
         rotation: current ? { id: current.id, kid: current.kid, status: current.status, peers: [...current.peers],
           staged: { ...current.staged }, active: current.active ? { ...current.active } : null,
@@ -676,7 +762,8 @@ export class LocalPublisher {
     check();
     return this.#mutate('membership', input, { peer, change, previousPinsDigest, pinsDigest }, async loaded => {
       const state = loaded.state;
-      requirePqc(!state.rotation && peer !== state.snapshot.issuer, 'publisher_rotation_busy');
+      requirePqc(!state.rotation && (!state.rollout || state.rollout.complete) &&
+        peer !== state.snapshot.issuer, 'publisher_rotation_busy');
       const metadata = state.membership ?? {pinsDigest:previousPinsDigest, suspended:[], removed:[]};
       requirePqc(metadata.pinsDigest === previousPinsDigest, 'publisher_membership_conflict');
       const prior = memberState(metadata, peer);
@@ -709,7 +796,7 @@ export class LocalPublisher {
       requirePqc(peers.length > 0 && peers.length <= 8 && new Set(peers).size === peers.length, 'publisher_rotation_peers');
       return await this.#mutate('stage', input, { key: slot.publicJwk, purposes: allowed, peers }, loaded => {
         const state = loaded.state;
-        requirePqc(state.rotation === null && state.snapshot.keys.length < MAX_DIRECTORY_KEYS, 'publisher_rotation_busy');
+        requirePqc(state.rotation === null && !state.rollout && state.snapshot.keys.length < MAX_DIRECTORY_KEYS, 'publisher_rotation_busy');
         requirePqc(!state.snapshot.keys.some(key => key.publicKey.kid === slot.publicJwk.kid)
           && !state.snapshot.revokedKids.includes(slot.publicJwk.kid), 'publisher_key_reused');
         requirePqc(peers.every(peer => Object.hasOwn(state.snapshot.peers, peer) && memberState(state.membership, peer) === 'active'), 'publisher_peer_missing');
@@ -805,6 +892,16 @@ export class LocalPublisher {
       return () => this.#freshSwitchProof(history);
     });
   }
+  #retireSlot(loaded: Loaded, selected: string, time: ReturnType<ClockGuard['read']>) {
+    const { state } = loaded;
+    const entry = state.snapshot.keys.find(k => k.publicKey.kid === selected);
+    requirePqc(entry?.state === 'active', 'publisher_retirement_invalid');
+    state.retirements[selected] = retirement({ retiredAtWallMs: time.wallTimeMs,
+      retainUntilWallMs: time.wallTimeMs + RETIRING_KEY_RETENTION_MS, bootId: time.bootId,
+      retiredAtMonotonicMs: time.monotonicMs });
+    entry.state = 'retiring';
+    this.#dropSlot(loaded.store, selected);
+  }
   async retire(input: MutationInput & { kid: string }): Promise<MutationResult> {
     input = { ...input };
     const selected = kid(input.kid);
@@ -813,10 +910,9 @@ export class LocalPublisher {
       requirePqc(entry && entry.state === 'active' && state.rotation?.kid !== selected, 'publisher_retirement_invalid');
       requirePqc(!Object.values(state.issuance).some(row => Object.values(row).includes(selected)), 'publisher_key_still_issuing');
       const time = this.#retirementClock();
-      const history = retirement({ retiredAtWallMs: time.wallTimeMs, retainUntilWallMs: time.wallTimeMs + RETIRING_KEY_RETENTION_MS,
-        bootId: time.bootId, retiredAtMonotonicMs: time.monotonicMs });
-      state.retirements[selected] = history;
-      entry.state = 'retiring'; this.#dropSlot(loaded.store, selected); this.#publish(state);
+      this.#retireSlot(loaded, selected, time);
+      const history = state.retirements[selected]!;
+      this.#publish(state);
       return () => {
         const latest = this.#retirementClock();
         requirePqc(latest.bootId === history.bootId && latest.monotonicMs >= history.retiredAtMonotonicMs
@@ -829,11 +925,12 @@ export class LocalPublisher {
     requirePqc(value.wallTimeTrusted && value.wallTimeMs >= 0, 'time_uncertain');
     return value;
   }
+  #elapsed(history: RetirementRecord, time: ReturnType<ClockGuard['read']>) {
+    return time.wallTimeMs >= history.retainUntilWallMs
+      && (time.bootId !== history.bootId || time.monotonicMs - history.retiredAtMonotonicMs >= RETIRING_KEY_RETENTION_MS);
+  }
   #retentionElapsed(history: RetirementRecord): void {
-    const time = this.#retirementClock();
-    requirePqc(time.wallTimeMs >= history.retainUntilWallMs
-      && (time.bootId !== history.bootId || time.monotonicMs - history.retiredAtMonotonicMs >= RETIRING_KEY_RETENTION_MS),
-    'publisher_retention_pending');
+    requirePqc(this.#elapsed(history, this.#retirementClock()), 'publisher_retention_pending');
   }
   /** Routine retention expiry is not revocation: it removes only an old public
    * verification key, never creates a compromise tombstone or edits a deadline. */
@@ -850,6 +947,20 @@ export class LocalPublisher {
       return () => this.#retentionElapsed(history);
     });
   }
+  #revokeSlot(loaded: Loaded, selected: string) {
+    const { state } = loaded;
+    requirePqc(state.snapshot.revokedKids.length < MAX_REVOKED_KIDS, 'publisher_revocation_capacity');
+    state.snapshot.keys = state.snapshot.keys.filter(key => key.publicKey.kid !== selected);
+    state.snapshot.revokedKids.push(selected);
+    delete state.retirements[selected];
+    for (const row of Object.values(state.issuance)) {
+      for (const purpose of BUSINESS_PURPOSES) if (row[purpose] === selected) row[purpose] = { blocked: selected };
+    }
+    if (state.rotation?.kid === selected) {
+      state.rotation.status = 'aborted'; state.lastRotation = state.rotation; state.rotation = null;
+    }
+    this.#dropSlot(loaded.store, selected);
+  }
   async revoke(input: MutationInput & { kid: string }): Promise<MutationResult> {
     input = { ...input };
     const selected = kid(input.kid);
@@ -857,17 +968,10 @@ export class LocalPublisher {
     return this.#mutate('revoke', input, { kid: selected }, loaded => {
       const state = loaded.state;
       if (state.snapshot.revokedKids.includes(selected)) return;
-      requirePqc(state.snapshot.revokedKids.length < MAX_REVOKED_KIDS, 'publisher_revocation_capacity');
       // A pruned key can still have live sessions. Its canonical public kid is
       // sufficient for an explicit operator tombstone; no private key is needed.
-      state.snapshot.keys = state.snapshot.keys.filter(key => key.publicKey.kid !== selected);
-      state.snapshot.revokedKids.push(selected);
-      delete state.retirements[selected];
-      for (const row of Object.values(state.issuance)) for (const purpose of BUSINESS_PURPOSES) if (row[purpose] === selected) row[purpose] = { blocked: selected };
-      if (state.rotation?.kid === selected) {
-        state.rotation.status = 'aborted'; state.lastRotation = state.rotation; state.rotation = null;
-      }
-      this.#dropSlot(loaded.store, selected); this.#publish(state, true);
+      this.#revokeSlot(loaded, selected);
+      this.#publish(state, true);
     });
   }
   async raisePolicy(input: MutationInput & { peer: string; policy: 'pq_only'; inUsePurposes: readonly SignaturePurpose[] }): Promise<MutationResult> {
@@ -895,6 +999,157 @@ export class LocalPublisher {
     store.slots = store.slots.filter(slot => {
       if (slot.role !== 'operational' || slot.publicJwk.kid !== selected) return true;
       slot.privateDer.fill(0); return false;
+    });
+  }
+
+  /** Strict deployments publish a new verification key in one local commit.
+   * The old signing pointers remain unchanged until each peer proves readiness.
+   * No remote operation occurs while the private store is being replaced. */
+  async beginRollout(input: MutationInput & { slot: PrivateSlot; purposes: readonly SignaturePurpose[];
+    emergencyKid?: string | null; guard?: () => void }): Promise<MutationResult> {
+    input = { ...input };
+    const allowed = purposes(input.purposes);
+    const emergencyKid = input.emergencyKid == null ? null : kid(input.emergencyKid);
+    const slot = await validatePrivateSlot(input.slot);
+    try {
+      requirePqc(slot.role === 'operational', 'publisher_operational_slot_required');
+      return await this.#mutate('rollout', input, { key: slot.publicJwk, purposes: allowed, emergencyKid }, loaded => {
+        const { state, store } = loaded, { snapshot, rollout } = state;
+        const prior = rollout && !rollout.complete ? rollout : null;
+        const clock = this.#retirementClock();
+        input.guard?.();
+        requirePqc(!state.rotation && (!prior || emergencyKid !== null), 'publisher_rotation_busy');
+        requirePqc(rollout?.operationId !== input.operationId && state.lastRotation?.id !== input.operationId,
+          'publisher_operation_conflict');
+        requirePqc(!rollout || !rolloutReplayed(rollout, input.operationId), 'rotation_operation_completed');
+        const recent = [...rollout?.recentOperationDigests ?? []];
+        const superseded = rollout?.operationId ?? state.lastRotation?.id;
+        if (superseded) recent.push(rolloutReceipt(superseded));
+        requirePqc(Object.entries(snapshot.peers).every(([peer, entry]) =>
+          entry.policy === 'pq_only' && same(allowed, purposes(this.#options.inUsePurposes(peer)))) &&
+          snapshot.keys.some(entry => entry.state === 'active'), 'publisher_rollout_requires_strict_policy');
+        requirePqc(!snapshot.keys.some(entry => entry.publicKey.kid === slot.publicJwk.kid)
+          && !snapshot.revokedKids.includes(slot.publicJwk.kid), 'publisher_key_reused');
+        let selected = slot.publicJwk.kid;
+        if (emergencyKid !== null) {
+          // Free the compromised slot before testing capacity. A healthy
+          // in-flight destination remains usable without starting a second key.
+          const affected = snapshot.keys.find(entry => entry.publicKey.kid === emergencyKid);
+          requirePqc(affected, 'publisher_rollout_key_unknown');
+          if (prior && prior.kid !== emergencyKid) selected = prior.kid;
+          else if (affected.state === 'retiring') {
+            const active = snapshot.keys.filter(entry => entry.state === 'active');
+            requirePqc(active.length === 1, 'publisher_rollout_key_ambiguous');
+            selected = active[0]!.publicKey.kid;
+          }
+          this.#revokeSlot(loaded, emergencyKid);
+        }
+        let pruned: RetirementRecord | undefined;
+        if (selected === slot.publicJwk.kid) {
+          if (snapshot.keys.length >= MAX_DIRECTORY_KEYS) {
+            const expired = Object.entries(state.retirements)
+              .filter(([,r]) => this.#elapsed(r, clock))
+              .sort(([,a],[,b]) => a.retainUntilWallMs - b.retainUntilWallMs)[0];
+            requirePqc(expired, 'publisher_rollout_capacity_wait');
+            const [oldKid, record] = expired;
+            pruned = record;
+            snapshot.keys = snapshot.keys.filter(k => k.publicKey.kid !== oldKid);
+            delete state.retirements[oldKid];
+          }
+          snapshot.keys.push({ publicKey: slot.publicJwk, state: 'active',
+            purposes: [...allowed, 'key-readiness'].sort() as SignaturePurpose[] });
+          store.slots.push({ ...slot, privateDer: Buffer.from(slot.privateDer) });
+        }
+        // An emergency during an ongoing rollout must never renew an older
+        // key's lifetime, even across a reboot or several replacements.
+        const startedAtWallMs = prior?.startedAtWallMs ?? clock.wallTimeMs;
+        state.rollout = {
+          operationId: input.operationId, kid: selected, purposes: allowed, emergencyKid,
+          recentOperationDigests: recent.slice(-ROLLOUT_RECEIPT_LIMIT),
+          startedAtWallMs, deadlineWallMs: startedAtWallMs + ROLLOUT_GRACE_MS,
+          startedAtMonotonicMs: prior?.startedAtMonotonicMs ?? clock.monotonicMs,
+          bootId: prior?.bootId ?? clock.bootId, complete: false,
+          previousKids: snapshot.keys.filter(k => k.state === 'active' && k.publicKey.kid !== selected)
+            .map(k => k.publicKey.kid).sort(),
+        };
+        state.lastRotation = null;
+        this.#publish(state);
+        return () => {
+          const now = this.#retirementClock();
+          requirePqc(now.bootId === clock.bootId && now.monotonicMs >= clock.monotonicMs &&
+            now.wallTimeMs >= clock.wallTimeMs, 'publisher_rollout_clock_changed');
+          if (pruned) this.#retentionElapsed(pruned);
+          input.guard?.();
+        };
+      });
+    } finally { slot.privateDer.fill(0); }
+  }
+
+  /** A known static peer, including one that missed the entire overlap,
+   * may move to the current key only with a new proof for this publication. */
+  async acceptRollout(input: MutationInput & { peer: string; proof: ReadinessProofRecord; guard?: () => void }): Promise<MutationResult> {
+    input = { ...input };
+    const peer = principal(input.peer);
+    requireFreshVerifiedReadinessProof(input.proof);
+    const history = proof(input.proof);
+    const check = () => { this.#freshSwitchProof(history); input.guard?.(); };
+    check();
+    return this.#mutate('accept-rollout', input, { peer, proof: history }, ({ state }) => {
+      const { snapshot, rollout } = state;
+      requirePqc(!state.rotation && snapshot.peers[peer]?.policy === 'pq_only'
+        && memberState(state.membership, peer) === 'active', 'publisher_peer_inactive');
+      const current = snapshot.keys.filter(entry => entry.state === 'active');
+      const selected = rollout?.kid ?? (current.length === 1 ? current[0]!.publicKey.kid : null);
+      const allowed = purposes(this.#options.inUsePurposes(peer));
+      const view = history.version === 2 ? viewFor(snapshot, peer) : snapshot;
+      const b = history.binding;
+      requirePqc(selected && b.peer === peer && b.kid === selected && b.revision === view.revision
+        && b.digest === directoryDigest(view) && current.some(entry => entry.publicKey.kid === selected &&
+          allowed.every(purpose => entry.purposes.includes(purpose))), 'publisher_switch_proof_binding');
+      for (const purpose of allowed) state.issuance[peer]![purpose] = selected;
+      return check;
+    });
+  }
+
+  /** A disabled or rebound peer keeps its identity, never a stale permission.
+   * A fresh publication also invalidates pre-suspension readiness proofs. */
+  async clearIssuance(input: MutationInput & { peer: string; guard?: () => void }): Promise<MutationResult> {
+    input = { ...input };
+    const peer = principal(input.peer);
+    return this.#mutate('clear-issuance', input, { peer }, ({ state }) => {
+      requirePqc(!state.rotation && state.snapshot.peers[peer]?.policy === 'pq_only', 'publisher_peer_inactive');
+      state.issuance[peer] = Object.fromEntries(BUSINESS_PURPOSES.map(p => [p, null]));
+      this.#publish(state);
+      return input.guard;
+    });
+  }
+
+  async finishRollout(input: MutationInput & { rolloutId: string; managedSettled: boolean; guard?: () => void }): Promise<MutationResult> {
+    input = { ...input };
+    const { rolloutId, managedSettled } = input;
+    requirePqc(uuid(rolloutId) && typeof managedSettled === 'boolean', 'publisher_rollout_invalid');
+    return this.#mutate('finish-rollout', input, { rolloutId, managedSettled }, loaded => {
+      const { state } = loaded, r = state.rollout;
+      requirePqc(r && r.operationId === rolloutId && !r.complete, 'publisher_rotation_binding');
+      const expired = rolloutExpired(r, this.#options.clock), now = this.#retirementClock();
+      requirePqc(expired || managedSettled, 'publisher_key_still_issuing');
+      for (const row of Object.values(state.issuance)) {
+        for (const purpose of BUSINESS_PURPOSES) {
+          const pointer = row[purpose];
+          if (typeof pointer !== 'string' || pointer === r.kid) continue;
+          requirePqc(expired && r.previousKids.includes(pointer), 'publisher_key_still_issuing');
+          row[purpose] = null;
+        }
+      }
+      for (const oldKid of r.previousKids) this.#retireSlot(loaded, oldKid, now);
+      r.complete = true;
+      if (r.previousKids.length) this.#publish(state);
+      return () => {
+        const t = this.#retirementClock();
+        requirePqc(t.bootId === now.bootId && t.monotonicMs >= now.monotonicMs && t.wallTimeMs >= now.wallTimeMs,
+          'publisher_retirement_clock_changed');
+        input.guard?.();
+      };
     });
   }
 

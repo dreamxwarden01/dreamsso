@@ -6,6 +6,8 @@ import pg from 'pg';
 import { insertEvents, PostgresOutboxStore, deliverDestination, EVENT_BYTES_MAX, MAX_ATTEMPTS } from '../src/events/outboxStore.js';
 import { recoverClientDelivery, readClientDelivery, setClientEnabled, reconcileChangedEndpoint, ClientDeliveryError } from '../src/events/clientDelivery.js';
 import { withRoleTransaction, publishRoleChanges } from '../src/rbac/roleChanges.js';
+import { readAccessTokenState } from '../src/oidc/accessTokenState.js';
+import { invalidateClientSessions } from '../src/rootReplacement.js';
 import { readAccessStateSnapshot } from '../src/backchannel/accessStateStore.js';
 
 const connectionString=process.env.DREAMSSO_ROLE_SYNC_TEST_DATABASE_URL;
@@ -207,6 +209,37 @@ test('delivery pause and reconciliation preserve logout facts without replaying 
       await db.query("UPDATE event_destinations SET last_outcome_code='private arbitrary diagnostic',last_outcome_at=now() WHERE client_id='managed'");
       const s=await readClientDelivery(db,'managed'),text=JSON.stringify(s);assert.equal(s.last_outcome?.code,'unknown_error');assert.ok(!text.includes('private'));assert.ok(!text.includes('https://'));assert.ok(!text.includes(subject));
       assert.deepEqual(Object.keys(s.counts).sort(),['dead','delivered','paused','pending']);
+    });
+    await t.test('root replacement retains catalog, authorization and unrelated session memberships',async()=>{
+      const m=await readFile(new URL('../db/migrations/011-rp-retired-sessions.sql',import.meta.url),'utf8');
+      await db.query(m);await db.query(m);
+      await fresh('root-change');await fresh('unaffected');
+      const session=randomUUID(),token=randomUUID();
+      await db.query("INSERT INTO app_roles(client_id,role_id,name,level) VALUES('root-change',2,'Reader',2)");
+      await db.query("INSERT INTO app_role_catalogs(client_id,default_role_id) VALUES('root-change',2)");
+      await db.query("INSERT INTO app_role_sync_state(client_id,authority_revision) VALUES('root-change',17)");
+      await db.query("INSERT INTO sessions(sid,user_sub,token_hash,clients,expires_at) VALUES($1,$2,digest($3::text,'sha256'),ARRAY['root-change','unaffected'],now()+interval '1 day')",[session,subject,token]);
+      for(const id of ['root-change','unaffected'])await db.query(
+        "INSERT INTO refresh_tokens(client_id,sid,user_sub,token_hash,expires_at) VALUES($1,$2,$3,digest($4::text,'sha256'),now()+interval '1 day')",[id,session,subject,randomUUID()]);
+      await tx(c=>setClientEnabled(c,'root-change',false));
+      await assert.rejects(tx(async c=>{await invalidateClientSessions(c,'root-change');throw Error('rollback');}),/rollback/);
+      assert.equal(await tx(c=>invalidateClientSessions(c,'root-change')),1);
+      assert.equal(await tx(c=>invalidateClientSessions(c,'root-change')),0);
+      assert.deepEqual((await db.query("SELECT clients FROM sessions WHERE sid=$1",[session])).rows[0].clients,['unaffected']);
+      assert.deepEqual((await db.query("SELECT client_id FROM refresh_tokens WHERE sid=$1 AND revoked_at IS NULL",[session])).rows,[{client_id:'unaffected'}]);
+      const events=await db.query("SELECT payload FROM event_outbox WHERE target_client_id='root-change' AND kind='logout'");
+      assert.deepEqual(events.rows,[{payload:{sid:session,sub:subject}}]);
+      assert.equal((await db.query("SELECT default_role_id FROM app_role_catalogs WHERE client_id='root-change'")).rows[0].default_role_id,2);
+      assert.equal((await db.query("SELECT authority_revision::text FROM app_role_sync_state WHERE client_id='root-change'")).rows[0].authority_revision,'17');
+      await db.query("UPDATE oauth_clients SET disabled_at=NULL WHERE client_id='root-change'");
+      const check=(sid:string,clientId:string)=>readAccessTokenState(db,{sid,clientId,sub:subject},{idleHours:2,maxHours:3,transientMaxHours:1});
+      assert.equal(await check(session,'root-change'),'session_gone');
+      assert.equal(await check(session,'unaffected'),'active');
+      const newSession=randomUUID();
+      await db.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at) VALUES($1,$2,digest($3::text,'sha256'),now()+interval '1 hour')",[newSession,subject,randomUUID()]);
+      assert.equal(await check(newSession,'root-change'),'active');
+      await db.query('DELETE FROM sessions WHERE sid=$1',[session]);
+      assert.equal((await db.query('SELECT sid FROM rp_retired_sessions WHERE sid=$1',[session])).rowCount,0);
     });
   }finally{await db.end();await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);await admin.end();}
 });

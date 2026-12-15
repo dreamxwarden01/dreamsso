@@ -23,9 +23,11 @@ against.
   per-user permission overrides and per-app role catalogs.
 - **The SSO owns identity and effective app-role assignments.** Each relying party owns its role
   catalog, defines what those roles permit, and enforces access in its application.
-- **Registration is `jwks_uri`, never a key handoff.** Each RP (and the portal BFF) self-mints an
-  Ed25519 client key and serves the public half at `/.well-known/jwks.json`; the SSO stores only the
-  URL and fetches it lazily. Client-key rotation needs no re-registration.
+- **Signing directory.** In directory mode, [register an RP](docs/ADMIN_DIRECTORY.md)
+  by fetching its ML-DSA-87 public root over authenticated HTTPS or pasting the
+  public JWKS offline. The confirmed root binds the RP identity. ML-DSA-65
+  business signing keys rotate independently. Existing Ed25519 clients use
+  the legacy configuration only where that profile is explicitly enabled.
 - **Two-key auth split.** The RP/BFF private key does client authentication (`private_key_jwt`) and
   the signed back-channel event envelope; a separate per-user access token authorizes the portal's
   `/account/*` resource API. These resources require a token issued to the configured account
@@ -234,6 +236,12 @@ pair. For another application, follow [web enrollment](docs/ADMIN_DIRECTORY.md)
 and the [scoped protocol guide](docs/SCOPED_DIRECTORY.md). The
 [offline operator procedure](docs/PQ_PEERS.md) remains available for the
 original static trust records.
+The [signing key rollout guide](docs/SCOPED_DIRECTORY.md#sso-signing-key-rotation)
+covers independent activation, the signing grace period and emergency revocation.
+Use the [root replacement procedure](docs/ROOT_TRANSITION.md) to retain the same
+client ID after a planned root change or recovery. The SSO root fingerprint and
+public root URL are available under **Admin → Signing keys**.
+
 The signing directory owns the trust policy. Legacy JWKS entries remain
 available on existing registrations for compatibility.
 
@@ -242,7 +250,8 @@ available on existing registrations for compatibility.
 The v2 protocol adds signed processing receipts. A legacy deployment can
 select it before migrating its signing identities. Set `SSO_BACKCHANNEL_V2_CLIENTS` to the exact comma-separated
 client IDs and select protocol `2` on those RPs only after coordinated readiness
-checks. Unlisted clients remain on v1; neither side falls back after a failed v2
+checks. In legacy deployments unlisted clients remain on v1. Web-managed
+directory clients always use v2. Neither side falls back after a failed v2
 request. Stop old serving instances and allow their in-flight work to settle
 before changing a pair's effective protocol. Readiness metadata reports the
 configured version; it is not an authenticated key-discovery or trust signal.

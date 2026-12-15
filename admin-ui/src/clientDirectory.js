@@ -1,11 +1,14 @@
 export function signingLabel(client, peer) {
   if (!peer) return client.jwks_uri ? 'jwks_uri' : client.has_inline_jwks ? 'inline key' : 'no key';
   if (peer.state !== 'active') return 'Directory · ' + peer.state;
+  if (peer.rolloutState === 'paused') return 'Signing paused';
+  if (peer.rolloutState === 'waiting') return 'Rotation pending';
   return peer.ready ? 'ML-DSA-65 · v2' : peer.managed ? 'Root pinned' : 'Directory · pending';
 }
 
 export function awaitingContact(peer) {
-  return peer?.managed === true && peer.state === 'active' && !peer.ready;
+  return !!(peer?.managed || peer?.replaceable) && peer.state === 'active' && !peer.ready &&
+    peer.rolloutState !== 'paused' && peer.rolloutState !== 'waiting';
 }
 
 export function directorySelection(directory, row, form, isNew, reviewed = false) {
@@ -24,17 +27,16 @@ export function directorySelection(directory, row, form, isNew, reviewed = false
   return { peer, managed, legacy, missing, ready, enroll, dynamic };
 }
 
-// A suspended web-managed pin resumes through Enable. It cannot be activated
-// by a refresh action. Static pins still require operator reactivation.
+// A local suspension can be lifted by Enable. Operator suspensions stay locked.
 export function directoryActions({peer, managed, dynamic},row,isNew) {
   const disabled = !!row?.disabled_at;
   const active = peer?.state === 'active';
   const registered = !!row && !isNew;
   return {
     edit: !managed || !peer || active,
-    refresh: active && (!dynamic || (registered && !disabled)),
+    refresh: active && !disabled && (!dynamic || registered),
     enable: registered && disabled && !row.is_system &&
-      (!managed || active || (dynamic && peer?.state === 'suspended')),
+      (!managed || active || ((dynamic || peer?.replaceable === true) && peer?.state === 'suspended')),
     remove: registered && disabled && !row.is_system &&
       (!managed || dynamic || peer?.state === 'removed'),
   };

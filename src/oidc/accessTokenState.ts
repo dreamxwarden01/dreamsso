@@ -10,6 +10,7 @@ export const ACCESS_TOKEN_STATE_SQL = `SELECT
   COALESCE(i.sub IS NOT NULL AND i.status='active' AND i.deleted_at IS NULL,false) AS account_active,
   COALESCE(c.client_id IS NOT NULL AND c.disabled_at IS NULL,false) AS client_enabled,
   COALESCE(s.sid IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM rp_retired_sessions r WHERE r.sid=s.sid AND r.client_id=$2)
     AND (s.login_flow_generation>i.login_generation
       OR (s.login_flow_generation IS NULL AND i.login_generation=0))
     AND s.last_seen>clock_timestamp()-($4::double precision*interval '1 hour')

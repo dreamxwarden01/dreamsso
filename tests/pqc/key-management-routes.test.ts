@@ -11,9 +11,10 @@ import { operationId } from '../../src/pqc/preparedRotation.js';
 test('actual SSO key admin routes retain session/role/stepup/CSRF guards and never accept HTTP rotation scope', async t => {
   const filename = new URL('../../src/routes/admin.ts', import.meta.url), text = fs.readFileSync(filename, 'utf8');
   const source = ts.createSourceFile('admin.ts', text, ts.ScriptTarget.Latest, true);
-  const functions = new Set(['requireAdmin', 'requireCsrf', 'pqPortalKeyControl']);
+  const functions = new Set(['requireAdmin', 'requireCsrf', 'pqPortalKeyControl','assertDirectoryAdmin','directoryWrite','directoryError']);
   const routes = new Set(['/admin/api/keys', '/admin/api/keys/rotate', '/admin/api/account-portal/client-key', '/admin/api/account-portal/rotate-client-key']);
   const nodes = source.statements.filter(statement => {
+    if (ts.isClassDeclaration(statement)) return statement.name?.text==='DirectoryAuthError';
     if (ts.isFunctionDeclaration(statement)) return functions.has(statement.name?.text ?? '');
     if (ts.isVariableStatement(statement)) return statement.declarationList.declarations.some(value => ts.isIdentifier(value.name) && value.name.text === 'CSRF_KEY');
     if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
@@ -22,12 +23,12 @@ test('actual SSO key admin routes retain session/role/stepup/CSRF guards and nev
     const first = call.arguments[0];
     return !!first && ts.isStringLiteral(first) && (routes.has(first.text) || call.expression.name.text === 'use' && first.text === '/admin/api');
   });
-  assert.equal(nodes.length, 10);
+  assert.equal(nodes.length, 14);
   const router = express.Router(), ids: string[] = [], relayActions: string[] = [];
   let role = true, stepup = false, stepupFresh = false, legacy = false, legacyCalls = 0;
   let current: any = { profile: 'pq', issuer: 'sso', anchorEpoch: '1', revision: '1', keys: [], rotation: null };
-  const runtime = { keyStatus: async () => current, startRotation: async (...args: any[]) => {
-    assert.equal(args.length, 1); ids.push(args[0]); current = { ...current, rotation: { operationId: args[0], phase: 'prepared' } };
+  const runtime = { adminKeyStatus: async () => current, startRotation: async (...args: any[]) => {
+    assert.equal(args.length,3);assert.equal(args[1],null);assert.equal(typeof args[2],'function');await args[2]();ids.push(args[0]); current = { ...current, rotation: { operationId: args[0], phase: 'prepared' } };
   }, peerOrigin: (peer: string) => { assert.equal(peer, 'account'); return 'https://account.example'; } };
   const scope = { adminRouter: router, operationId, currentPqRuntime: () => legacy ? null : runtime,
     loadSession: async (req: express.Request) => req.get('x-fixture-session') === 'yes' ? { sid: 'fixture', userSub: 'subject' } : null,

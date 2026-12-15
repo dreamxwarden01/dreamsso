@@ -53,26 +53,31 @@ export function transportFailure(error:unknown, field:Field='jwks_uri'):Enrollme
 
 /** Only the initial root is importable. Operational JWKS never establishes a
  * trust anchor and is never used here as an algorithm negotiation mechanism. */
-export function parseDirectoryRoot(value:unknown,issuer:string) {
+export function parseDirectoryRoot(value:unknown,issuer:string,previousEpoch?:string) {
   try{
-    let key=value;
+    let key=value,epoch='1';
     if(record(value)&&Object.hasOwn(value,'keys')){
       const named=Object.hasOwn(value,'issuer')||Object.hasOwn(value,'anchor_epoch');
       members(value,named?['issuer','anchor_epoch','keys']:['keys']);
-      if(!Array.isArray(value.keys)||value.keys.length!==1||named&&(value.issuer!==issuer||value.anchor_epoch!=='1'))throw Error();
+      if(named){
+        if(value.issuer!==issuer||typeof value.anchor_epoch!=='string')throw Error();
+        epoch=value.anchor_epoch;
+        if(epoch!=='1'&&(!previousEpoch||epoch!==String(BigInt(previousEpoch)+1n)))throw Error();
+      }
+      if(!Array.isArray(value.keys)||value.keys.length!==1)throw Error();
       key=value.keys[0];
     }
     if(!record(key))throw Error();
     const publicKey=Object.hasOwn(key,'kid')||Object.hasOwn(key,'use')
       ?publicKeyForRole(key,'directory'):publicKeyFromMaterial(key,'directory');
-    return {issuer,epoch:'1',publicKey};
+    return {issuer,epoch,publicKey};
   }catch{throw new EnrollmentError('directory_invalid_root','jwks',
     'Use a single public ML-DSA-87 directory root for this client. Signing keys and private fields are not accepted.');}
 }
 
 export interface ReviewInput {
   id:string; hostname:string; directory:unknown;
-  actor:ReviewActor; issuer:string;
+  actor:ReviewActor; issuer:string; replacement?:{fingerprint:string;epoch:string;generation:string};
 }
 export function parseReview(input:ReviewInput,confirm=false) {
   const {actor,id,hostname,directory}=input,origin='https://'+hostname;
@@ -91,19 +96,19 @@ export function parseReview(input:ReviewInput,confirm=false) {
     try{source=directoryRootUrl(origin,directory.jwks_uri);}
     catch(error){throw transportFailure(error);}
   }else if(mode==='paste'){
-    pasted=parseDirectoryRoot(directory.jwks,id);
+    pasted=parseDirectoryRoot(directory.jwks,id,input.replacement?.epoch);
     source=bootstrapFingerprint(pasted);
   }else throw invalidReview();
   if(receipt&&(typeof directory.ticket!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(directory.ticket)))throw invalidReview();
   const binding=canonicalDigest({purpose:'directory-review/v1',subject:actor.userSub,session:actor.sid,issuer:input.issuer,
-    id,origin,mode,source});
-  return {binding,pasted,source,origin,id,ticket:receipt?directory.ticket as string:undefined};
+    id,origin,mode,source,...(input.replacement?{replacement:input.replacement}:{})});
+  return {binding,pasted,source,origin,id,previousEpoch:input.replacement?.epoch,ticket:receipt?directory.ticket as string:undefined};
 }
 
 type ParsedReview=ReturnType<typeof parseReview>;
 export async function resolvePin(input:ParsedReview,identity:typeof outboundIdentity,fetchRoot=fetchDirectoryRoot):Promise<PeerPin>{
   try{
-    const anchor=input.pasted??parseDirectoryRoot(await fetchRoot(input.origin,input.source,identity),input.id);
+    const anchor=input.pasted??parseDirectoryRoot(await fetchRoot(input.origin,input.source,identity),input.id,input.previousEpoch);
     return {issuer:input.id,origin:input.origin,anchor};
   }catch(error){throw transportFailure(error);}
 }
@@ -125,7 +130,7 @@ return 1`;
 export async function issueReview(store:Store,input:ParsedReview,pin:PeerPin){
   const ticket=randomBytes(32).toString('base64url');
   const fingerprint=bootstrapFingerprint(pin.anchor);
-  const saved=await store.set(key(ticket),JSON.stringify({binding:input.binding,root:pin.anchor.publicKey,fingerprint,expires:Date.now()+REVIEW_SECONDS*1000,used:false}),
+  const saved=await store.set(key(ticket),JSON.stringify({binding:input.binding,root:pin.anchor.publicKey,epoch:pin.anchor.epoch,fingerprint,expires:Date.now()+REVIEW_SECONDS*1000,used:false}),
     'EX',REVIEW_SECONDS,'NX');
   if(saved!=='OK')throw unavailable();
   return {ticket,issuer:pin.issuer,origin:pin.origin,anchorEpoch:pin.anchor.epoch,fingerprint};
@@ -141,7 +146,7 @@ export async function readReview(store:Store,input:ParsedReview){
     typeof entry.fingerprint!=='string'||!/^[a-f0-9]{64}$/.test(entry.fingerprint)||
     typeof entry.expires!=='number'||!Number.isSafeInteger(entry.expires)||entry.expires<=Date.now())throw invalidReview();
   const {fingerprint,used,expires}=entry;
-  const pin={issuer:input.id,origin:input.origin,anchor:parseDirectoryRoot(entry.root,input.id)};
+  const pin={issuer:input.id,origin:input.origin,anchor:parseDirectoryRoot({issuer:input.id,anchor_epoch:entry.epoch??'1',keys:[entry.root]},input.id,input.previousEpoch)};
   if(bootstrapFingerprint(pin.anchor)!==fingerprint)throw changedRoot();
   const claimed=JSON.stringify({...entry,used:true});
   return {pin,fingerprint,used,

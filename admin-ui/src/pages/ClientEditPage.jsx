@@ -1,5 +1,7 @@
 import ClientDirectory, { DirectoryReview, KeyMode } from './ClientDirectory.jsx';
 import { currentApproval, hasPrivateMaterial, pendingPeers, PRIVATE_MATERIAL } from '../directoryRoot.js';
+import ReplaceRoot from './ReplaceRoot.jsx';
+import { canReplaceRoot } from '../rootReplacement.js';
 import { showPinned } from '../pinTransition.js';
 import { awaitingContact, directoryActions, directorySelection } from '../clientDirectory.js';
 import { useEffect, useRef, useState } from 'react';
@@ -690,6 +692,7 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
         {!isNew && row?.is_system && <span className="pill pill-mut">System</span>}{' '}
         {!isNew &&
           (row?.disabled_at ? <span className="pill pill-warn">Disabled</span>
+            : signing.peer?.rolloutState === 'paused' ? <span className="pill pill-warn">Signing paused</span>
             : awaitingContact(signing.peer) ? <span className="pill pill-warn">Awaiting first contact</span>
             : <span className="pill pill-ok">Active</span>)}
       </h1>
@@ -997,6 +1000,9 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
       {!isNew && row && <ClientDelivery client={row} owner={subject} dirty={Boolean(dirty)}
         locked={formLocked || iconBusy || Boolean(dirty) || Boolean(modal) || feedback.state !== 'idle'} onBusyChange={setDeliveryBusy} />}
 
+      {!isNew && canReplaceRoot(row,signing.peer) && <ReplaceRoot key={row.client_id}
+        peer={signing.peer} locked={formLocked || iconBusy || !!dirty || !!modal || feedback.state !== 'idle'}
+        onBusyChange={setDirectoryBusy} onUpdated={setPeer} onReload={() => load({recover:false})} />}
       {!isNew && row?.is_system && (
         <div className="card pad">
           <p style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1015,11 +1021,12 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
       {!isNew && !row?.is_system && (
         <div className="card pad danger-zone">
           <p className="dz-title">Danger zone</p>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14 }}>
-            <p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 14 }}>
+            <p style={{ flex: '1 1 320px' }}>
               Disabling blocks all sign-ins for this app immediately. A client must be disabled before it can be
               deleted — deletion is permanent and removes its registration and grants.
               {signing.managed && !signing.dynamic && signing.peer?.state !== 'removed' && ' A server operator must retire the directory identity before deletion.'}
+              {signing.peer?.replaceable && !row?.disabled_at && ' Disable this client to replace its directory root.'}
             </p>
             <span style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
               {row?.disabled_at ? (
@@ -1062,7 +1069,7 @@ function ClientEditForm({ id, subject, pendingId, handoff, initial }) {
       )}
       {modal === 'enable' && (
         <Modal title={`Enable ${row?.name}?`} onClose={() => setModal(null)}>
-          <p className="modal-msg">{signing.dynamic ? 'The directory root stays pinned. DreamSSO checks the signing keys when the app connects.' : 'Sign-ins to this application resume immediately.'}</p>
+          <p className="modal-msg">{signing.dynamic || signing.peer?.replaceable ? 'The directory root stays pinned. DreamSSO checks the signing keys when the app connects.' : 'Sign-ins to this application resume immediately.'}</p>
           <div className="modal-actions">
             <button className="btn btn-primary" onClick={() => lifecycle('enable')} disabled={busy || feedback.state !== 'idle'}>
               {busy ? 'Enabling…' : 'Enable'}

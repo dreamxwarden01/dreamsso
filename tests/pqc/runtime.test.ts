@@ -251,8 +251,8 @@ test('committed suspension and failed-registration holds survive a concurrent ma
   const {promise:blocked,resolve:release}=Promise.withResolvers<void>();
   class BusyRuntime extends PqRuntime {
     constructor(ports:RuntimePorts){
-      super({...ports,links:{managed:{
-        resume:async()=>blocked,
+      super({...ports,links:{forget:async()=>{},managed:{
+        has:()=>true,read:()=>({value:{}}),resume:async()=>blocked,
         hold:async(id:string,actor:string|null)=>{holds.push([id,actor]);}
       },close:async()=>{}} as unknown as RuntimePorts['links']});
     }

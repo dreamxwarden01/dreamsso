@@ -2,7 +2,7 @@ import {MAX_SIGNED_CHALLENGE_BYTES} from '../pqc/schema.js';
 import {Agent,fetch as undiciFetch} from 'undici';
 import {X509Certificate,createPrivateKey} from 'node:crypto';
 import {configuredTrustPaths,loadRuntimeTrustConfig} from '../pqc/runtimeConfig.js';
-import {openPqRuntime} from '../pqc/runtime.js';
+import {openPqRuntime,type PqRuntime} from '../pqc/runtime.js';
 import {readMigrationAdmission} from '../pqc/migrationAdmission.js';
 import {stopStateWriters} from '../pqc/stateFile.js';
 import {requiredSigningPurposes,type ServiceProfile} from '../pqc/serviceProfile.js';
@@ -27,6 +27,21 @@ export function operatorTransport(origins:readonly string[],cert:string|Buffer|n
  },async close(){try{await dispatcher.close();}finally{ownedCert?.fill(0);ownedKey?.fill(0);}}};
  }catch(error){ownedCert?.fill(0);ownedKey?.fill(0);throw error;}
 }
+type InventoryPeer=Pick<Awaited<ReturnType<PqRuntime['peerStatus']>>,
+ 'issuer'|'origin'|'managed'|'state'|'ready'|'rolloutState'|'signingKids'|'trustGeneration'|'fingerprint'>;
+
+/** Bind the complete ceremony to both its static inventory and effective
+ * identities. A paused active RP is a failed check, never a skipped one. */
+export function attestationScope(peers:InventoryPeer[],expected:Pick<Init['participant'],'peerIssuers'|'peerOrigins'>){
+ const roster=peers.filter(p=>!p.managed||p.signingKids.length>0||p.rolloutState==='paused');
+ need(hash(roster.map(p=>p.issuer).sort())===hash([...expected.peerIssuers].sort())&&
+   hash(Object.fromEntries(roster.map(p=>[p.issuer,p.origin])))===hash(expected.peerOrigins),'scope_mismatch');
+ const active=roster.filter(p=>p.state==='active');
+ need(active.every(p=>p.ready&&p.rolloutState!=='paused'&&p.signingKids.length===1),'policy_unavailable');
+ const digest=hash(Object.fromEntries(roster.map(p=>[p.issuer,
+   [p.state,p.fingerprint,p.trustGeneration,p.signingKids]])));
+ return {digest,activePeerIds:Object.freeze(active.map(p=>p.issuer).sort())};
+}
 export async function operatorRuntime(service:ServiceProfile,init:Init,key:Uint8Array,transport:(url:string,init:RequestInit)=>Promise<Response>,identity:{issuer:string;origin:string},env=process.env,registration?:import('../pqc/scopedLinks.js').ScopedTransport){
  const expected=init.participant,paths=configuredTrustPaths(env);need(paths&&env.PQC_REQUIRED==='1'&&env.PQC_MIGRATION_OPERATION===init.operationId,'invalid_request');
  need(expected.issuer===identity.issuer&&expected.origin===identity.origin&&expected.build===env.PQC_BUILD_ID&&expected.uid===process.getuid?.(),'scope_mismatch');
@@ -37,17 +52,21 @@ export async function operatorRuntime(service:ServiceProfile,init:Init,key:Uint8
   channelForPurpose:purpose=>purpose==='key-readiness'?'readiness':['event-envelope','event-receipt','access-state-query','access-state-reply'].includes(purpose)?'backchannel-v2':'oidc'});
  try{
   need(hash(runtime.serving)===hash(expected.serving),'scope_mismatch');
+  const initial=attestationScope(await runtime.peerStatuses(),expected);
   const current=async()=>{
     checkGate();await runtime.initializeLocal();
-    const roster=(await runtime.peerStatuses()).filter(p=>!p.managed||p.signingKids.length>0);
-    need(hash(roster.map(p=>p.issuer).sort())===hash([...expected.peerIssuers].sort())&&
-      hash(Object.fromEntries(roster.map(p=>[p.issuer,p.origin])))===hash(expected.peerOrigins),'scope_mismatch');
-    for(const peer of roster.filter(p=>runtime.hasPeer(p.issuer)))for(const purpose of requiredSigningPurposes(service)){
-      const signer=await runtime.signer(peer.issuer,purpose);
-      need(signer.kind==='pq'&&signer.permission.mode==='pq_only','policy_unavailable');await signer.assertCurrent();
+    const roster=attestationScope(await runtime.peerStatuses(),expected);
+    need(roster.digest===initial.digest,'policy_drift');
+    for(const id of roster.activePeerIds){
+      need(runtime.hasPeer(id),'policy_unavailable');
+      for(const purpose of requiredSigningPurposes(service)){
+        const signer=await runtime.signer(id,purpose);
+        need(signer.kind==='pq'&&signer.permission.mode==='pq_only','policy_unavailable');await signer.assertCurrent();
+      }
     }
+    need(attestationScope(await runtime.peerStatuses(),expected).digest===initial.digest,'policy_drift');
     checkGate();
   };
-  await current();return{runtime,assertLive:current,async close(){try{await runtime.close();}finally{await stopStateWriters();}}};
+  await current();return{runtime,activePeerIds:initial.activePeerIds,assertLive:current,async close(){try{await runtime.close();}finally{await stopStateWriters();}}};
  }catch(error){await runtime.close().catch(()=>{});await stopStateWriters().catch(()=>{});throw error;}
 }

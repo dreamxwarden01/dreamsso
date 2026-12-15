@@ -32,8 +32,9 @@ protocol versions and signed back-channel event versions are separate.
    verifies the pinned directory and active readiness before allowing use.
    The active responder must support client assertions, event envelopes,
    event receipts and access-state queries. Confirm role synchronization and
-   a real login after commissioning. No other application's key must rotate
-   to admit the new client.
+   a real login after commissioning. Admin registration does not require
+   rotating another application's key. The built-in Account service has a
+   separate purpose set.
 
 The shared implementation is under `src/pqc`. Use the codec and signed test
 fixtures as the wire reference. Do not reconstruct canonical values with
@@ -68,8 +69,7 @@ The cap on a single response still applies.
 The service verifies a scoped response under the existing independent root
 before advancing a strict static receiver. The original receiver file is
 checkpointed before the durable compare-and-swap. An unsuccessful probe does
-not select a different algorithm. New rotations check compatible active
-readiness before staging. Static v1 challenges still work for existing
+not select a different algorithm. Static v1 challenges still work for existing
 operator clients while they roll forward. Web-enrolled identities cannot
 request or enter that old roster. Never restore an older application image
 over a directory that has already advanced to v2 without a reviewed recovery
@@ -84,11 +84,77 @@ binding and application database. Keep one authoritative writer per store.
 Use a local filesystem supporting the existing lock, atomic rename and fsync
 requirements. Never delete a retired record or manually edit peer files.
 
-For a normal key rotation the issuer checks new peers in bounded batches.
-Inactive and not-yet-activated peers have no signing pointer. A required
-active peer that is unreachable holds the barrier, with progress preserved
-for retry. Disable a decommissioned client before retirement. The signing
-ring retains its four-key bound. Old private material leaves the live store
-when issuance has moved. Retiring public keys become eligible for pruning
-after 24 hours. Compromise revocations and trust floors survive ordinary
-cleanup.
+Include the authenticated root-generation records (`scoped-root-*.json`)
+and the original static bindings in the backup. Keep the key-encryption key
+recoverable separately. Switching an RP's directory root and rotating SSO's
+business signing key are separate operations. A signer rollout cannot change
+an RP's pinned identity. See [Admin registration](ADMIN_DIRECTORY.md) for
+the root replacement and recovery procedures.
+
+## SSO signing key rotation
+
+For an initialized SSO with strict `pq_only` policies, the server publishes
+a new active ML-DSA-65 verification key locally. An active public key can
+answer readiness challenges. Each RP still needs a fresh signed proof for
+the exact publication, key and peer before SSO uses it to sign business
+messages for that RP. Both static and Admin registrations use this rule.
+A healthy app can switch while another is unreachable.
+
+- **Current** means SSO has switched signing for this RP.
+- **Waiting** means the RP can still use the previous signing key. This
+  overlap lasts at most 24 hours from the start of the rollout. A restart
+  preserves the deadline. Signing checks enforce it even if the scheduler
+  has not yet completed cleanup.
+- **Paused** means SSO cannot issue new signatures for this RP. A fresh
+  successful check restores signing with the current key. Paused apps
+  remain eligible for retry and do not hold up retirement of the old key.
+- **Inactive** apps have no pending switch, for example a suspended or
+  newly registered RP that has never activated.
+
+The scheduler checks up to four due apps per pass. Retry delays grow from
+5 seconds to a maximum of 60 seconds. Network latency and other queued
+checks can add to this delay. Retry hints are local to each process.
+Issuance decisions and the deadline survive restarts. The current operation
+can be retried with its original UUID. Replays of the preceding 64 operations
+are refused. Use a new UUID for every new decision. Check the per-app
+status even after an operation completes.
+
+As soon as no RP needs an old signing key, or when the overlap ends, SSO
+can finish the rollout without waiting for another network call. The old
+private slot is removed at retirement. Its public key remains available
+for verification for **at least another 24 hours**, measured from retirement.
+Up to four keys can be published together. At capacity a normal rotation
+must wait for a retiring public key to become eligible for pruning.
+
+### Emergency revocation
+
+Select the exact compromised active or retiring **business** key. The local
+commit removes the selected key, records its revocation and immediately
+prevents SSO from issuing with it, without waiting for any RP. A compromised
+key receives no overlap or retention period. Revocation frees its ring slot,
+so even a full four-key ring can accept the replacement. The independent
+limit of 32 permanent revocation records still applies. Never erase these
+records or reset trust floors to free space.
+
+If an unaffected current key is already available during a rollout, SSO
+keeps it. Revoking only a retiring key also preserves the current signer.
+Otherwise SSO publishes a fresh key. Another emergency during an overlap
+does not extend the original deadline for an older unaffected key. An RP
+that depended on the revoked key must prove readiness for the current key
+before issuance resumes.
+
+**Remote verification is not instantaneous.** Each RP learns of revocation
+through a fresh authenticated directory response. The shared client normally
+refreshes on use after two minutes. If that refresh fails it can use the
+original lease for at most ten minutes from the original challenge, subject
+to the clock and persisted trust floor. An expired lease cannot authorize
+verification. Revocation does not forcibly terminate all existing sessions.
+Include session handling and confirmation of peer updates in incident recovery.
+
+### Compatibility
+
+The initial provisioning exchange, RP-owned rotations, and legacy deployment
+procedures still use their coordinated staged and active acknowledgements.
+Complete any earlier coordinated operation before starting independent SSO
+rotation. Keep the authenticated publisher state, root records and receiver
+floors together when upgrading. An older build may reject the new state.

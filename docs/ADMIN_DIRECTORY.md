@@ -35,7 +35,10 @@ For operator-managed records see [Directory operations](PQ_PEERS.md).
 3. Check the root fingerprint, fill in the client settings and select
    **Register & pin root**. Saving uses the exact root you reviewed. Changes
    to unrelated settings do not require another fetch. A manual fingerprint
-   comparison is useful when the initial HTTPS connection is in doubt.
+   comparison through an independent channel is optional on initial Fetch.
+   The confirmation itself pins the displayed identity. Verify pasted roots
+   through the trusted channel that supplied them. Replacement has separate
+   requirements.
 4. **Awaiting first contact** means registration is complete. Configure the
    RP and activate its signing key. The first business exchange checks signed
    directory and readiness proofs before using the peer. If the RP is offline
@@ -47,6 +50,18 @@ For operator-managed records see [Directory operations](PQ_PEERS.md).
 
 ## Manage an existing registration
 
+**Admin → Signing keys** shows the SSO's own ML-DSA-87 directory root
+fingerprint, epoch and public URL. This fingerprint matches the operator
+`local-status` result. A business key ID or a hash of the JWKS file cannot
+substitute for it. The same page shows [rotation progress and emergency
+revocation](SCOPED_DIRECTORY.md#sso-signing-key-rotation).
+
+**Replace root** is available on disabled non-system RPs with strict scoped
+directories. Both originally static and web-managed registrations retain the
+client ID, roles and grants. Use the [replacement guide](ROOT_TRANSITION.md).
+On a planned change verify the transition signed by both roots. For recovery,
+independently verify the new fingerprint. The app stays disabled afterward.
+
 **Refresh keys** verifies the signed directory using the existing pin.
 Routine signing-key changes follow that pin automatically in both source
 modes. An unexpected root change needs separate verification and does not
@@ -54,7 +69,7 @@ replace the original root. If a request times out, reopen **Clients** and
 check both pending and registered entries before starting another operation.
 
 **Disable** stops application access while preserving the trust binding.
-For a web-managed client this also suspends directory signing. **Enable** restores registration offline.
+For a strict v2 client this also suspends directory signing. **Enable** restores registration offline.
 The next business exchange rechecks the web-managed peer. To retire a
 web-managed identity, disable it first and use **Delete**. Deleting also
 removes its grants. **Retire identity** cancels a pending registration.
@@ -93,3 +108,14 @@ raw requests.
   apply to registered clients. For `DELETE /admin/api/clients/:id`, send
   `{"pending":true}` only for an identity with no OAuth row. The server rejects
   pending deletion if another administrator has completed registration.
+
+- For a disabled RP, `POST /admin/api/clients/:id/directory/review` previews a
+  replacement URL. The ticket is bound to the current fingerprint and trust
+  generation. Paste skips that step. Submit the confirmed replacement with
+  `POST /admin/api/clients/:id/directory/replace`.
+- `GET /admin/api/keys` returns the issuer root and per-app rollout state.
+  `POST /admin/api/keys/rotate` starts a rollout. Emergency
+  `POST /admin/api/keys/revoke` takes the exact business key ID in both
+  `kid` and `confirm`. Both mutations take a unique UUID `operation_id`.
+  A 202 response confirms acceptance. Inspect progress before retrying an
+  uncertain outcome. Do not reuse the operation ID for another action.

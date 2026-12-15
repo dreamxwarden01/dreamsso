@@ -150,7 +150,7 @@ const artifactTypes:Partial<Record<SignaturePurpose,string>>={'oidc-id-token':'J
 export async function runOperatorCanary(runtime:PqRuntime,pins:RuntimeTrustConfig,operationId:string,service:ServiceProfile,sample:()=>ClockSample=sampleLinuxClock){
  const rotation=await runtime.rotationStatus();requirePqc(rotation?.operationId===operationId&&rotation.phase==='complete','operator_rotation_incomplete');
  const results=[];
- const roster=[...pins.peers.map(p=>p.issuer),...runtime.peerIds().filter(id=>runtime.isManagedPeer(id))];
+ const roster=runtime.peerIds();
  for(const id of roster){
   const peer={issuer:id};
   if(!runtime.hasPeer(id))continue;

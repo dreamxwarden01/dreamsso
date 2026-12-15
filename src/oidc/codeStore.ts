@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 export interface AuthCode {
   clientId: string;
+  trustGeneration?: string;
   redirectUri: string;
   userSub: string;
   sid: string;
@@ -21,17 +22,21 @@ export interface CodeStorage {
 }
 
 /** The atomic storage operation arbitrates all concurrent consumers. */
-export function createCodeStore(storage: CodeStorage) {
+export function createCodeStore(storage: CodeStorage,generation?:(id:string)=>string) {
   const key = (value: string) => `code:${value}`;
   return {
     async createCode(data: AuthCode): Promise<string> {
       const code = crypto.randomBytes(32).toString('base64url');
-      await storage.save(key(code), JSON.stringify(data), 60);
+      const record=generation?{...data,trustGeneration:generation(data.clientId)}:data;
+      await storage.save(key(code), JSON.stringify(record), 60);
       return code;
     },
     async consumeCode(code: string): Promise<AuthCode | null> {
       const raw = await storage.getdel(key(code));
-      return raw ? JSON.parse(raw) as AuthCode : null;
+      if(!raw)return null;
+      const record=JSON.parse(raw) as AuthCode;
+      if(generation&&(record.trustGeneration??'1')!==generation(record.clientId))return null;
+      return record;
     },
   };
 }

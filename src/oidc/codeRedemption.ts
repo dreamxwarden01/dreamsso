@@ -58,7 +58,8 @@ export async function redeemAuthorizationCode(input: CodeRedemptionInput, deps: 
     if (!session || !session.idle_valid || !session.absolute_valid) throw new CodeRedemptionError(400, 'invalid_grant', 'session unavailable');
     // A registration change since /authorize cannot widen the consumed grant.
     const { rows: [client] } = await db.query<{ allowed_scopes: string[] }>(
-      'SELECT allowed_scopes FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL', [input.clientId]);
+      `SELECT allowed_scopes FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM rp_retired_sessions WHERE sid=$2 AND client_id=$1)`, [input.clientId,ac.sid]);
     if (!client) throw new CodeRedemptionError(401, 'invalid_client');
     if (!scopesAllowed(ac.scope, client.allowed_scopes)) throw new CodeRedemptionError(400, 'invalid_scope');
 

@@ -35,6 +35,23 @@ export function localSsoBinding(env:NodeJS.ProcessEnv): string {
   return ssoBinding(loadRuntimeTrustConfig(paths.file), env.ISSUER, env.ACCOUNT_PORTAL_URL);
 }
 
+type BootAccount = Pick<Awaited<ReturnType<PqRuntime['peerStatus']>>, 'issuer' | 'ready' | 'state' |
+  'rolloutState' | 'staticPin' | 'trustGeneration' | 'inbound' | 'outbound' | 'receivedRevision' | 'pendingFloor'>;
+
+/** Only for an existing installation after checking the original Account
+ * binding. A rollover with a paused Account must be able to start the listener
+ * and retry scheduler. A verified publisher CAS can also survive a crash
+ * before its corresponding floor advance. Neither case authorizes signatures
+ * or the first-run setup wizard. */
+export function canResumeBoundAccount(peer: BootAccount): boolean {
+  if (peer.ready) return true;
+  const recoverable = peer.rolloutState === 'paused' ||
+    (peer.pendingFloor && (peer.rolloutState === 'current' || peer.rolloutState === 'waiting'));
+  return recoverable && peer.issuer === 'account' && peer.staticPin && peer.trustGeneration === '1' &&
+    peer.state === 'active' && peer.receivedRevision !== '0' &&
+    peer.inbound === 'pq_only' && peer.outbound === 'pq_only';
+}
+
 /** The setup token alone must never be enough to re-open an installation.
  * Repeat this check under a transaction lock before committing the first admin. */
 export async function requireEmptyInstallation(db: Pick<pg.PoolClient, 'query'>): Promise<void> {
