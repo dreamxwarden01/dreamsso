@@ -14,6 +14,7 @@ import { configuredTrustPaths, loadRuntimeTrustConfig } from './pqc/runtimeConfi
 import { openPqRuntime, type PqRuntime } from './pqc/runtime.js';
 import { createDirectoryHttpHandler } from './pqc/http.js';
 import { createRotationScheduler } from './pqc/rotationScheduler.js';
+import { createActivationScheduler } from './pqc/activationScheduler.js';
 import { killStateWriters, stopStateWriters } from './pqc/stateFile.js';
 import type { SignatureContext, SignaturePurpose } from './pqc/types.js';
 
@@ -22,6 +23,9 @@ let bootPinsDigest: string | null = null;
 let handler: ReturnType<typeof createDirectoryHttpHandler> | null = null;
 let initialized = false;
 let rotationScheduler: ReturnType<typeof createRotationScheduler> | null = null;
+let activation: ReturnType<typeof createActivationScheduler> | undefined;
+export function activationGate() { return activation; }
+export function schedulePeerActivation(id: string, newRegistration = false): void { activation?.request(id, newRegistration); }
 export function currentPqRuntime(): PqRuntime | null { return runtime; }
 export function pqConfigurationDeclared(): boolean { return configuredTrustPaths() !== null; }
 
@@ -34,7 +38,7 @@ const channelForPurpose = (purpose: SignaturePurpose): SignatureContext['channel
 /** Required PQ configuration is checked before first-run setup can mint a new
  * legacy identity. Initialization uses local state only; peer HTTP is lazy.
  */
-export async function initializePqTrust(): Promise<void> {
+export async function initializePqTrust(wakeEvents: () => void = () => {}): Promise<void> {
   if (initialized) throw new Error('pqc_already_initialized');
   initialized = true;
   const paths = configuredTrustPaths();
@@ -47,6 +51,7 @@ export async function initializePqTrust(): Promise<void> {
   try {
     runtime = await openPqRuntime({ serviceProfile:'sso', paths, expectedIssuer: config.issuer, origin: new URL(config.issuer).origin,
       build: process.env.PQC_BUILD_ID ?? '', privateSealing: { mode: 'aes-256-gcm', key },
+      onPeerActivated: id => activation?.activated(id),
       // A pin and a client live in separate stores. An orphan after a failed
       // SQL commit must not be activated by a request or by a background job.
       async authorizeManagedBusiness(id,origin) {
@@ -87,6 +92,7 @@ export async function initializePqTrust(): Promise<void> {
   });
   handler = createDirectoryHttpHandler({ runtime: selected });
   rotationScheduler = createRotationScheduler(selected);
+  activation = createActivationScheduler(selected, wakeEvents);
 }
 
 /** Recheck the mounted roster and all persisted floors before releasing a held process. */
@@ -98,14 +104,14 @@ export async function confirmDirectoryAdmission(): Promise<void> {
   await runtime.initializeLocal();
 }
 
-export function startPqRotationScheduler(): void { rotationScheduler?.start(); }
-export function quiescePqRotationScheduler(): void { rotationScheduler?.quiesce(); }
+export function startPqSchedulers(): void { rotationScheduler?.start(); activation?.start(); }
+export function quiescePqSchedulers(): void { activation?.quiesce(); rotationScheduler?.quiesce(); }
 
 export async function handlePqHttp(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
   return handler ? handler(request, response) : false;
 }
 export async function closePqTrust(): Promise<void> {
-  await rotationScheduler?.settle();
+  await Promise.all([activation?.settle(),rotationScheduler?.settle()]);
   await runtime?.close();
   await stopStateWriters();
 }

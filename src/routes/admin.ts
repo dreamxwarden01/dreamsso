@@ -19,7 +19,7 @@ import {readClientKeyStatus} from '../clientKeyStatus.js';
 import {verifyRootChange,invalidateClientSessions} from '../rootReplacement.js';
 import * as enrollment from '../directoryEnrollment.js';
 import {directoryAdmission,directorySummary,localDirectoryAdmission} from '../clientTrust.js';
-import {currentPqRuntime} from '../pqcBootstrap.js';
+import {currentPqRuntime,schedulePeerActivation} from '../pqcBootstrap.js';
 import {operationId} from '../pqc/preparedRotation.js';
 import {relayKeyControl} from '../pqc/keyControlRelay.js';
 import { verifyJwksUri, publicKeySet } from '../clientKeys.js';
@@ -582,14 +582,17 @@ function insertClient(id:string,value:ClientInput,db:Pick<typeof pool,'query'>=p
 // Never clear issuance for another request that already registered or enabled it.
 async function reconcileManagedAccess(runtime:DirectoryRuntime,id:string,actor:string,allowHold=false) {
   if(!runtime.isManagedPeer(id)&&(!runtime.hasPeer(id)||!(await runtime.peerStatus(id)).replaceable))return;
-  await withRoleTransaction(async db=>{
+  const enabled=await withRoleTransaction(async db=>{
     const {rows:[client]}=await db.query('SELECT is_system,disabled_at FROM oauth_clients WHERE client_id=$1 FOR UPDATE',[id]);
-    if(client?.is_system || (client&&!client.disabled_at) || (!client&&!allowHold))return;
+    if(client?.is_system || (!client&&!allowHold))return;
+    if(client&&!client.disabled_at)return true;
     const peer=await runtime.peerStatus(id);
     if(peer.state==='removed')return;
     if(client)await runtime.suspendPeer(id,actor);
     else if(peer.state==='active')await runtime.holdPeer(id);
   },pool,true);
+  // A lost COMMIT response must not strand an otherwise valid registration.
+  if(enabled&&runtime.isManagedPeer(id))schedulePeerActivation(id);
 }
 
 async function finishManagedClient(runtime:DirectoryRuntime,id:string,value:ClientInput,req:AdminRequest,res:Response,
@@ -601,8 +604,7 @@ async function finishManagedClient(runtime:DirectoryRuntime,id:string,value:Clie
   try{
     if(register)await register(assertCurrent);
     await assertCurrent();
-    // Registration and issuance are independent. Only verified first use can
-    // install the signing pointer, after the OAuth row is committed.
+    // Keep registration offline. Only schedule the proof after SQL commit.
     const peer=await runtime.peerStatus(id);
     if(peer.state!=='active'||peer.origin!=='https://'+value.hostname||!runtime.isManagedPeer(id))
       throw enrollment.changedClient();
@@ -617,6 +619,7 @@ async function finishManagedClient(runtime:DirectoryRuntime,id:string,value:Clie
         [req.adminSession!.userSub,id,JSON.stringify({fingerprint:current.fingerprint,origin:current.origin})]);
       return saved;
     },pool,true);
+    schedulePeerActivation(id,true);
     return res.status(201).json({client:decomposeRow(client),peer});
   }catch(error){
     await reconcileManagedAccess(runtime,id,req.adminSession!.userSub,true);
@@ -642,6 +645,7 @@ async function confirmDirectoryClient(runtime:DirectoryRuntime,req:AdminRequest,
     const stored=validateClientInput(decomposeRow(existing),true);
     if(existing.is_system||existing.disabled_at||Object.keys(stored.errors).length||JSON.stringify(value)!==JSON.stringify(stored.value))
       throw enrollment.changedClient();
+    if(!peer.ready)schedulePeerActivation(id);
     return res.status(201).json({client:decomposeRow(existing),peer});
   }
   if(runtime.peerIds().includes(id))throw enrollment.changedClient();
@@ -890,6 +894,7 @@ adminRouter.post('/admin/api/clients/:id/enable', requireCsrf, directoryWrite, a
       }
       await setClientEnabled(db,id,true);
     },pool,true);
+    if(resuming)schedulePeerActivation(id,true);
     kickDrain();res.status(204).end();
   } catch (error) {
     if(runtime&&resuming){

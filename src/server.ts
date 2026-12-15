@@ -1,5 +1,5 @@
 import {createMigrationAdmission} from './pqc/migrationAdmission.js';
-import {confirmDirectoryAdmission,initializePqTrust,currentPqRuntime,handlePqHttp,pqConfigurationDeclared,closePqTrust,forceClosePqTrust,startPqRotationScheduler,quiescePqRotationScheduler} from './pqcBootstrap.js';
+import {activationGate,confirmDirectoryAdmission,initializePqTrust,currentPqRuntime,handlePqHttp,pqConfigurationDeclared,closePqTrust,forceClosePqTrust,startPqSchedulers,quiescePqSchedulers} from './pqcBootstrap.js';
 import {applicationTrust} from './applicationTrust.js';
 import { brandRouter } from './branding.js';
 import {ServiceLifecycle,installShutdownSignals,safeLifecycleError} from './lifecycle.js';
@@ -41,7 +41,7 @@ import { setupGate, setupRouter, useDirectoryInstaller } from './routes/setup.js
 import { createPqInstall, freshInstallRequested, localSsoBinding, requireEmptyInstallation, canResumeBoundAccount } from './setup/pqInstall.js';
 import { resolveSetupState, isSetupComplete, isSetupConfigured } from './setup/state.js';
 import { ensureSetupToken, SETUP_TOKEN_FILE } from './setup/token.js';
-import { startEventPump,stopEventPump,settleEventPump } from './events.js';
+import { wakeActivatedEvents,startEventPump,stopEventPump,settleEventPump } from './events.js';
 import { sweepInvitations } from './registration.js';
 import { sweepEmailChanges, assertEmailChangeSchema } from './emailChange.js';
 import { drainInvitationMail, stopInvitationMail, settleInvitationMail } from './invitationMail.js';
@@ -59,7 +59,7 @@ const migrationAdmission=createMigrationAdmission('sso');
 let serverListening=false;
 let directoryOnly=false;
 const lifecycle=new ServiceLifecycle({
- quiesce:()=>{migrationAdmission.stop();quiescePqRotationScheduler();stopEventPump();stopInvitationMail();appIcons.stop();},
+ quiesce:()=>{migrationAdmission.stop();quiescePqSchedulers();stopEventPump();stopInvitationMail();appIcons.stop();},
  drain:async()=>{await migrationAdmission.settle();await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);await settleMailReservationCleanup();await closePqTrust();},
  close:async()=>{const results=await Promise.allSettled([closeS2SFetch(),pool.end(),redis.quit()]);if(results.some(result=>result.status==='rejected'))throw Error('Client cleanup failed.');},
  force:()=>{forceClosePqTrust();redis.disconnect();destroyS2SFetch();},
@@ -205,7 +205,7 @@ app.use(async (req, res) => {
 });
 
 async function main() {
-  await initializePqTrust();
+  await initializePqTrust(wakeActivatedEvents);
   await resolveSetupState();
   if (freshInstallRequested(process.env)) {
     const runtime = currentPqRuntime();
@@ -277,12 +277,12 @@ async function main() {
   lifecycle.every(sweepEmailChanges, 60 * 60 * 1000);
   let mailRunning=false;
   lifecycle.every(async()=>{if(mailRunning)return;mailRunning=true;try{await drainInvitationMail();}finally{mailRunning=false;}}, 2000);
-  startEventPump(); // boot drain + 60s retry sweep + archive pruning
-  if(serverListening&&!lifecycle.stopping)startPqRotationScheduler();
+  startEventPump(activationGate()); // boot drain + 60s retry sweep + archive pruning
+  if(serverListening&&!lifecycle.stopping)startPqSchedulers();
   },()=>{void lifecycle.stop(1);});
   lifecycle.listen(()=>app.listen(config.port, () => {
     serverListening=true;
-    if(!lifecycle.stopping&&!migrationAdmission.held())startPqRotationScheduler();
+    if(!lifecycle.stopping&&!migrationAdmission.held())startPqSchedulers();
     console.log(`DreamSSO listening on :${config.port} — issuer ${config.issuer} — ${signingStatus}`);
   }));
 }

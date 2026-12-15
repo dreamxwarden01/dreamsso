@@ -19,6 +19,7 @@ function fixture(options:{declared?:boolean;protocol?:number;issuer?:string;fail
  loadRuntimeTrustConfig:()=>({issuer:options.issuer??config.issuer,privateSealing:'aes-256-gcm',peers:[{issuer:'account'}]})},
  './pqc/runtime.js':{openPqRuntime:async(value:any)=>{opens++;authorize=value.authorizeManagedBusiness;assert.equal(value.serviceProfile,'sso');assert.equal(value.privateSealing.key.length,32);assert.equal(value.privateSealing.key.every((n:number)=>n===0xaa),true);if(options.failOpen)throw Error('corrupt floor');return runtime;}},
  './pqc/http.js':{createDirectoryHttpHandler:()=>async()=>true},
+ './pqc/activationScheduler.js':{createActivationScheduler:()=>({start(){},quiesce(){},async settle(){}})},
  './pqc/rotationScheduler.js':{createRotationScheduler:()=>({start(){schedulerStarted++;},quiesce(){schedulerStopped++;},async settle(){schedulerStopped++;}})},
  './pqc/stateFile.js':{killStateWriters(){},stopStateWriters:async()=>{stopped++;}}};
  const source=fs.readFileSync(new URL('../../src/pqcBootstrap.ts',import.meta.url),'utf8'),exports:any={};
@@ -31,8 +32,8 @@ test('required SSO PQ bootstrap is local, pins every peer to v2 and never silent
   const f=fixture(options);await assert.rejects(f.api.initializePqTrust());assert.equal(f.trust(),undefined);assert.equal(f.counts().legacyReads,0);assert.equal(f.counts().remoteReads,0);
  }
  const f=fixture();await f.api.initializePqTrust();assert.equal(f.counts().opens,1);assert.equal(f.counts().remoteReads,0);
- assert.equal(f.counts().schedulerStarted,0);f.api.startPqRotationScheduler();assert.equal(f.counts().schedulerStarted,1);
- f.api.quiescePqRotationScheduler();assert.equal(f.counts().schedulerStopped,1);
+ assert.equal(f.counts().schedulerStarted,0);f.api.startPqSchedulers();assert.equal(f.counts().schedulerStarted,1);
+ f.api.quiescePqSchedulers();assert.equal(f.counts().schedulerStopped,1);
  assert.equal((await f.trust().signer('account','event-envelope')).algorithm,'ML-DSA-65');assert.equal(f.counts().legacyReads,0);
  await f.trust().ownVerification('account','oidc-access-token');assert.equal(f.args()[0],'https://sso.invalid');assert.equal(f.args()[2].peer,'account');
  await f.api.closePqTrust();assert.equal(f.counts().closed,1);assert.equal(f.counts().stopped,1);

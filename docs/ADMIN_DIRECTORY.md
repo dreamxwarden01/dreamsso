@@ -40,13 +40,22 @@ For operator-managed records see [Directory operations](PQ_PEERS.md).
    through the trusted channel that supplied them. Replacement has separate
    requirements.
 4. **Awaiting first contact** means registration is complete. Configure the
-   RP and activate its signing key. The first business exchange checks signed
-   directory and readiness proofs before using the peer. If the RP is offline
-   or the proof fails, the exchange fails closed. A later request can retry.
-   **Refresh keys** lets an administrator run this check early.
+   RP and activate its signing key. DreamSSO checks the signed directory and
+   readiness proof in the background after registration or re-enabling.
+   Failed checks retry after 5, 10, 20 and 40 seconds, then once per minute
+   while the RP remains eligible. After restart, pending peers are rediscovered
+   and retry delays start over. Up to four background checks run concurrently.
+   **Refresh keys** runs an explicit check. A first login can also initiate or
+   join a check. Wait for **ML-DSA-65 · v2** before opening sign-in to users
+   with short client timeouts.
 5. **Pending registration** is reserved for an interrupted registration with
    only a pin. Complete the missing client fields to resume offline. The stored
    pin stays fixed. Finish role synchronization and test sign-in from the RP.
+
+While activation is pending, events remain queued in order without consuming
+delivery attempts. A verified signing key wakes the queue, preserving previous
+failures and retry deadlines. Once ready, ordinary signing, transport and
+receipt failures still count. Existing dead letters require separate review.
 
 ## Manage an existing registration
 

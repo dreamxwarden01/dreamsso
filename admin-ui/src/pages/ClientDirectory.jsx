@@ -148,7 +148,7 @@ export function DirectoryReview({ form, approval, setApproval, disabled, onField
           : <Fingerprint title={replace ? 'New fingerprint' : undefined} value={approval.fingerprint} showCopy={!replace} />}
         {!replace && <>
           <p>Registering pins this root to <b>{clientId}</b>. A different root requires a separate review.</p>
-          <p className="hint">DreamSSO checks the signing keys on first contact.</p>
+          <p className="hint">DreamSSO will check the signing keys in the background after registration.</p>
         </>}
       </div>}
     </div>
@@ -194,7 +194,7 @@ export default function ClientDirectory({ peer, isNew, showRefresh, onRefresh, l
       : isNew && peer.managed ? <p className="hint">Finish registration with the pinned root. The app can be offline.</p>
       : peer.rolloutState === 'paused' ? <p className="hint">Signing resumes once the app verifies the current key.</p>
       : peer.rolloutState === 'waiting' ? <p className="hint">This app is still using the previous signing key. DreamSSO will retry verification.</p>
-      : !peer.ready ? <p className="hint">{peer.managed || peer.replaceable ? 'DreamSSO will check the signing keys on first contact. You can also refresh them now.' : 'Activate the client’s signing key, then refresh the keys.'}</p>
+      : !peer.ready ? <p className="hint">{peer.managed || peer.replaceable ? 'DreamSSO checks the signing keys in the background. You can also check now.' : 'Activate the client’s signing key, then refresh the keys.'}</p>
       : isNew ? <p className="hint">Registration uses the pinned directory root.</p> : null}
     {showRefresh && <div className="form-actions">
       <button className="btn" type="button" onClick={refresh} disabled={locked}>Refresh keys</button>

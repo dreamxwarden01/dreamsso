@@ -28,8 +28,9 @@ protocol versions and signed back-channel event versions are separate.
    signing algorithm.
 5. Register the RP and pin its root in DreamSSO. Paste works before the
    RP listener starts. Fetch contacts only the HTTPS root resource.
-   Complete the RP's staged and active key checks. The first business exchange
-   verifies the pinned directory and active readiness before allowing use.
+   Complete the RP's staged and active key checks. After the registration
+   commits, SSO verifies the pinned directory and active readiness in the
+   background. First use can join this check. Queued events wait for success.
    The active responder must support client assertions, event envelopes,
    event receipts and access-state queries. Confirm role synchronization and
    a real login after commissioning. Admin registration does not require

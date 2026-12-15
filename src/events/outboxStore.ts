@@ -78,9 +78,10 @@ export interface PendingRow extends WireEvent { attempts: number; due: boolean }
 export interface DestinationClaim {
   clientId: string; token: string; uri: string | null; disabled: boolean; failures: number; events: PendingRow[];
 }
-export type Settlement = { kind: 'delivered' } | { kind: 'retry'; code: string; delayMs: number } | { kind: 'dead'; code: string } | { kind: 'paused' } | {kind:'isolate';code:string};
+export type Settlement = { kind: 'delivered' } | { kind: 'retry'; code: string; delayMs: number } | { kind: 'dead'; code: string }
+  | { kind: 'paused' } | { kind: 'awaiting_activation' } | { kind: 'isolate'; code: string };
 export interface DeliveryStore {
-  destinations(limit: number): Promise<string[]>;
+  destinations(limit: number, excluded?: readonly string[]): Promise<string[]>;
   claim(clientId: string): Promise<DestinationClaim | null>;
   renew(claim: DestinationClaim): Promise<boolean>;
   settle(claim: DestinationClaim, ids: readonly string[], outcome: Settlement): Promise<boolean>;
@@ -89,13 +90,15 @@ export interface DeliveryStore {
 export class PostgresOutboxStore implements DeliveryStore {
   constructor(private readonly database: pg.Pool) {}
 
-  async destinations(limit = 32): Promise<string[]> {
+  async destinations(limit = 32, excluded: readonly string[] = []): Promise<string[]> {
+    // Waiting peers must not take a slot in a bounded page of ready work.
     const { rows } = await this.database.query(
       `SELECT d.client_id FROM event_destinations d JOIN oauth_clients c USING(client_id)
        WHERE d.next_attempt_at<=now() AND (d.lease_until IS NULL OR d.lease_until<=clock_timestamp())
          AND c.disabled_at IS NULL AND NULLIF(btrim(c.events_uri),'') IS NOT NULL
+         AND d.client_id <> ALL($2::text[])
          AND EXISTS (SELECT 1 FROM event_outbox e WHERE e.target_client_id=d.client_id AND e.status='pending')
-       ORDER BY d.next_attempt_at,d.client_id LIMIT $1`, [Math.min(Math.max(limit, 1), 64)]);
+       ORDER BY d.next_attempt_at,d.client_id LIMIT $1`, [Math.min(Math.max(limit, 1), 64), excluded]);
     return rows.map(r => r.client_id as string);
   }
 
@@ -140,6 +143,15 @@ export class PostgresOutboxStore implements DeliveryStore {
   }
 
   async settle(claim: DestinationClaim, ids: readonly string[], outcome: Settlement): Promise<boolean> {
+    if (outcome.kind === 'awaiting_activation') {
+      // The activation scheduler owns this wait. Drop only our live lease,
+      // preserving any previous delivery failure, deadline and FIFO position.
+      const { rowCount } = await this.database.query(
+        `UPDATE event_destinations SET lease_token=NULL,lease_until=NULL
+         WHERE client_id=$1 AND lease_token=$2 AND lease_until>clock_timestamp()`,
+        [claim.clientId, claim.token]);
+      return rowCount === 1;
+    }
     const db = await this.database.connect();let discard=false;
     try {
       await db.query('BEGIN');
@@ -194,6 +206,8 @@ export const backoffMs = (failures: number, random = Math.random): number =>
 
 export interface DeliveryDependencies {
   store: DeliveryStore;
+  awaitingActivation?(clientId: string): boolean;
+  deferPendingActivation?(clientId: string, error: unknown): boolean;
   protocol?(clientId:string):1|2;
   permanentEncodingFailure?(error:unknown):boolean;
   sign(clientId: string, events: readonly WireEvent[], protocol:1|2): Promise<string>;
@@ -225,6 +239,12 @@ export async function deliverDestination(deps: DeliveryDependencies, clientId: s
     await deps.store.settle(claim, claim.events.map(event => event.id), { kind: 'paused' });
     return false;
   }
+  // Selection is a snapshot. A new root or first contact may still be
+  // pending when we acquire the lease, including on a follow-up FIFO claim.
+  if (deps.awaitingActivation?.(clientId)) {
+    await deps.store.settle(claim, [], { kind: 'awaiting_activation' });
+    return false;
+  }
   const batch = boundedBatch(claim.events);
   if (!batch.length) {
     if (claim.events[0]?.due) await deps.store.settle(claim, [claim.events[0].id], { kind: 'dead', code: 'event_too_large' });
@@ -235,6 +255,10 @@ export async function deliverDestination(deps: DeliveryDependencies, clientId: s
   let token: string;
   try { token = await deps.sign(clientId, batch, protocol); }
   catch (error) {
+    if (deps.deferPendingActivation?.(clientId, error)) {
+      await deps.store.settle(claim, [], { kind: 'awaiting_activation' });
+      return false;
+    }
     const malformed=protocol===2&&deps.permanentEncodingFailure?.(error)===true;
     await deps.store.settle(claim,ids,malformed&&batch.length===1?{kind:'dead',code:'event_encoding_invalid'}
       :malformed?{kind:'isolate',code:'event_encoding_split'}:{kind:'retry',code:'signing_failed',delayMs:backoffMs(claim.failures+1,deps.random)});

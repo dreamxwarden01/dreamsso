@@ -141,6 +141,7 @@ export interface RuntimePublisher extends Partial<Pick<LocalPublisher,'scopedVie
 export interface RuntimePorts {
   links?:ScopedLinks;
   authorizeManagedBusiness?:(issuer:string,origin:string)=>Promise<void>;
+  onPeerActivated?:(issuer:string)=>void;
   serviceProfile: ServiceProfile;
   config: RuntimeTrustConfig;
   origin: string;
@@ -444,7 +445,9 @@ export class PqRuntime {
           original.pin.anchor.publicKey.kid,original.accessGeneration??'0');
       });
     }
-    guard();return proof;
+    guard();
+    if(original?.signingKid===null)this.#ports.onPeerActivated?.(id);
+    return proof;
   }
   async retirePeer(id:string,actor:string){
     this.open();
@@ -466,9 +469,21 @@ export class PqRuntime {
     requirePqc(now.bootId===proof.verifiedBootId && age>=0 && age<=30_000 &&
       proof.requester.build===this.serving.build&&proof.requester.instance===this.serving.instance,'managed_proof_stale');
   }
-  // First business use, never registration or a background timer. Readiness
-  // traffic itself must bypass this path so the two peers can bootstrap.
-  async #ensureBusiness(id:string,local?:Awaited<ReturnType<LocalPublisher['readForSigning']>>) {
+  /** A queue hint only. The live OAuth binding and signed proof are checked
+   * separately before any contact and again before committing issuance. */
+  awaitingActivation(id:string):boolean {
+    const managed=this.#ports.links?.managed;
+    if(!this.#rollout||!managed?.has(id)||memberState(this.#membership,id)!=='active')return false;
+    const row=managed.read(id).value;
+    return !row.suspendedBy&&!row.retiredBy&&row.signingKid===null;
+  }
+  async activatePending(id:string):Promise<void> {
+    this.open();
+    if(this.awaitingActivation(id))await this.#ensureBusiness(id);
+  }
+  // The worker and first business use share a proof. Readiness itself must
+  // bypass this path so the two peers can bootstrap.
+  async #ensureBusiness(id:string,local?:Awaited<ReturnType<LocalPublisher['readForSigning']>>,delivery=false) {
     if(!this.#rollout)return;
     const view=local??await this.#rollout.view();
     const managed=this.#ports.links!.managed!;
@@ -477,6 +492,9 @@ export class PqRuntime {
     // RPCs on a paused link may recover only through a new active proof.
     const paused=view.rollout&&this.#rollout.state(view,id,row)==='paused';
     if(!paused&&(!row||row.signingKid!==null))return;
+    // A re-enable may have invalidated the signer since the outbox claim.
+    // Leave first contact for an unassigned signer to the activation worker.
+    if(delivery&&row?.signingKid===null)throw new PqcValidationError('managed_activation_pending');
     if(row)requirePqc(this.#ports.authorizeManagedBusiness,'managed_not_ready');
     await this.#rollout.contact(id,paused?view.rollout!.operationId:undefined);
     this.#requireBusiness(id);
@@ -689,7 +707,7 @@ export class PqRuntime {
     if(!view)await this.#ports.publisher.readPublic();
     if (purpose !== 'key-readiness') {
       await this.#ownClient.getBusinessDirectory(this.issuer);
-      await this.#ensureBusiness(peer,view);
+      await this.#ensureBusiness(peer,view,purpose==='event-envelope');
     }
     if(this.isManagedPeer(peer)){
       const guard=this.#guard(peer);
@@ -996,6 +1014,7 @@ export function runtimeStatePaths(directory: string, issuer: string) {
 export interface OpenPqRuntimeOptions {
   registration?: ScopedTransport;
   authorizeManagedBusiness?:NonNullable<RuntimePorts['authorizeManagedBusiness']>;
+  onPeerActivated?:RuntimePorts['onPeerActivated'];
   /** Trusted startup option; ordinary launchers use the required deployment env. */
   hostTimeReadyFile?: string;
   serviceProfile: ServiceProfile;
@@ -1068,6 +1087,7 @@ export async function openPqRuntime(options: OpenPqRuntimeOptions): Promise<PqRu
     runtime = new PqRuntime({ serviceProfile: options.serviceProfile, config, origin: options.origin, serving, publisher, publisherFloor, floors, clock, rotation,
       transport: options.transport, channelForPurpose: options.channelForPurpose,
       ...(options.authorizeManagedBusiness?{authorizeManagedBusiness:options.authorizeManagedBusiness}:{}),
+      ...(options.onPeerActivated?{onPeerActivated:options.onPeerActivated}:{}),
       confirmClock, links, dispose: () => { if (sealing.mode === 'aes-256-gcm') sealing.key.fill(0); } });
     await runtime.initializeLocal(); return runtime;
   } catch (error) { if (sealing.mode === 'aes-256-gcm') sealing.key.fill(0); throw error; }

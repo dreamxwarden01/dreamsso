@@ -103,8 +103,9 @@ case. A previously retired root cannot be re-registered under another ID.
 
 Switch the RP's directory service to the verified new state. Keep its business
 listener closed. Enable the client in Admin to reopen signed exchanges, then
-finish the RP's signing-key activation. Run **Refresh keys** or verify a signed
-role synchronization receipt before admitting normal login.
+finish the RP's signing-key activation. SSO checks readiness in the background.
+Wait for **ML-DSA-65 · v2** or run **Refresh keys** and verify a signed role
+synchronization receipt before admitting normal login.
 Check application roles and a fresh sign-in. If verification fails, keep the
 client disabled until the new binding has been reconciled.
 

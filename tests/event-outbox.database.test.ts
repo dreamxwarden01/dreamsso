@@ -28,10 +28,41 @@ test('durable outbox transactions, FIFO and lease CAS in isolated PostgreSQL', a
     await admin.query(`CREATE SCHEMA ${schema}`);
     await database.query((await readFile(new URL('../db/schema.sql', import.meta.url), 'utf8')).replace(/^CREATE EXTENSION[^\n]*$/gm, ''));
     await database.query(await readFile(new URL('../db/migrations/001-role-event-consistency.sql', import.meta.url), 'utf8'));
-    for (const client of ['rollback', 'lease', 'retry', 'delayed', 'network', 'concurrent', 'legacy', 'conflict']) {
+    for (const client of ['rollback', 'lease', 'retry', 'delayed', 'network', 'concurrent', 'legacy', 'conflict', 'waiting', 'ready']) {
       await database.query("INSERT INTO oauth_clients(client_id,name,redirect_uris,events_uri) VALUES($1,$1,'{}',$2)",
         [client, 'https://rp.example.invalid/backchannel/events']);
     }
+
+    await t.test('waiting peers yield their page slot and lease without losing real retry history', async () => {
+      const [first] = await enqueue('waiting', { n: 1 }), [second] = await enqueue('waiting', { n: 2 });
+      await enqueue('ready');
+      await database.query("UPDATE event_outbox SET attempts=49,last_error_code='delivery_failed' WHERE id=$1", [first]);
+      await database.query(`UPDATE event_destinations SET next_attempt_at=now()-interval '1 minute',
+        failures=49,last_outcome_code='delivery_failed',last_outcome_at=now() WHERE client_id='waiting'`);
+      const snapshot = async () => ({
+        rows: (await database.query("SELECT * FROM event_outbox WHERE target_client_id='waiting' ORDER BY sequence")).rows,
+        destination: (await database.query("SELECT * FROM event_destinations WHERE client_id='waiting'")).rows[0],
+      });
+      const before = await snapshot();
+      assert.deepEqual(await store.destinations(1), ['waiting']);
+      assert.deepEqual(await store.destinations(1, ['waiting']), ['ready']);
+      assert.deepEqual(await store.destinations(1, ['waiting', 'ready']), []);
+      const deps = { store, async sign() { return 'fixture'; }, async send() { return 204; } };
+      assert.equal(await deliverDestination({ ...deps, awaitingActivation: () => true }, 'waiting'), false);
+      assert.deepEqual(await snapshot(), before);
+      assert.equal(await deliverDestination(deps, 'ready'), true);
+      assert.deepEqual(await store.destinations(1, ['waiting']), []);
+      assert.deepEqual(await store.destinations(1), ['waiting']);
+      const sent: string[] = [];
+      const resumed = { ...deps, async sign(_id: string, events: readonly { id: string }[]) {
+        sent.push(...events.map(e => e.id));return 'fixture';
+      } };
+      assert.equal(await deliverDestination(resumed, 'waiting'), true);
+      assert.deepEqual(sent, [first]);
+      assert.equal(await deliverDestination(resumed, 'waiting'), true);
+      assert.deepEqual(sent, [first, second]);
+      assert.deepEqual((await snapshot()).rows.map(r => [r.status, r.attempts]), [['delivered', 49], ['delivered', 0]]);
+    });
 
     await t.test('enqueue rollback leaves no intent or destination; bigint and ID remain immutable', async () => {
       const id = crypto.randomUUID();
@@ -53,7 +84,9 @@ test('durable outbox transactions, FIFO and lease CAS in isolated PostgreSQL', a
       assert.equal(await store.claim('lease'), null);
       await database.query("UPDATE event_destinations SET lease_until=clock_timestamp()-interval '1 second' WHERE client_id='lease'");
       assert.equal(await store.renew(first), false);
+      assert.equal(await store.settle(first, [], { kind: 'awaiting_activation' }), false);
       const second = await store.claim('lease');assert.ok(second);assert.notEqual(first.token, second.token);
+      assert.equal(await store.settle(first, [], { kind: 'awaiting_activation' }), false);
       assert.equal(await store.settle(first, [id], { kind: 'delivered' }), false);
       assert.equal((await database.query('SELECT status FROM event_outbox WHERE id=$1', [id])).rows[0].status, 'pending');
       assert.equal(await store.settle(second, [id], { kind: 'delivered' }), true);

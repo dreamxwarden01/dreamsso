@@ -131,6 +131,47 @@ test('immediate draining stops at the first rejection or lease loss, without ano
   }
 });
 
+test('an activation wait stops this drain before batching and resumes with the same FIFO prefix', async () => {
+  const store = new FakeStore();
+  store.current.events = [row(), row(ID2)];
+  let waiting = true, signed = 0, sends = 0;
+  const deps = {
+    store, protocol: () => 2 as const,
+    awaitingActivation: (id: string) => id === 'rp' && waiting,
+    async sign(_id: string, events: readonly WireEvent[]) {
+      signed++;
+      assert.deepEqual(events.map(e => e.id), [ID, ID2]);
+      return 'fixture';
+    },
+    async send() { sends++;return { result: 'completed' as const }; },
+  };
+  await drainDestination(deps, 'rp');
+  assert.equal(signed, 0);assert.equal(sends, 0);
+  assert.deepEqual(store.settled, [{ ids: [], outcome: { kind: 'awaiting_activation' } }]);
+  waiting = false;
+  assert.equal(await deliverDestination(deps, 'rp'), true);
+  assert.equal(signed, 1);assert.equal(sends, 1);
+  assert.deepEqual(store.settled[1], { ids: [ID, ID2], outcome: { kind: 'delivered' } });
+});
+
+test('only an explicit activation wait during signing releases a claim without a retry', async () => {
+  const store = new FakeStore();
+  const pending = new Error('synthetic activation wait');
+  let failure = pending, sends = 0;
+  const deps = {
+    store, protocol: () => 2 as const, random: () => 0,
+    awaitingActivation: () => false,
+    deferPendingActivation: (id:string, error: unknown) => id==='rp' && error === pending,
+    async sign() { throw failure; }, async send() { sends++;return 204; },
+  };
+  assert.equal(await deliverDestination(deps, 'rp'), false);
+  assert.deepEqual(store.settled[0], { ids: [], outcome: { kind: 'awaiting_activation' } });
+  failure = new Error(pending.message);
+  assert.equal(await deliverDestination(deps, 'rp'), false);
+  assert.deepEqual(store.settled[1], { ids: [ID], outcome: { kind: 'retry', code: 'signing_failed', delayMs: 60_000 } });
+  assert.equal(sends, 0);
+});
+
 test('missing endpoint pauses; a ready oversized oldest row dead-letters without bypassing or HTTP', async () => {
   const store = new FakeStore();let signs = 0;
   const deps = { store, async sign() { signs++;return 'signed'; }, async send() { throw new Error('unexpected HTTP'); } };
@@ -138,8 +179,10 @@ test('missing endpoint pauses; a ready oversized oldest row dead-letters without
   assert.deepEqual(store.settled[0].outcome, { kind: 'paused' });
   store.current.uri = 'https://rp.example.invalid/events';
   store.current.events = [row(ID, { text: 'x'.repeat(EVENT_BYTES_MAX) }), row(ID2)];
+  await deliverDestination({ ...deps, awaitingActivation: () => true }, 'rp');
+  assert.deepEqual(store.settled[1].outcome, { kind: 'awaiting_activation' });
   await deliverDestination(deps, 'rp');
-  assert.deepEqual(store.settled[1], { ids: [ID], outcome: { kind: 'dead', code: 'event_too_large' } });
+  assert.deepEqual(store.settled[2], { ids: [ID], outcome: { kind: 'dead', code: 'event_too_large' } });
   assert.equal(signs, 0);
 });
 

@@ -4,6 +4,7 @@ import { SignJWT, decodeProtectedHeader } from 'jose';
 import { pool } from './db.js';
 import { redis } from './redis.js';
 import { applicationTrust } from './applicationTrust.js';
+import type { ActivationGate } from './pqc/activationScheduler.js';
 import { signSelected } from './signaturePolicy.js';
 import { s2sFetch } from './s2sFetch.js';
 import { config } from './config.js';
@@ -36,6 +37,8 @@ const DEBOUNCE_MS = 2000;
 const SWEEP_MS = 60_000;
 let debounce: NodeJS.Timeout | null = null;
 let draining = false;
+let requested = false;
+let activation: ActivationGate | undefined;
 let started = false;
 let stopping = false;
 const activeTasks = new ActiveTasks();
@@ -44,22 +47,37 @@ const report = (code: string): void => { console.warn(`event pump: ${code}`); };
 
 export function kickDrain(): void {
   if (stopping || debounce) return;
+  scheduleDrain(DEBOUNCE_MS);
+}
+
+/** An activation can make a whole destination eligible in one commit. */
+export function wakeActivatedEvents(): void {
+  if (stopping || !started) return;
+  if (draining) { requested = true; return; }
+  if (debounce) clearTimeout(debounce);
+  scheduleDrain(0);
+}
+
+function scheduleDrain(delay: number): void {
   debounce = setTimeout(() => {
     debounce = null;
     if (!stopping) void activeTasks.track(drainAll()).catch(() => report('drain_failed'));
-  }, DEBOUNCE_MS);
+  }, delay);
   debounce.unref?.();
 }
 
 export async function drainAll(): Promise<void> {
-  if (stopping || draining) return;
+  if (stopping) return;
+  if (draining) { requested = true; return; }
   draining = true;
   try {
     const store = new PostgresOutboxStore(pool);
-    const destinations = await store.destinations(32);
+    const destinations = await store.destinations(32, activation?.excluded());
     for (let i = 0; i < destinations.length && !stopping; i += 4) {
       const results = await Promise.allSettled(destinations.slice(i, i + 4).map(clientId => drainDestination({
         store,
+        awaitingActivation: activation?.awaitingActivation,
+        deferPendingActivation: activation?.deferPendingActivation,
         stopping: () => stopping,
         protocol:backchannelProtocol,
         permanentEncodingFailure:error=>error instanceof ProtocolV2Error&&['payload_bounds','invalid_json','invalid_events','invalid_token'].includes(error.code),
@@ -95,8 +113,12 @@ export async function drainAll(): Promise<void> {
     }
     // Backoff and active leases are filtered in SQL, so successful overflow
     // continues after debounce without spinning on failed destinations.
-    if (!stopping && (await store.destinations(1)).length) kickDrain();
-  } finally { draining = false; }
+    if (!stopping && (await store.destinations(1, activation?.excluded())).length) kickDrain();
+  } finally {
+    draining = false;
+    // A wake can arrive while another destination is still in flight.
+    if (requested) { requested = false; wakeActivatedEvents(); }
+  }
 }
 
 const legacyRedis: LegacyRedis = {
@@ -136,8 +158,9 @@ async function cleanupArchive(): Promise<void> {
     SELECT client_id,request_id FROM event_recoveries WHERE created_at<now()-interval '7 days' LIMIT 1000)`);
 }
 
-export function startEventPump(): void {
+export function startEventPump(gate?: ActivationGate): void {
   if (started || stopping) return;
+  activation = gate;
   started = true;
   const sweep = (): void => {
     if (stopping) return;

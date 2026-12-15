@@ -43,7 +43,7 @@ async function fixture(){
     fetched:{keys:[key]} as unknown,pin:oldPin,replacements:0,rotations:0,
     records:[] as string[],audit:[] as Array<{target:string,action:string,detail:any}>,
     beforeSwitch:()=>{},beforeRotation:()=>{},beforePrepare:()=>{},legacyBusy:false,rotationError:null as string|null,failStatus:false,sessionIds:['synthetic-1','synthetic-2'],
-    failInsert:false,failEnable:false,loseReply:false,locked:false,client:null as any,peer:null as any};
+    scheduled:[] as string[],failInsert:false,failEnable:false,loseReply:false,locked:false,client:null as any,peer:null as any};
   const held=new Map<string,string>([['admin:csrf:session',csrf]]);
   const redis={async get(key:string){return held.get(key)??null;},
    async set(key:string,value:string){held.set(key,value);return 'OK';},
@@ -179,7 +179,12 @@ async function fixture(){
     '../oidc/stepupPolicy.js':{acceptedStepupMethods:async()=>({accepted:['passkey']}),
       stepupSatisfies:(_methods:any,_method:any,fresh:boolean)=>fresh},
     '../rbac/index.js':{hasPerm:async()=>state.authorized},'../settings.js':{getSetting:async()=> 'false'},
-    '../pqcBootstrap.js':{currentPqRuntime:()=>runtime},
+    '../pqcBootstrap.js':{currentPqRuntime:()=>runtime,schedulePeerActivation:(key:string)=>{
+      assert.equal(state.locked,false);
+      assert.equal(state.client?.client_id,key);
+      assert.ok(!state.client.disabled_at);
+      state.scheduled.push(key);
+    }},
     '../rootReplacement.js':replacement,'../pqc/preparedRotation.js':{operationId},
     '../directoryEnrollment.js':{...enrollment,async resolvePin(parsed:any){
       state.reads++;if(state.invalidateAfterProof)state.authorized=false;
@@ -274,6 +279,7 @@ test('offline Paste validates locally and is idempotent without a review, URL fe
  assert.equal(state.confirmed,0);
  const result=await request('POST',clients,input);
  assert.equal(result.status,201);assert.equal(result.body.peer.ready,false);
+ assert.deepEqual(state.scheduled,[id]);
  assert.equal((await request('POST',clients,input)).status,201);
  assert.equal((await request('POST',clients,{...input,directory:{...input.directory,jwks:(await material()).directoryPublic}})).status,409);
  assert.equal(state.confirmed,1);assert.equal(state.reads,0);
@@ -289,6 +295,7 @@ test('dynamic retirement requires explicit pending intent or a disabled client a
  assert.equal(state.removals,0);
  assert.equal((await request('POST',detail+'/enable')).status,204);
  assert.equal(state.client.disabled_at,null);assert.equal(state.resumed,1);assert.equal(state.peer.state,'active');
+ assert.deepEqual(state.scheduled,[id,id]);
  await request('POST',detail+'/disable');
  assert.equal((await request('DELETE',detail)).status,204);
  assert.equal(state.removals,1);assert.equal(state.client,null);
@@ -321,9 +328,11 @@ test('failed OAuth registration holds issuance on the pinned pending record, but
  const command=await f.reviewed();
  assert.ok((await request('POST',clients,command)).status>=400);
  assert.equal(state.holds,1);assert.equal(state.peer.ready,false);assert.equal(state.client,null);
+ assert.deepEqual(state.scheduled,[]);
  state.failInsert=false;state.loseReply=true;
  assert.ok((await request('POST',clients,draft)).status>=400);
  assert.equal(state.holds,1);assert.equal(state.peer.ready,false);assert.equal(state.client.client_id,id);
+ assert.deepEqual(state.scheduled,[id]);
  assert.equal((await request('POST',clients,command)).status,201);
 });
 
