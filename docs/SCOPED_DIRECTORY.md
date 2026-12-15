@@ -65,6 +65,19 @@ direction, phase, key, serving instance and snapshot digest. A new acceptance
 cannot use a staged responder key. A missing, stale or weaker proof fails.
 The cap on a single response still applies.
 
+## Signed request accounting
+
+Use the matching HTTP handler, runtime and scoped links from the same release.
+The service limits aggregate work before verification. Only an authenticated
+request can use a peer's signed request allowance. Challenges and readiness
+share the same scoped allowance for that peer.
+
+If a custom adapter wraps `answerScopedChallenge` or `answerReadiness`, forward
+the second argument (`admit`) to the runtime. Call it exactly once with the
+verified requester after validation and before signing a response. Propagate
+any error to the handler. Missing admission prevents a successful response.
+The wire format and the legacy JSON challenge remain unchanged.
+
 ## Rollout and storage
 
 The service verifies a scoped response under the existing independent root

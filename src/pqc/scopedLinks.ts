@@ -103,10 +103,11 @@ export class ScopedLinks {
     const transport=this.#options.registration?.(origin);
     requirePqc(transport,'directory_transport_unavailable');return transport;
   }
-  async answer(token:string){
+  async answer(token:string, admit?: (verifiedPeer: string) => void){
     const id=candidateIssuer(token),{config,clock,publisher}=this.#options;
     const binding=this.binding(id);
     const request=await this.#verifier.verify(token,validateAnchor(this.pin(id).anchor),config.issuer,()=>clock.read());
+    admit?.(request.requester);
     const state=await publisher.readPublic();
     requirePqc(this.managed?.has(id)||state.peers[id]?.policy==='pq_only','directory_scope_mismatch');
     const result=await publisher.answerScoped(request);

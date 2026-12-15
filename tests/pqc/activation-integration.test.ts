@@ -74,8 +74,10 @@ async function fixture(t: test.TestContext) {
     const challenges = new ChallengeBook();
     const pending = challenges.issue(issuer, id, clock.read(), 2);
     const challenge = await signRequest(pending.request, pin.anchor, keys.directory.privateKey, clock.read());
-    const view = await verifyDirectoryReply(await sso.answerScopedChallenge(challenge),
+    const admitted: string[] = [];
+    const view = await verifyDirectoryReply(await sso.answerScopedChallenge(challenge, peer => admitted.push(peer)),
       { clock, anchor: config.ownAnchor, challenges, pending });
+    assert.deepEqual(admitted, [id]);
     const floors = new MemoryFloors();
     await persistReceiverFloor(view, floors, clock);
     const proof = await verifyReadinessRequest(String(init.body), { directory: view, floors, clock,

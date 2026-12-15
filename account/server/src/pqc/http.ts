@@ -16,8 +16,8 @@ export interface DirectoryHttpRuntime {
   hasPeer(issuer: string): boolean;
   answerChallenge(value: unknown): Promise<string>;
   isManagedPeer?(issuer: string): boolean;
-  answerScopedChallenge?(token: string): Promise<string>;
-  answerReadiness(token: string): Promise<string>;
+  answerScopedChallenge?(token: string, admit: (verifiedPeer: string) => void): Promise<string>;
+  answerReadiness(token: string, admit: (verifiedPeer: string) => void): Promise<string>;
   publicRootJwks?(): ReturnType<typeof rootJwks> | Promise<ReturnType<typeof rootJwks>>;
   publicJwks(): ReturnType<PqRuntime['publicJwks']>;
 }
@@ -101,9 +101,21 @@ function minuteBudget(now: () => number, maximum: number, perPeer = maximum) {
   };
 }
 
-/** Mount before business body parsers, setup gates and authentication middleware.
- * Requester names select a bounded rate bucket only. The runtime must verify
- * the JWS using the pin for that requester before signing a scoped directory. */
+// The runtime calls admit synchronously after verification and before signing.
+// A runtime missing the hook must not return an unmetered successful reply.
+async function verifiedReply(candidate: string, charge: (peer: string) => void,
+  answer: (admit: (verifiedPeer: string) => void) => Promise<string>): Promise<string> {
+  let admitted = false;
+  const output = await answer(verifiedPeer => {
+    requirePqc(!admitted && verifiedPeer === candidate, 'directory_admission_mismatch');
+    charge(verifiedPeer);
+    admitted = true;
+  });
+  requirePqc(admitted, 'directory_admission_missing');
+  return output;
+}
+
+/** Mount before business body parsers, setup gates and authentication middleware. */
 export function createDirectoryHttpHandler(options: DirectoryHttpOptions):
   (request: IncomingMessage, response: ServerResponse) => Promise<boolean> {
   const runtime = options.runtime, now = options.now ?? (() => performance.now());
@@ -123,7 +135,10 @@ export function createDirectoryHttpHandler(options: DirectoryHttpOptions):
   const inspectJson = minuteBudget(now, 2 * globalLimit);
   const inspectChallenge = minuteBudget(now, 2 * scopedLimit);
   const inspectReadiness = minuteBudget(now, 2 * (globalLimit + scopedLimit));
-  const inspectLegacyProof = minuteBudget(now, globalLimit, peerLimit);
+  // Keep the aggregate verification ceilings even for rejected proofs.
+  // Unverified names never select a signed request's per-peer bucket.
+  const inspectLegacyProof = minuteBudget(now, globalLimit);
+  const inspectScopedProof = minuteBudget(now, scopedLimit);
 
   return async (request, response) => {
     const route = request.url;
@@ -176,9 +191,10 @@ export function createDirectoryHttpHandler(options: DirectoryHttpOptions):
       } else if (route === DIRECTORY_CHALLENGE_PATH) {
         let peer;
         try { peer = candidateIssuer(text); } catch { throw new HttpFault(400, 'request_invalid'); }
-        if (!runtime.answerScopedChallenge || peer === runtime.issuer) throw new HttpFault(400, 'request_invalid');
-        scoped(runtime.hasPeer(peer) ? peer : '<unknown>');
-        try { output = await runtime.answerScopedChallenge(text); }
+        if (!runtime.answerScopedChallenge || peer === runtime.issuer || !runtime.hasPeer(peer))
+          throw new HttpFault(400, 'request_invalid');
+        inspectScopedProof();
+        try { output = await verifiedReply(peer, scoped, admit => runtime.answerScopedChallenge!(text, admit)); }
         catch (error) {
           if ((error as {code?:unknown} | null)?.code === 'ERR_JWS_SIGNATURE_VERIFICATION_FAILED')
             throw new HttpFault(400, 'request_invalid');
@@ -193,14 +209,11 @@ export function createDirectoryHttpHandler(options: DirectoryHttpOptions):
           peer = principal(decodeJwt(text).iss);
           version = header.typ === SCOPED_READINESS_REQUEST_TYPE ? 2 : 1;
         } catch { throw new HttpFault(400, 'request_invalid'); }
-        if (peer === runtime.issuer) throw new HttpFault(400, 'request_invalid');
-        if (version === 1 && (runtime.isManagedPeer?.(peer) || !runtime.hasPeer(peer))) throw new HttpFault(400, 'request_invalid');
-        if (version === 2) scoped(runtime.hasPeer(peer) ? peer : '<unknown>');
-        else inspectLegacyProof(peer);
-        output = await runtime.answerReadiness(text);
-        // Forged v1-looking JOSE traffic must not consume a legacy peer's
-        // challenge budget. This is charged only after signature verification.
-        if (version === 1) legacy(peer);
+        if (peer === runtime.issuer || !runtime.hasPeer(peer) || (version === 1 && runtime.isManagedPeer?.(peer)))
+          throw new HttpFault(400, 'request_invalid');
+        if (version === 2) inspectScopedProof();
+        else inspectLegacyProof();
+        output = await verifiedReply(peer, version === 2 ? scoped : legacy, admit => runtime.answerReadiness(text, admit));
       }
       const maximum = route === DIRECTORY_CHALLENGE_PATH ? MAX_DIRECTORY_TOKEN_BYTES : MAX_READINESS_TOKEN_BYTES;
       if (typeof output !== 'string' || Buffer.byteLength(output) > maximum) throw new HttpFault(503, 'trust_unavailable');

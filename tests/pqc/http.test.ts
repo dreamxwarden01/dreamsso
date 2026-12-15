@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { CompactSign } from 'jose';
-import { rootJwks, ROOT_JWKS_PATH, RequestVerifier, signRequest } from '../../src/pqc/scopedChallenge.js';
+import { candidateIssuer, rootJwks, ROOT_JWKS_PATH, RequestVerifier, signRequest } from '../../src/pqc/scopedChallenge.js';
 import { advancePublisherFloor, persistReceiverFloor } from '../../src/pqc/policy.js';
 import { scopedDirectorySnapshot, MAX_SIGNED_CHALLENGE_BYTES } from '../../src/pqc/schema.js';
 import { signDirectoryReply } from '../../src/pqc/directory.js';
@@ -144,7 +144,7 @@ test('HTTP public JWKS manually projects keys; exceptions and malicious DTOs nev
   const f = await runtimePair(); t.after(f.close);
   let fault = false, malformed = false;
   const app = await server({ runtime: { issuer: f.a.issuer, hasPeer: value => f.a.runtime.hasPeer(value),
-    answerReadiness: token => f.a.runtime.answerReadiness(token), answerChallenge: value => f.a.runtime.answerChallenge(value),
+    answerReadiness: (token,admit) => f.a.runtime.answerReadiness(token,admit), answerChallenge: value => f.a.runtime.answerChallenge(value),
     publicJwks: async () => {
       if (fault) throw Object.assign(new Error('SECRET_INTERNAL_REASON'), { key: 'SECRET_KEY_BYTES' });
       if (malformed) return { keys: [{ ...f.a.keys.operationalPublic, priv: 'SECRET_KEY_BYTES' }] };
@@ -176,7 +176,7 @@ test('the public bootstrap returns only one directory key and has a separate bud
   const anchor={issuer:f.a.issuer,epoch:'1',publicKey:f.a.keys.directoryPublic};
   let malformed=false;
   const runtime={issuer:f.a.issuer,hasPeer:(peer:string)=>f.a.runtime.hasPeer(peer),
-    publicJwks:()=>f.a.runtime.publicJwks(), answerReadiness:(token:string)=>f.a.runtime.answerReadiness(token),
+    publicJwks:()=>f.a.runtime.publicJwks(), answerReadiness:(token:string,admit:(id:string)=>void)=>f.a.runtime.answerReadiness(token,admit),
     answerChallenge:(value:unknown)=>f.a.runtime.answerChallenge(value),
     publicRootJwks:()=>({...rootJwks(anchor),extra:'not for release',keys:[malformed?{...anchor.publicKey,priv:'fixture'}:anchor.publicKey]})};
   const app=await server({runtime,rootPerMinute:2,publicPerMinute:1});t.after(app.close);
@@ -210,16 +210,18 @@ test('signed challenge and readiness use the protected routes and distinct quota
     const floors=new MemoryFloors();await persistReceiverFloor(directory,floors,clock);
     return {directory,floors,clock};
   };
-  let attempts=0;
+  let attempts=0, replies=0;
   const runtime={issuer,hasPeer:(id:string)=>id===peer||id==='old-app',isManagedPeer:(id:string)=>id===peer,
     publicJwks:async()=>({keys:[]}),answerChallenge:async()=>{attempts++;return 'legacy.response.token';},
-    async answerScopedChallenge(token:string){
+    async answerScopedChallenge(token:string,admit:(id:string)=>void){
       const request=await verifier.verify(token,rpAnchor,issuer,()=>clock.read());
+      admit(request.requester);replies++;
       return signDirectoryReply(view,request,{issuer,anchorEpoch:'1',publicKey:keys.directoryPublic,key:keys.directory.privateKey,
         serving:service},floor,Math.floor(clock.read().wallTimeMs/1000));
     },
-    async answerReadiness(token:string){
+    async answerReadiness(token:string,admit:(id:string)=>void){
       const request=await verifyReadinessRequest(token,{...await delivery(),expectedIssuer:peer,expectedAudience:issuer,expectedRequester:rp});
+      admit(request.issuer);replies++;
       return signReadinessReply(request,view,floor,{issuer,publicKey:keys.operationalPublic,key:keys.operational.privateKey},service);
     }};
   const app=await server({runtime,globalPerMinute:4,peerPerMinute:3,scopedPerMinute:3});t.after(app.close);
@@ -248,6 +250,37 @@ test('signed challenge and readiness use the protected routes and distinct quota
   assert.equal((await jose(DIRECTORY_CHALLENGE_PATH,'x'.repeat(MAX_SIGNED_CHALLENGE_BYTES+1))).status,413);
   assert.equal((await json({...legacy,requester:'old-app'})).status,200);
   assert.equal(attempts,1);
+
+  // Simulate verifier failures on both paths, using the same local fixtures.
+  // Only the two accepted proofs can consume the shared peer allowance.
+  let decision:'reject'|'missing'|'mismatch'|'accept'='reject';
+  const rejected=async()=>{throw new Error('synthetic verification unavailable');};
+  const gated=await server({now:()=>0,peerPerMinute:2,scopedPerMinute:12,runtime:{
+    ...runtime,
+    async answerScopedChallenge(token,admit) {
+      if(decision==='reject')return rejected();
+      if(decision==='missing')return 'unexpected';
+      if(decision==='mismatch'){admit('different-peer');return 'unexpected';}
+      return runtime.answerScopedChallenge(token,admit);
+    },
+    answerReadiness:(token,admit)=>decision==='reject'?rejected():runtime.answerReadiness(token,admit),
+  }});
+  t.after(gated.close);
+  const fresh=await signRequest(new ChallengeBook().issue(issuer,peer,clock.read(),2).request,rpAnchor,remote.directory.privateKey,clock.read());
+  const post=(path:string,body:string)=>send(gated.port,path,{type:'application/jose',body});
+  assert.equal((await post(DIRECTORY_CHALLENGE_PATH,fresh)).status,503);
+  assert.equal((await post(READINESS_PATH,ack.requestToken)).status,503);
+  decision='missing';
+  assert.equal((await post(DIRECTORY_CHALLENGE_PATH,fresh)).status,503);
+  decision='mismatch';
+  assert.equal((await post(DIRECTORY_CHALLENGE_PATH,fresh)).status,503);
+  decision='accept';
+  assert.equal((await post(DIRECTORY_CHALLENGE_PATH,fresh)).status,200);
+  const other=await beginReadiness(reverse,advancePublisherFloor(null,reverse),
+    {issuer:peer,publicKey:remote.operationalPublic,key:remote.operational.privateKey},issuer,'active',rp,new ChallengeBook(),clock);
+  const last=await Promise.all([ack,other].map(request=>post(READINESS_PATH,request.requestToken)));
+  assert.deepEqual(last.map(response=>response.status).sort(),[200,429]);
+  assert.equal(replies,4);
 });
 
 test('an invalid readiness signature does not drain the v1 challenge quota',async t=>{
@@ -267,7 +300,7 @@ test('scoped accounting handles 1,024 distinct identities while bounding per-pee
   let count=0;
   const handler=createDirectoryHttpHandler({runtime:{issuer:'sso',hasPeer:()=>true,isManagedPeer:()=>true,
     publicJwks:async()=>({keys:[]}),answerChallenge:async()=>{throw Error();},answerReadiness:async()=>{throw Error();},
-    answerScopedChallenge:async()=>{count++;return 'synthetic.signed.response';}},
+    answerScopedChallenge:async(token,admit)=>{admit(candidateIssuer(token));count++;return 'synthetic.signed.response';}},
     now:()=>0,peerPerMinute:1,scopedPerMinute:1024});
   async function call(issuer:string){
     const body=Buffer.from('e30.'+Buffer.from(JSON.stringify({iss:issuer})).toString('base64url')+'.Zg');
