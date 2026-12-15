@@ -7,6 +7,7 @@ import { DurableState } from '../pqc/durableState.js';
 import { requirePqc } from '../pqc/errors.js';
 import { assertHostTimeReady } from '../pqc/hostTimeReady.js';
 import { memberState, type PeerChange } from '../pqc/localPublisher.js';
+import { ManagedPeers } from '../pqc/managedPeers.js';
 import { operatorPublisher, type OperatorApplication } from '../pqc/operatorCli.js';
 import { validateTrustFloor } from '../pqc/policy.js';
 import { clearPrepared, PreparedRotationStore } from '../pqc/preparedRotation.js';
@@ -71,6 +72,12 @@ export async function applyPeerChange(app: OperatorApplication, request: PeerReq
   const local = operatorPublisher(app,pins).value, view = await local.inspectLocal();
   const {pin,previousPinsDigest,pinsDigest} = peerPlan(pins, request,
     view.membership?.pinsDigest ?? initialPinDigest(app.paths.stateDirectory), Object.keys(view.snapshot.peers),view.membership?.removed);
+  // The original static roster is append-only. Validate the proposed file
+  // against every authenticated overlay before touching either durable store.
+  if(app.sealing.mode==='aes-256-gcm'){
+    const registry=new ManagedPeers(app.paths.stateDirectory,pins,app.sealing.key);
+    try{registry.scan();}finally{await registry.close();}
+  }
   const paths = runtimeStatePaths(app.paths.stateDirectory,pins.issuer);
   const rotation = await new PreparedRotationStore(paths.rotation,{issuer:pins.issuer,storeId:pins.storeId,sealing:app.sealing}).read();
   try { requirePqc(!rotation || rotation.metadata.phase === 'complete','operator_rotation_busy'); }

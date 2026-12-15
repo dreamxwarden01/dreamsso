@@ -1,10 +1,11 @@
 import {randomUUID} from 'node:crypto';
-import {requirePqc} from './errors.js';
+import {PqcValidationError,requirePqc} from './errors.js';
+import {DirectoryUnavailable} from './client.js';
 import {generatePrivateSlot} from './privateStore.js';
 import {operationId} from './preparedRotation.js';
 import {memberState,rolloutExpired,rolloutReplayed,type LocalPublisher} from './localPublisher.js';
 import type {RotationStatus} from './rotationDriver.js';
-import type {ManagedPeers} from './managedPeers.js';
+import type {ManagedPeer,ManagedPeers} from './managedPeers.js';
 import type {ClockGuard,SignaturePurpose} from './types.js';
 import type {ReadinessProofRecord} from './readiness.js';
 import {directoryDigest} from './schema.js';
@@ -27,7 +28,8 @@ const mutation=(view:View,id=randomUUID() as string)=>({operationId:id,expectedG
  * records decide whether a key may sign. In-memory retry hints are advisory. */
 export class PeerRollout {
   readonly #ports:Ports;
-  readonly #attempts=new Map<string,Attempt>();
+  #attempts=new Map<string,Attempt>();
+  readonly #probes=new Map<string,Promise<void>>();
   #cursor=0;
   #pending:Promise<void>|undefined;
   #tail=Promise.resolve();
@@ -37,8 +39,9 @@ export class PeerRollout {
     this.#tail=run.then(()=>{},()=>{});
     return run;
   }
-  async settle(){await this.#pending?.catch(()=>{});await this.#tail;}
+  async settle(){await Promise.allSettled([this.#pending,...this.#probes.values()]);await this.#tail;}
   async view(){return this.#ports.publisher.inspectLocal();}
+  async signingView(){return this.#ports.publisher.readForSigning();}
   async begin(id:string,emergencyKid:string|null,authorize:()=>Promise<void>){
     operationId(id);
     return this.#serial(async()=>{
@@ -53,7 +56,8 @@ export class PeerRollout {
         await authorize();
         await this.#ports.publisher.beginRollout({...mutation(current,id),slot,
           purposes:this.#ports.purposes,emergencyKid,guard:this.#ports.open});
-        this.#attempts.clear();
+        // In-flight results from an older operation only affect its own hints.
+        this.#attempts=new Map();
       }finally{slot.privateDer.fill(0);}
     });
   }
@@ -64,16 +68,21 @@ export class PeerRollout {
         await this.#ports.publisher.clearIssuance({...mutation(local),peer:id,guard:this.#ports.open});
     });
   }
-  state(view:View,id:string):EntryState {
+  state(view:View,id:string,record?:ManagedPeer|null):EntryState {
     const {managed,purposes,clock}=this.#ports;
     const r=view.rollout;
     if(!r || memberState(view.membership,id)!=='active')return 'inactive';
-    const record=managed.has(id)?managed.read(id).value:null;
+    if(record===undefined)record=managed.has(id)?managed.read(id).value:null;
+    if(!record&&!Object.hasOwn(view.snapshot.peers,id))return 'inactive';
     if(record&&(record.suspendedBy||record.retiredBy||(!record.signingKid&&!record.acceptance)))return 'inactive';
     const kids=record?[record.signingKid]:purposes.map(p=>view.issuance[id]?.[p]);
     if(kids.every(k=>k===r.kid))return 'current';
-    if(!r.complete && kids.every(k=>typeof k==='string'&&r.previousKids.includes(k)) && clock.read().wallTimeTrusted && !rolloutExpired(r,clock))
-      return 'waiting';
+    if(!r.complete && kids.every(k=>typeof k==='string'&&r.previousKids.includes(k))){
+      // An uncertain clock cannot authorize continued use of the old key.
+      // Its deadline remains unchanged and the publisher still enforces it.
+      try{return rolloutExpired(r,clock)?'paused':'waiting';}
+      catch(e){if(!(e instanceof PqcValidationError&&e.code==='time_uncertain'))throw e;}
+    }
     return 'paused';
   }
   #ids(view:View){return [...new Set([...Object.keys(view.snapshot.peers),...this.#ports.managed.ids()])].sort();}
@@ -144,6 +153,30 @@ export class PeerRollout {
       }
     });
   }
+  /** Coalesce automatic requests. Explicit admin refresh runs its own
+   * authorization checks and does not borrow a background proof. */
+  async contact(id:string,operation?:string):Promise<void>{
+    this.#ports.open();
+    const key=JSON.stringify([operation,id]);
+    const pending=this.#probes.get(key);
+    if(pending)return pending;
+    const attempts=this.#attempts;
+    const last=attempts.get(id);
+    if(operation&&last&&last.due>this.#ports.clock.read().monotonicMs)
+      throw new DirectoryUnavailable('rollout_backoff');
+    const task=Promise.resolve().then(()=>this.#ports.prove(id)).then(()=>{
+      attempts.delete(id);
+    },error=>{
+      if(operation&&!isStateIoFault(error)){
+        const sample=this.#ports.clock.read(),attempt=(last?.attempt??0)+1;
+        const delay=Math.min(60_000,5000*2**Math.min(4,attempt-1));
+        attempts.set(id,{attempt,lastAttemptWallMs:sample.wallTimeMs,nextAttemptWallMs:sample.wallTimeMs+delay,due:sample.monotonicMs+delay});
+      }
+      throw error;
+    }).finally(()=>this.#probes.delete(key));
+    this.#probes.set(key,task);
+    return task;
+  }
   async #advance(){
     const {clock,managed}=this.#ports;
     managed.scan();
@@ -171,18 +204,8 @@ export class PeerRollout {
       const start=this.#cursor%ids.length;
       const work=[...ids.slice(start),...ids.slice(0,start)].slice(0,4);
       this.#cursor=start+work.length;
-      const result=await Promise.allSettled(work.map(async id=>{
-        try{
-          await this.#ports.prove(id);
-          this.#attempts.delete(id);
-        }catch(e){
-          if(isStateIoFault(e))throw e;
-          const sample=clock.read(),attempt=(this.#attempts.get(id)?.attempt??0)+1;
-          const delay=Math.min(60_000,5000*2**Math.min(4,attempt-1));
-          this.#attempts.set(id,{attempt,lastAttemptWallMs:sample.wallTimeMs,nextAttemptWallMs:sample.wallTimeMs+delay,due:sample.monotonicMs+delay});
-        }
-      }));
-      for(const item of result)if(item.status==='rejected')throw item.reason;
+      const result=await Promise.allSettled(work.map(id=>this.contact(id,r.operationId)));
+      for(const item of result)if(item.status==='rejected'&&isStateIoFault(item.reason))throw item.reason;
     }
     await this.#finish(r.operationId);
   }

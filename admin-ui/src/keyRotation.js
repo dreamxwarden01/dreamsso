@@ -18,7 +18,7 @@ const kid = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(val
 
 export function canRevoke(data, selected) {
   // The directory root and legacy signing keys never participate in this operation.
-  return data?.profile === 'pq' && !!data.directoryRoot && kid(selected) &&
+  return data?.profile === 'pq' && data.emergencyAvailable!==false && !!data.directoryRoot && kid(selected) &&
     data.keys.some(key => key.kid === selected && key.alg === 'ML-DSA-65' && ['active','retiring'].includes(key.status));
 }
 
@@ -61,4 +61,8 @@ export function validSigningStatus(value) {
     Array.isArray(rollout.peers) && rollout.peers.every(p => typeof p?.issuer==='string' && !!p.issuer &&
       ['waiting','paused','current','inactive'].includes(p.state) &&
       optionalTime(p.lastAttemptWallMs) && optionalTime(p.nextAttemptWallMs));
+}
+
+export function acceptedKeyChange(data, operationId){
+  return data?.accepted===true && data.refreshRequired===true && data.operationId===operationId;
 }

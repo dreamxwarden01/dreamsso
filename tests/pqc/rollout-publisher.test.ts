@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { jwtVerify, SignJWT } from 'jose';
+import { PqRuntime, type RuntimePorts } from '../../src/pqc/runtime.js';
 import { LocalPublisher, ROLLOUT_GRACE_MS, rolloutExpired, rolloutReplayed } from '../../src/pqc/localPublisher.js';
 import { clearPrivateStore, decodePrivateStore, encodePrivateStore, generatePrivateSlot } from '../../src/pqc/privateStore.js';
 import { ChallengeBook } from '../../src/pqc/challenge.js';
@@ -353,4 +355,127 @@ test('a rollout without history remains readable, but malformed and oversized hi
     if(a.files.bytes!==original)a.files.bytes?.fill(0);
     a.files.bytes=original;clearPrivateStore(store);
   }
+});
+
+function localRuntime(a:Party,b:Party,c:Party) {
+  // Static peers only. The SSO rollout still owns the normal signing and
+  // verification path, including reads of the real encrypted publisher.
+  const links={binding:()=> 'static',has:()=>false,managed:{has:()=>false},close:async()=>{}};
+  return new PqRuntime({
+    links:links as unknown as RuntimePorts['links'],
+    serviceProfile:'sso',origin:'https://sso.invalid',clock:a.clock,serving:a.serving,
+    publisher:a.pub,publisherFloor:a.floor,channelForPurpose:a.options.channelForPurpose,
+    config:{version:1,issuer:a.issuer,storeId:a.binding.storeId,ownAnchor:a.options.anchorPin.anchor,
+      peers:[b,c].map(peer=>({issuer:peer.issuer,origin:'https://'+peer.issuer+'.invalid',anchor:peer.options.anchorPin.anchor})),
+      privateSealing:a.binding.sealing.mode,bootstrapAssurance:'local-filesystem'},
+    floors:{read:async()=>{const {value,generation}=a.floor.read();return {floor:value,generation};},
+      compareAndSwap:async()=>false},confirmClock:async()=>{},
+    transport:async()=>{throw Error('self verification must be local');},
+  });
+}
+
+test('static signing uses one reconciled view and shares automatic retry pressure across calls',async t=>{
+  const {a,b,c,old,start,elapse}=await fixture(t);
+  const runtime=localRuntime(a,b,c);
+  t.after(()=>runtime.close());
+  const local=t.mock.method(a.pub,'inspectLocal');
+  const shared=t.mock.method(a.pub,'readForSigning');
+  const published=t.mock.method(a.pub,'readPublic');
+  const signer=await runtime.signer(b.issuer,purpose);
+  assert.equal(signer.kid,old);
+  await runtime.verification(a.issuer,purpose,{peer:b.issuer});
+  assert.equal(shared.mock.callCount(),2);
+  assert.equal(local.mock.callCount(),0);
+  assert.equal(published.mock.callCount(),0);
+  const proof=t.mock.method(runtime,'performReadiness',async()=>{throw Error('offline');});
+  await start(old);
+  await assert.rejects(runtime.signer(b.issuer,purpose),/offline/);
+  await assert.rejects(runtime.verification(a.issuer,purpose,{peer:b.issuer}),{reason:'rollout_backoff'});
+  await assert.rejects(runtime.signer(b.issuer,purpose),{reason:'rollout_backoff'});
+  assert.equal(proof.mock.callCount(),1);
+  // An explicit refresh must check its own administrator, not join or
+  // depend on a failed automatic attempt.
+  let checks=0;
+  await assert.rejects(runtime.refreshPeer(b.issuer,async()=>{checks++;throw Error('denied');}),/denied/);
+  assert.equal(checks,1);assert.equal(proof.mock.callCount(),1);
+  await assert.rejects(runtime.refreshPeer(b.issuer,async()=>{checks++;}),/offline/);
+  assert.equal(checks,2);assert.equal(proof.mock.callCount(),2);
+  elapse(5_000);
+  await assert.rejects(runtime.signer(b.issuer,purpose),/offline/);
+  assert.equal(proof.mock.callCount(),3);
+  await assert.rejects(signer.assertCurrent());
+});
+
+test('emergency publication fences the cached self verifier even when the floor write is delayed',async t=>{
+  const {a,b,c,old,request}=await fixture(t);
+  const runtime=localRuntime(a,b,c);
+  t.after(()=>runtime.close());
+  const signer=await a.pub.signer(b.issuer,purpose);
+  assert.equal(signer.kind,'pq');
+  const token=await new SignJWT({}).setProtectedHeader({kid:old,alg:'ML-DSA-65'}).sign(signer.key);
+  const cached=await runtime.verification(a.issuer,purpose,{peer:b.issuer});
+  const verify=()=>jwtVerify(token,cached.keys,{algorithms:[...cached.algorithms]});
+  const {protectedHeader}=await verify();
+  await cached.assertCurrent(protectedHeader);
+  const urgent=await request(old);
+  const write=a.floor.compareAndSwap.bind(a.floor);
+  a.floor.compareAndSwap=async()=>false;
+  try {
+    await assert.rejects(a.pub.beginRollout(urgent),hasCode('publisher_floor_busy'));
+    assert.equal((await a.pub.inspectLocal()).reconciliation,'advance_floor');
+    await assert.rejects(cached.assertCurrent(protectedHeader));
+    await assert.rejects(verify());
+  }finally{a.floor.compareAndSwap=write;}
+  assert.equal((await a.pub.beginRollout(urgent)).outcome,'confirmed');
+  assert.ok(a.floor.read().value.revokedKids.includes(old));
+  await assert.rejects(cached.assertCurrent(protectedHeader));
+  await assert.rejects(verify());
+});
+
+test('legacy mutations refuse a rollout key before the private store CAS',async t=>{
+  const {a,b,c,start,accept,finish,old}=await fixture(t);
+  const rollout=await start();
+  await accept(b);await accept(c);
+  const before=await a.pub.inspect(),writes=a.files.writes;
+  for(const kid of [old,rollout.kid]){
+    await assert.rejects(a.pub.revoke({...await a.expectation(),kid}),hasCode('publisher_rollout_required'));
+    await assert.rejects(a.pub.retire({...await a.expectation(),kid}),hasCode('publisher_rollout_required'));
+  }
+  assert.equal(a.files.writes,writes);
+  assert.deepEqual(await new LocalPublisher(a.options).inspect(),before);
+  await finish(rollout.operationId);
+  await assert.rejects(a.pub.revoke({...await a.expectation(),kid:old}),hasCode('publisher_rollout_required'));
+  assert.equal(await selected(a,'b'),rollout.kid);
+});
+
+test('two legacy active keys in reverse order and a suspended peer survive adoption and retirement',async t=>{
+  const {a,b,c,old,start,accept,finish}=await fixture(t);
+  const staged=await a.stage();
+  const rotationId=staged.input.operationId;
+  for(const peer of [b,c])await a.pub.recordVerifiedAck({...await a.expectation(),proof:await signedAck(a,peer,'staged')});
+  await a.pub.activate({...await a.expectation(),rotationId});
+  for(const peer of [b,c])await a.pub.switchIssuance({...await a.expectation(),peer:peer.issuer,rotationId,activeProof:await signedAck(a,peer,'active')});
+  const pinsDigest='f'.repeat(64);
+  await a.pub.changePeer({...await a.expectation(),peer:c.issuer,change:'suspend',pinsDigest,previousPinsDigest:pinsDigest,
+    guard:()=>{},prepare:async()=>{}});
+  // Synthesize a prior release's non-canonical insertion order, keeping the
+  // same normalized snapshot digest and both authentic private slots.
+  const data=await decodePrivateStore(a.files.bytes!,a.binding);
+  const keys=[old,staged.slot.publicJwk.kid].sort();
+  try{
+    const snapshot=data.state.snapshot as import('../../src/pqc/types.js').DirectorySnapshot;
+    snapshot.keys.reverse();
+    assert.deepEqual(snapshot.keys.map(k=>k.publicKey.kid),keys.slice().reverse());
+    a.files.bytes!.fill(0);
+    a.files.bytes=await encodePrivateStore(data,a.binding);
+  }finally{clearPrivateStore(data);}
+  const r=await start();
+  assert.deepEqual(r.previousKids,keys);
+  await accept(b);
+  await finish(r.operationId);
+  const reopened=await new LocalPublisher(a.options).inspect();
+  assert.ok(reopened.rollout!.complete);
+  assert.ok(Object.values(reopened.issuance.c!).every(k=>k===null));
+  assert.deepEqual(Object.keys(reopened.retirements).sort(),keys);
+  await assert.rejects(a.pub.signer('c',purpose),hasCode('publisher_peer_inactive'));
 });

@@ -11,7 +11,7 @@ const payload: AuthCode = { clientId: 'ordinary-rp', redirectUri, userSub: sub, 
   codeChallenge: createHash('sha256').update(verifier).digest('base64url'), codeChallengeMethod: 'S256',
   scope: 'openid profile email', amr: ['pwd'], authTime: 1_000_000, nonce: 'synthetic-nonce' };
 interface Options { identityActive?: boolean; session?: 'missing' | 'foreign' | 'idle' | 'absolute' | 'prior_generation';
-  allowedScopes?: string[]; accessAllowed?: boolean; authority?: boolean; managed?: boolean; signingFails?: boolean; clientEnabled?: boolean }
+  allowedScopes?: string[]; accessAllowed?: boolean; authority?: boolean; managed?: boolean; signingFails?: boolean; clientEnabled?: boolean; retired?: boolean }
 async function fixture(options: Options = {}) {
   const values = new Map<string, string>();let gets = 0, connects = 0, releases = 0, prepared = false, locked = false;
   const order: string[] = [], minted: unknown[] = [];
@@ -35,9 +35,12 @@ async function fixture(options: Options = {}) {
         return { rows: ['missing', 'foreign', 'prior_generation'].includes(options.session ?? '') ? [] : [{ persistent: true, created_at: '1000000',
           idle_valid: options.session !== 'idle', absolute_valid: options.session !== 'absolute' }] };
       }
-      if (sql.startsWith('SELECT allowed_scopes FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL')) {
-        assert.ok(sql.includes('NOT EXISTS (SELECT 1 FROM rp_retired_sessions WHERE sid=$2 AND client_id=$1)'));
-        assert.deepEqual(parameters, ['ordinary-rp',sid]);return { rows: options.clientEnabled === false ? [] : [{ allowed_scopes: options.allowedScopes ?? ['openid', 'profile', 'email'] }] };
+      if (sql.startsWith('SELECT allowed_scopes,')) {
+        assert.ok(sql.includes('SELECT 1 FROM rp_retired_sessions WHERE sid=$2 AND client_id=$1'));
+        assert.ok(sql.includes('FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NULL'));
+        assert.deepEqual(parameters, ['ordinary-rp', sid]);
+        return { rows: options.clientEnabled === false ? [] :
+          [{ allowed_scopes: options.allowedScopes ?? ['openid', 'profile', 'email'], retired: !!options.retired }] };
       }
       if (sql.startsWith('SELECT username, display_name')) return { rows: [{ username: 'fixture', display_name: 'Fixture', email: 'fixture@example.invalid', email_verified: true, avatar: null }] };
       if (sql.startsWith('UPDATE sessions SET clients=')) { assert.equal(locked, true);assert.deepEqual(parameters, [sid, 'ordinary-rp']);return { rows: [], rowCount: 1 }; }
@@ -94,6 +97,7 @@ test('deleted/foreign/expired original session cannot issue tokens; active ident
 test('scope grant narrowed after authorization, disabled client and current app denial remain enforced', async () => {
   for (const [options, status, code] of [
     [{ allowedScopes: ['openid'] }, 400, 'invalid_scope'], [{ clientEnabled: false }, 401, 'invalid_client'],
+    [{ retired: true }, 400, 'invalid_grant'], [{ retired: true, clientEnabled: false }, 401, 'invalid_client'],
     [{ accessAllowed: false }, 403, 'access_denied'], [{ managed: true, authority: false }, 503, 'temporarily_unavailable'],
   ] as const) {
     const f = await fixture(options as Options);await assert.rejects(redeemAuthorizationCode(f.input, f.deps), denied(status, code));

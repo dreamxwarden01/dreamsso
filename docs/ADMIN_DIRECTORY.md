@@ -68,6 +68,12 @@ modes. An unexpected root change needs separate verification and does not
 replace the original root. If a request times out, reopen **Clients** and
 check both pending and registered entries before starting another operation.
 
+If upgrading a deployment with a previously disabled static RP, reconcile
+its directory suspension before using the new controls. Submit the existing
+Disable operation again under administrator verification. This also repairs
+a SQL disable that completed before directory suspension. An earlier staged
+rotation must finish before disabling a static peer it still needs.
+
 **Disable** stops application access while preserving the trust binding.
 For a strict v2 client this also suspends directory signing. **Enable** restores registration offline.
 The next business exchange rechecks the web-managed peer. To retire a
@@ -117,5 +123,9 @@ raw requests.
   `POST /admin/api/keys/rotate` starts a rollout. Emergency
   `POST /admin/api/keys/revoke` takes the exact business key ID in both
   `kid` and `confirm`. Both mutations take a unique UUID `operation_id`.
-  A 202 response confirms acceptance. Inspect progress before retrying an
+  A 409 indicates a definite state conflict, including an unfinished
+  previous migration or a full key ring. A 202 response confirms acceptance.
+  If it includes `refreshRequired`, read the current status. If it also includes
+  `auditPending`, reconcile the recorded request with the published revocation
+  before closing the incident. Inspect progress before retrying an
   uncertain outcome. Do not reuse the operation ID for another action.

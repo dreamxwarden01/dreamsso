@@ -1,5 +1,5 @@
 // Admin API errors retain machine codes; views decide how to present them.
-import { validSigningStatus } from './keyRotation.js';
+import { validSigningStatus, acceptedKeyChange } from './keyRotation.js';
 import { validReview, validDirectoryPeer } from './directoryRoot.js';
 import { deliverySummary, recoverySummary } from './clientDelivery.js';
 import { iconOperation, iconAssetPath } from './clientIcons.js';
@@ -34,6 +34,15 @@ export function apiErrorMessage(e) {
     csrf_failed: 'The page security token has expired. Reload this page before trying again.',
     unauthenticated: 'Your session has expired. Returning to sign in…',
     step_up_required: 'Identity verification is required. Returning to verification…',
+    rotation_capacity: 'The signing ring is full. Wait until a retired key finishes its verification window.',
+    revocation_capacity: 'The revocation history is full. Contact the operator before making more changes.',
+    rotation_replayed: 'This operation already finished. Refresh the current keys.',
+    rotation_busy: 'A signing key change is in progress. Check its status before retrying.',
+    directory_upgrade_busy: 'A directory update is in progress. Try again after it finishes.',
+    managed_busy: 'A directory change is being saved. Try again shortly.',
+    publisher_legacy_transition: 'The earlier coordinated rotation must finish first. Ask the operator to check its progress.',
+    directory_root_used: 'This directory root is already registered or retired. Use a new key.',
+    directory_suspension_incomplete: 'The client suspension did not finish. Retry disabling the client before replacing its root.',
     key_rotation_unavailable: 'Could not confirm the rotation. Refresh signing keys to check its status.',
     key_revocation_unavailable: 'Could not confirm revocation. Refresh signing keys to check the key.',
     directory_review_expired: 'The confirmation is no longer valid. Fetch the directory root again.',
@@ -206,11 +215,11 @@ export const recoverClientDelivery = (id, requestId) => req(`/clients/${encodeUR
 }).then((d) => ({ delivery: deliverySummary(d.delivery), recovery: recoverySummary(d.recovery) }));
 export const getKeys = () => req('/keys', {validate:validSigningStatus});
 export const rotateKeys = (operationId) => req('/keys/rotate', { method: 'POST', body: JSON.stringify({ operation_id: operationId }),
-  validate: d => d?.profile!=='pq' || validSigningStatus(d),
+  validate: (d,status) => d?.accepted!==undefined ? status===202 && acceptedKeyChange(d,operationId) : d?.profile!=='pq' || validSigningStatus(d),
 });
 export const revokeSigningKey = (operationId, kid, confirm) => req('/keys/revoke', {
   method:'POST', expectedStatus:202, body:JSON.stringify({operation_id:operationId,kid,confirm}),
-  validate: d => validSigningStatus(d) && d.rollout?.operationId===operationId && d.rollout.emergencyKid===kid &&
+  validate: d => acceptedKeyChange(d,operationId) || validSigningStatus(d) && d.rollout?.operationId===operationId && d.rollout.emergencyKid===kid &&
     d.keys.every(key => key.kid!==kid),
 });
 export const getMtls = () => req('/mtls');

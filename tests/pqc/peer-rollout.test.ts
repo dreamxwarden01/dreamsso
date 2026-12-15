@@ -5,7 +5,7 @@ import {PeerRollout} from '../../src/pqc/peerRollout.js';
 import {ROLLOUT_GRACE_MS} from '../../src/pqc/localPublisher.js';
 import {FixtureClock} from './fixtures.js';
 
-function fixture(){
+function fixture(onContact?:()=>Promise<void>){
  const clock=new FixtureClock(),now=clock.read(),first='old',next='current';
  const view={
    snapshot:{peers:{alpha:{policy:'pq_only'},beta:{policy:'pq_only'}}},
@@ -33,6 +33,7 @@ function fixture(){
    async forget(){},
    async prove(id:string){
     attempts.push(id);
+    await onContact?.();
     if(!success.has(id))throw Error('offline');
     if(managed.has(id))managed.get(id).signingKid=next;
     else view.issuance.alpha['event-envelope']=next;
@@ -84,4 +85,48 @@ test('an interrupted static suspension is reconciled exactly once without re-ena
  const driver=make();await driver.advance();await driver.advance();
  assert.deepEqual(cleared,['alpha']);assert.equal(view.rollout.complete,true);
  assert.deepEqual(attempts,[]);
+});
+
+test('paused request and scheduler share a single pending proof and bounded retry schedule',async()=>{
+ const gate=Promise.withResolvers<void>(),started=Promise.withResolvers<void>();
+ const {make,view,clock,attempts,success}=fixture(async()=>{started.resolve();await gate.promise;});
+ view.issuance.alpha['event-envelope']=null;
+ const driver=make(),id=view.rollout.operationId;
+ const pending=driver.advance();
+ await started.promise;
+ const concurrent=Promise.allSettled(Array.from({length:12},()=>driver.contact('alpha',id)));
+ gate.resolve();await pending;
+ assert.ok((await concurrent).every(r=>r.status==='rejected'));
+ assert.deepEqual(attempts,['alpha']);
+ for(const delay of [5_000,10_000,20_000,40_000,60_000,60_000]) {
+   const attempt=driver.describe(await driver.view())!.peers.find(p=>p.issuer==='alpha')!;
+   assert.equal(attempt.nextAttemptWallMs!-attempt.lastAttemptWallMs!,delay);
+   const count=attempts.length;
+   clock.advance(delay-1);
+   await assert.rejects(driver.contact('alpha',id),{reason:'rollout_backoff'});
+   await driver.advance();
+   assert.equal(attempts.length,count);
+   clock.advance(1);
+   await assert.rejects(driver.contact('alpha',id),/offline/);
+   assert.equal(attempts.length,count+1);
+ }
+ success.add('alpha');clock.advance(60_000);await driver.advance();
+ assert.equal(driver.state(await driver.view(),'alpha'),'current');
+});
+
+test('clock uncertainty or rollback pauses the previous key without changing the durable deadline',async()=>{
+ const {make,view,clock}=fixture();
+ const driver=make(),deadline=view.rollout.deadlineWallMs;
+ const state=async()=>driver.state(await driver.view(),'alpha');
+ assert.equal(await state(),'waiting');
+ clock.value.wallTimeTrusted=false;
+ assert.equal(await state(),'paused');
+ clock.value.wallTimeTrusted=true;
+ clock.value.wallTimeMs--;
+ assert.equal(await state(),'paused');
+ clock.value.wallTimeMs++;
+ clock.value.monotonicMs--;
+ assert.equal(await state(),'paused');
+ clock.value.monotonicMs++;
+ assert.equal(await state(),'waiting');assert.equal(view.rollout.deadlineWallMs,deadline);
 });

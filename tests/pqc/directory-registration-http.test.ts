@@ -35,14 +35,14 @@ async function fixture(){
   const keyId=original.operationalPublic.kid;
   const directoryRoot={issuer,fingerprint:bootstrapFingerprint({...oldPin.anchor,issuer}),epoch:'1',
     jwks_uri:issuer+'/pq-directory/v2/jwks',algorithm:'ML-DSA-87'};
-  const serviceKeys={profile:'pq',issuer,directoryRoot,rollout:null as any,
+  const serviceKeys={profile:'pq',issuer,directoryRoot,emergencyAvailable:true,rollout:null as any,
     keys:[{kid:keyId,alg:'ML-DSA-65',status:'active'}]};
   const input={...draft,directory:{mode:'paste',jwks:key}};
   const state={authorized:true,fresh:true,validSession:true,invalidateAfterProof:false,ready:false,reads:0,
     confirmed:0,removals:0,holds:0,suspensions:0,resumed:0,duringProof:()=>{},
     fetched:{keys:[key]} as unknown,pin:oldPin,replacements:0,rotations:0,
     records:[] as string[],audit:[] as Array<{target:string,action:string,detail:any}>,
-    beforeSwitch:()=>{},beforeRotation:()=>{},sessionIds:['synthetic-1','synthetic-2'],
+    beforeSwitch:()=>{},beforeRotation:()=>{},beforePrepare:()=>{},legacyBusy:false,rotationError:null as string|null,failStatus:false,sessionIds:['synthetic-1','synthetic-2'],
     failInsert:false,failEnable:false,loseReply:false,locked:false,client:null as any,peer:null as any};
   const held=new Map<string,string>([['admin:csrf:session',csrf]]);
   const redis={async get(key:string){return held.get(key)??null;},
@@ -64,6 +64,14 @@ async function fixture(){
     },
     async peerStatus(){return state.peer;},
     peerPin(chosen:string){assert.equal(chosen,id);return state.pin;},
+    async withDisableGuard(_id:string,work:()=>Promise<void>){
+      if(state.legacyBusy)throw Object.assign(Error(),{code:'publisher_legacy_transition'});
+      return work();
+    },
+    async withRootReplacement(pin:typeof oldPin,expected:string,subject:string,work:any){
+      return work(async()=>{assert.ok(state.locked);state.beforePrepare();},
+        (guard:()=>Promise<void>)=>this.replacePeerRoot(pin,expected,subject,guard));
+    },
     async replacePeerRoot(pin:typeof oldPin,expected:string,subject:string,guard:()=>Promise<void>){
       assert.ok(state.locked);assert.equal(subject,actor);assert.equal(state.peer.state,'suspended');
       assert.equal(expected,state.peer.fingerprint);assert.equal(pin.origin,origin);assert.equal(pin.issuer,id);
@@ -74,11 +82,14 @@ async function fixture(){
       return state.peer;
     },
     async adminKeyStatus(op?:string){
+      if(op&&state.failStatus)throw Error('lagging read');
       if(op)assert.equal(op,serviceKeys.rollout.operationId);
-      return serviceKeys;
+      return {...serviceKeys,emergencyAvailable:!state.legacyBusy};
     },
     async startRotation(op:string,emergencyKid:string|null,guard:()=>Promise<void>){
       state.beforeRotation();await guard();
+      if(state.rotationError)throw Object.assign(Error(),{code:state.rotationError});
+      if(serviceKeys.rollout?.operationId===op&&serviceKeys.rollout.emergencyKid===emergencyKid)return;
       if(emergencyKid && emergencyKid!==keyId)throw Object.assign(Error(),{code:'publisher_rollout_key_unknown'});
       state.rotations++;state.records.push('rotation');
       const kid=(await material()).operationalPublic.kid;
@@ -121,7 +132,8 @@ async function fixture(){
     if(sql.startsWith('INSERT INTO org_audit_log')){
       assert.equal(args[0],actor);
       const action=sql.match(/'(client\.[a-z_]+)'/)?.[1]??String(args[2]);
-      const detail=JSON.parse(String(args.at(-1)));
+      const detail=JSON.parse(String(args[3]??args[2]));
+      if(sql.includes('WHERE NOT EXISTS')&&state.audit.some(x=>x.action===action&&x.target===args[1]&&x.detail.operationId===args[4]))return {rowCount:0,rows:[]};
       assert.ok(!JSON.stringify(detail).includes(key.pub));
       state.records.push(action);state.audit.push({target:String(args[1]),action,detail});
       return {rowCount:1,rows:[]};
@@ -504,4 +516,45 @@ test('rotation rejects invalid operation IDs, mismatched confirmation and loss o
  const denied=await request('POST',revokePath,{...revoke,kid:unknown,confirm:unknown});
  assert.equal(denied.status,409);assert.equal(denied.body.error,'key_status_changed');
  assert.equal(state.rotations,0);assert.equal(state.records.includes('signing.revoked'),false);
+});
+
+test('preflight refusals keep the ticket, sessions and outbox intact',async()=>{
+  for(const code of ['managed_reserved_identity','managed_suspend_required','publisher_legacy_transition']){
+    const {state,request,changeFixture}=await fixture();
+    const {review,planned}=await changeFixture();
+    const ticket=(await request('POST',replacePreview,review)).body.ticket;
+    const command=planned(ticket);
+    state.beforePrepare=()=>{throw Object.assign(Error(),{code});};
+    assert.equal((await request('POST',replacePath,command)).status,409);
+    assert.deepEqual(state.records,[]);assert.equal(state.replacements,0);
+    state.beforePrepare=()=>{};
+    assert.equal((await request('POST',replacePath,command)).status,200);
+  }
+});
+
+test('previous driver prevents partial suspension or emergency audit',async()=>{
+ const {state,request,changeFixture,keyId}=await fixture();
+ await changeFixture({managed:false,disable:false});
+ state.legacyBusy=true;
+ for(const reply of [await request('POST',detail+'/disable'),await request('POST',revokePath,
+   {operation_id:crypto.randomUUID(),kid:keyId,confirm:keyId})]){
+   assert.equal(reply.status,409);assert.equal(reply.body.error,'publisher_legacy_transition');
+ }
+ assert.equal(state.client.disabled_at,null);assert.equal(state.suspensions,0);assert.deepEqual(state.records,[]);
+});
+test('replay, capacity and uncertain post-commit status remain distinct',async()=>{
+ const {state,request,keyId}=await fixture();
+ for(const [source,code] of [['publisher_rollout_capacity_wait','rotation_capacity'],['publisher_revocation_capacity','revocation_capacity'],
+  ['rotation_busy','rotation_busy'],['rotation_operation_completed','rotation_replayed']]){
+   state.rotationError=source;
+   const r=await request('POST',rotatePath,{operation_id:crypto.randomUUID()});
+   assert.equal(r.status,409);assert.equal(r.body.error,code);
+ }
+ state.rotationError=null;state.failStatus=true;
+ const revoke={operation_id:crypto.randomUUID(),kid:keyId,confirm:keyId};
+ const result=await request('POST',revokePath,revoke);
+ assert.equal(result.status,202);assert.equal(result.body.refreshRequired,true);
+ state.failStatus=false;
+ assert.equal((await request('POST',revokePath,revoke)).status,202);
+ assert.equal(state.rotations,1);assert.deepEqual(state.records,['signing.revocation_requested','rotation','signing.revoked']);
 });

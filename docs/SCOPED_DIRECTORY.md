@@ -158,3 +158,24 @@ procedures still use their coordinated staged and active acknowledgements.
 Complete any earlier coordinated operation before starting independent SSO
 rotation. Keep the authenticated publisher state, root records and receiver
 floors together when upgrading. An older build may reject the new state.
+
+
+### Upgrade checks
+
+1. Confirm a single active SSO signing key, no staged key and no pending
+   earlier rotation using the operator's read-only status commands. Resolve
+   any earlier coordinated operation before relying on the new controls.
+   During initial setup or a legacy coordinated rollout, the console
+   withholds revocation and conflicting state changes return HTTP 409.
+   If an incident interrupts that older workflow, keep business issuance
+   quiesced and reconcile the operator state. Do not discard pending records.
+2. Preserve a consistent recovery set of bindings, directory state and
+   application data with the existing sealing material held separately.
+   Enforce a single writer, and verify backups before state changes. The
+   additive session table alone does not convert signing state. An ordinary
+   disable, a root replacement or a rotation can persist records an earlier
+   image cannot read. After that point use a compatible forward repair.
+   Never deploy the old image alone or restore a stale trust floor.
+3. After release check service health, the migration receipt, the issuer
+   fingerprint and each active application's current direction and policy.
+   Do not start a real rotation or replace a root as a deployment smoke test.

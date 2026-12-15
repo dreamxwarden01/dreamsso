@@ -56,3 +56,15 @@ test('malformed root or rollout never enables key operations, but old status for
   assert.equal(validSigningStatus({keys:[{kid:'legacy',status:'current'}]}),true);
   assert.equal(validSigningStatus({profile:'pq',keys,rotation:status.rotation}),true);
 });
+
+test('an earlier coordinated operation cannot offer emergency revocation or accept an unrelated receipt',async()=>{
+  const {canRevoke,acceptedKeyChange}=await import('./keyRotation.js');
+  const kid='a'.repeat(43);
+  const s={profile:'pq',directoryRoot:{},keys:[{kid,alg:'ML-DSA-65',status:'active'}]};
+  assert.equal(canRevoke({...s,emergencyAvailable:false},kid),false);
+  assert.equal(canRevoke({...s,emergencyAvailable:true},kid),true);
+  const ack={accepted:true,refreshRequired:true,operationId:'same'};
+  assert.equal(acceptedKeyChange(ack,'same'),true);
+  assert.equal(acceptedKeyChange(ack,'other'),false);
+  assert.equal(acceptedKeyChange({...ack,refreshRequired:false},'same'),false);
+});

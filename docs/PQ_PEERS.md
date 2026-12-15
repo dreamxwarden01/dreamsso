@@ -114,6 +114,12 @@ generation and digest. Keep the trust file unchanged.
 
 The original static roster holds at most eight identities including Account and
 suspended or retired entries. Retired entries remain as rollback protection.
-Their origin may be reused with a new ID and a newly verified root. Preserve
+Once a static identity has a managed overlay (even after an ordinary
+disable), its original origin and roster slot stay reserved. The offline
+tool checks all overlay bindings before any membership change. Removing
+or editing the original trust-file entry prevents startup. For a new root
+on the same hostname use **Replace root** with the original client ID.
+A retired static origin without an overlay may be reused by the operator
+with a new ID and verified root. Preserve
 the original pins and v2 inventory, including historical entries. Do not
 delete rows manually from the directory to recover capacity.

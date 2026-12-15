@@ -11,7 +11,7 @@ import { operationId } from '../../src/pqc/preparedRotation.js';
 test('actual SSO key admin routes retain session/role/stepup/CSRF guards and never accept HTTP rotation scope', async t => {
   const filename = new URL('../../src/routes/admin.ts', import.meta.url), text = fs.readFileSync(filename, 'utf8');
   const source = ts.createSourceFile('admin.ts', text, ts.ScriptTarget.Latest, true);
-  const functions = new Set(['requireAdmin', 'requireCsrf', 'pqPortalKeyControl','assertDirectoryAdmin','directoryWrite','directoryError']);
+  const functions = new Set(['requireAdmin', 'requireCsrf', 'pqPortalKeyControl','assertDirectoryAdmin','directoryWrite','directoryError','keyMutationFailure','acceptedRotation']);
   const routes = new Set(['/admin/api/keys', '/admin/api/keys/rotate', '/admin/api/account-portal/client-key', '/admin/api/account-portal/rotate-client-key']);
   const nodes = source.statements.filter(statement => {
     if (ts.isClassDeclaration(statement)) return statement.name?.text==='DirectoryAuthError';
@@ -23,7 +23,7 @@ test('actual SSO key admin routes retain session/role/stepup/CSRF guards and nev
     const first = call.arguments[0];
     return !!first && ts.isStringLiteral(first) && (routes.has(first.text) || call.expression.name.text === 'use' && first.text === '/admin/api');
   });
-  assert.equal(nodes.length, 14);
+  assert.equal(nodes.length, 16);
   const router = express.Router(), ids: string[] = [], relayActions: string[] = [];
   let role = true, stepup = false, stepupFresh = false, legacy = false, legacyCalls = 0;
   let current: any = { profile: 'pq', issuer: 'sso', anchorEpoch: '1', revision: '1', keys: [], rotation: null };

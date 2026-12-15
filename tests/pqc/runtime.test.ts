@@ -266,3 +266,19 @@ test('committed suspension and failed-registration holds survive a concurrent ma
     assert.deepEqual(holds,[['board','admin'],['orphan',null]]);
   }finally{release();await active;}
 });
+
+test('old staged rotation rejects static suspension before writing the overlay, and Account stays protected',async t=>{
+  let writes=0;
+  class InFlight extends PqRuntime {
+    constructor(ports:RuntimePorts){
+      super({...ports,rotation:{status:async()=>({phase:'staged'}),close:async()=>{},operatorRequired:()=>false} as unknown as RuntimePorts['rotation'],
+        links:{managed:{has:()=>false,suspendStatic:async()=>{writes++;}},close:async()=>{}} as unknown as RuntimePorts['links']});
+    }
+  }
+  const f=await runtimePair(InFlight);t.after(f.close);
+  await assert.rejects(f.a.runtime.suspendPeer(f.b.issuer,'admin'),{code:'publisher_legacy_transition'});
+  await assert.rejects(f.a.runtime.suspendPeer('account','admin'),{code:'system_client'});
+  await assert.rejects(f.a.runtime.withDisableGuard('account',async()=>{writes++;}),{code:'system_client'});
+  await assert.rejects(f.a.runtime.replacePeerRoot({...f.a.runtime.peerPin(f.b.issuer),issuer:'account'},'test','admin',async()=>{writes++;}),{code:'system_client'});
+  assert.equal(writes,0);
+});

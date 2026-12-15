@@ -64,7 +64,8 @@ export default function KeysPage() {
       if (confirmed) {
         requested.current=null;
         setActErr(null);
-        if (action.kid) setNotice('Key revocation confirmed.');
+        if (action.kid) setNotice(previous=>previous?.includes('audit log') ? previous : 'Key revocation confirmed.');
+        else setNotice(null);
       } else if (action.kid && !canRevoke(value, action.kid)) {
         requested.current=null;
         setActErr('The selected key is no longer available. Check the current keys before taking another action.');
@@ -104,6 +105,11 @@ export default function KeysPage() {
       const result=selected ? await revokeSigningKey(op.id,selected,confirmation) : await rotateKeys(op.id);
       if (!mounted.current) return;
       ++readGeneration.current;
+      if(result.accepted&&result.refreshRequired){
+        requested.current.uncertain=true;
+        setNotice(result.auditPending?'Key revoked. The audit log needs operator review.':'Change accepted. Refreshing signing status…');
+        return;
+      }
       setData(current=>result.profile==='pq' ? result : {...current,rotation:result});
       requested.current=null;
       if (selected) setNotice('The key was revoked. Apps must verify a trusted key to resume signing.');
@@ -140,6 +146,7 @@ export default function KeysPage() {
       <DirectoryRoot root={data.directoryRoot} />
       <h2 className="section">Signing keys for apps</h2>
     </>}
+    {data?.emergencyAvailable===false && <p className="hint">Emergency revocation is unavailable during initial setup or an earlier coordinated rotation. Check the operation with the SSO operator.</p>}
     {pending && !rollout && <p className="hint" role="status">{rotationMessage(status)}</p>}
     <div className="card signer-keys">
       {!data && <SkelListRow icon="key" tileStyle={{background:'var(--blue-bg)',color:'var(--blue)'}} />}

@@ -232,13 +232,18 @@ export class ManagedPeers {
       return this.#store(row,null);
     });
   }
+  checkStatic(id:string,existingFloor:TrustFloor){
+    const source=this.#identity.peers.find(pin=>pin.issuer===id);
+    const floor=validateTrustFloor(existingFloor);
+    requirePqc(source&&!this.has(id)&&floor.version===2&&floor.issuer===id&&
+      floor.anchorEpoch===source.anchor.epoch&&floor.peers[this.#identity.issuer]?.policy==='pq_only','managed_static_binding');
+    return checkedPin(source);
+  }
   async suspendStatic(id:string,by:string,existingFloor:TrustFloor){
     const floor=validateTrustFloor(existingFloor);
     return this.#serial(async()=>{
       this.scan();
-      const source=this.#identity.peers.find(pin=>pin.issuer===id);
-      requirePqc(source&&!this.has(id),'managed_static_binding');
-      const pin=checkedPin(source);
+      const pin=this.checkStatic(id,floor);
       const row:ManagedPeer={pin,staticPin:bootstrapFingerprint(pin.anchor),trustGeneration:'1',
         actor:actor(by),createdAt:Date.now(),suspendedBy:by,retiredBy:null,retiredAt:null,floor,
         signingKid:null,acceptance:null,staged:null,accessGeneration:'1'};
@@ -246,17 +251,26 @@ export class ManagedPeers {
       return this.#store(row,null);
     });
   }
-  async replaceRoot(input:PeerPin,expectedFingerprint:string,by:string,assertCurrent:()=>Promise<void>){
+  // Run before spending a URL approval or committing session cutoffs. Repeat
+  // under the registry writer immediately before installing the replacement.
+  checkReplacement(input:PeerPin,expectedFingerprint:string){
+    this.scan();
     const pin=checkedPin(input);
+    const current=this.has(pin.issuer)?this.active(pin.issuer).value:undefined;
+    const original=current?.pin??this.#identity.peers.find(p=>p.issuer===pin.issuer);
+    requirePqc(original&&original.origin===pin.origin&&confirmBootstrapFingerprint(original.anchor,expectedFingerprint),'managed_root_change');
+    if(current)requirePqc(current.suspendedBy&&current.signingKid===null&&current.staged===null,'managed_suspend_required');
+    requirePqc(pin.anchor.epoch==='1'||BigInt(pin.anchor.epoch)===BigInt(original.anchor.epoch)+1n,'managed_root_epoch');
+    const root=pin.anchor.publicKey.kid;
+    requirePqc(!this.#roots.has(root)&&this.#identity.ownAnchor.publicKey.kid!==root&&
+      this.#identity.peers.every(peer=>peer.anchor.publicKey.kid!==root),'managed_reserved_identity');
+    return pin;
+  }
+  async replaceRoot(input:PeerPin,expectedFingerprint:string,by:string,assertCurrent:()=>Promise<void>){
+    const proposed=checkedPin(input);
     return this.#serial(async()=>{
-      this.scan();
+      const pin=this.checkReplacement(proposed,expectedFingerprint);
       const old=this.active(pin.issuer),row=old.value;
-      requirePqc(row.suspendedBy&&row.signingKid===null&&row.staged===null,'managed_suspend_required');
-      requirePqc(pin.origin===row.pin.origin&&confirmBootstrapFingerprint(row.pin.anchor,expectedFingerprint),'managed_root_change');
-      requirePqc(pin.anchor.epoch==='1'||BigInt(pin.anchor.epoch)===BigInt(row.pin.anchor.epoch)+1n,'managed_root_epoch');
-      const root=pin.anchor.publicKey.kid;
-      requirePqc(!this.#roots.has(root)&&this.#identity.ownAnchor.publicKey.kid!==root&&
-        this.#identity.peers.every(peer=>peer.anchor.publicKey.kid!==root),'managed_reserved_identity');
       await this.#commitWitness(row);
       await assertCurrent();
       return this.#store({...row,pin,trustGeneration:String(BigInt(row.trustGeneration??'1')+1n),

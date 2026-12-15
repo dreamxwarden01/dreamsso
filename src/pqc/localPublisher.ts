@@ -323,6 +323,7 @@ function validateRollout(value: unknown, snapshot: DirectorySnapshot): Rollout {
     && snapshot.keys.some(k => k.publicKey.kid === selected && k.state === 'active'
       && same(k.purposes, [...allowed, 'key-readiness'].sort()))
     && Object.values(snapshot.peers).every(p => p.policy === 'pq_only')
+    // validateDirectorySnapshot canonicalizes key order before this comparison.
     && same(snapshot.keys.filter(k => k.state === 'active' && k.publicKey.kid !== selected).map(k => k.publicKey.kid),
       value.complete ? [] : previousKids), error);
   requirePqc([value.startedAtWallMs, value.startedAtMonotonicMs, value.deadlineWallMs]
@@ -502,12 +503,18 @@ export class LocalPublisher {
   }
   /** Startup admission only: no CAS/provision, clock confirmation or peer work.
    * Durable reads may fsync existing bytes, but never advance a content floor. */
-  async inspectLocal(): Promise<{ membership?: PeerMembership; rollout?: Rollout; issuance: Issuance; generation: string; digest: string; snapshot: DirectorySnapshot; reconciliation: 'serve' | 'advance_floor' }> {
+  inspectLocal() { return this.#localView(false); }
+  /** Reconcile the floor and obtain a fresh issuance view in a single load. */
+  readForSigning() { return this.#localView(true); }
+  async #localView(reconcile: boolean): Promise<{ membership?: PeerMembership; rollout?: Rollout; issuance: Issuance; generation: string; digest: string; snapshot: DirectorySnapshot; reconciliation: 'serve' | 'advance_floor' }> {
     const loaded = await this.#load();
-    try { return { ...(loaded.state.membership ? {membership:clone(loaded.state.membership)} : {}),
-      ...(loaded.state.rollout ? { rollout:clone(loaded.state.rollout) } : {}),
-      issuance: clone(loaded.state.issuance), generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
-      reconciliation: publisherReconciliation(loaded.state.snapshot, this.#floor().value) }; }
+    try {
+      if (reconcile) await this.#reconcile(loaded);
+      return { ...(loaded.state.membership ? {membership:clone(loaded.state.membership)} : {}),
+        ...(loaded.state.rollout ? { rollout:clone(loaded.state.rollout) } : {}),
+        issuance: clone(loaded.state.issuance), generation: loaded.store.generation, digest: loaded.digest, snapshot: clone(loaded.state.snapshot),
+        reconciliation: reconcile ? 'serve' : publisherReconciliation(loaded.state.snapshot, this.#floor().value) };
+    }
     finally { clearPrivateStore(loaded.store); }
   }
   /** Process cache only. It never resets a persisted floor or trusts UTC. */
@@ -907,6 +914,8 @@ export class LocalPublisher {
     const selected = kid(input.kid);
     return this.#mutate('retire', input, { kid: selected }, loaded => {
       const state = loaded.state, entry = state.snapshot.keys.find(key => key.publicKey.kid === selected);
+      // Only finishRollout can check the independent managed issuance pointers.
+      requirePqc(!state.rollout, 'publisher_rollout_required');
       requirePqc(entry && entry.state === 'active' && state.rotation?.kid !== selected, 'publisher_retirement_invalid');
       requirePqc(!Object.values(state.issuance).some(row => Object.values(row).includes(selected)), 'publisher_key_still_issuing');
       const time = this.#retirementClock();
@@ -968,6 +977,9 @@ export class LocalPublisher {
     return this.#mutate('revoke', input, { kid: selected }, loaded => {
       const state = loaded.state;
       if (state.snapshot.revokedKids.includes(selected)) return;
+      // Existing rollout keys must be withdrawn through beginRollout, which
+      // publishes a usable replacement and updates the same durable record.
+      requirePqc(!state.rollout || !state.snapshot.keys.some(k => k.publicKey.kid === selected), 'publisher_rollout_required');
       // A pruned key can still have live sessions. Its canonical public kid is
       // sufficient for an explicit operator tombstone; no private key is needed.
       this.#revokeSlot(loaded, selected);

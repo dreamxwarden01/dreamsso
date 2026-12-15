@@ -40,6 +40,9 @@ test('replace requires a suspended peer, the existing root, the same origin and 
   const fp=bootstrapFingerprint(a.anchor),id=a.issuer;
   await store.approve(a,'admin',ok);
   const old=store.boundFloors(a);
+  const activeRecord=store.read(id);
+  assert.throws(()=>store.checkReplacement(b,fp),{code:'managed_suspend_required'});
+  assert.deepEqual(store.read(id),activeRecord);
   await assert.rejects(store.replaceRoot(b,fp,'admin',ok));
   await store.hold(id,'admin');
   await assert.rejects(old.read(id));
@@ -85,6 +88,9 @@ test('a static overlay protects its source binding, rejects missing and rolled-b
   await assert.rejects(store.suspendStatic('other','admin',floor));
   await assert.rejects(store.approve(source,'admin',ok));
   const staticRecord=await store.suspendStatic(id,'admin',floor);
+  cfg.peers=[];assert.throws(open,{code:'managed_static_binding'});
+  cfg.peers=[{...source,origin:'https://changed.invalid'}];assert.throws(open,{code:'managed_static_binding'});
+  cfg.peers=[source];
   assert.equal(staticRecord.value.staticPin,fp);
   assert.equal(staticRecord.value.signingKid,null);assert.equal(staticRecord.value.suspendedBy,'admin');
   assert.deepEqual(staticRecord.value.floor,floor);
@@ -100,6 +106,9 @@ test('a static overlay protects its source binding, rejects missing and rolled-b
   await first.resume(id,ok);
   assert.equal(first.read(id).value.signingKid,null);
   await first.hold(id,'admin');
+  const held=first.read(id);
+  assert.throws(()=>first.checkReplacement(source,bootstrapFingerprint(next.anchor)),{code:'managed_reserved_identity'});
+  assert.deepEqual(first.read(id),held);
   await assert.rejects(first.replaceRoot(source,bootstrapFingerprint(next.anchor),'admin',ok));
   fs.writeFileSync(file,original);assert.throws(open);
   fs.unlinkSync(file);assert.throws(open);

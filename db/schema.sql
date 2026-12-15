@@ -208,6 +208,7 @@ CREATE TABLE rp_retired_sessions (
     client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
     PRIMARY KEY(sid, client_id)
 );
+CREATE INDEX idx_rp_retired_client ON rp_retired_sessions (client_id);
 
 CREATE TABLE refresh_tokens (
     id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),

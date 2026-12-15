@@ -120,7 +120,12 @@ test('Redis GETDEL and PostgreSQL row locks serialize code redemption with revoc
       await reset();
       const stale=await input();
       await database.query("INSERT INTO rp_retired_sessions(sid,client_id) VALUES($1,'fixture-rp')",[sid]);
-      await assert.rejects(redeemAuthorizationCode(stale,deps),(e:unknown)=>e instanceof CodeRedemptionError&&e.code==='invalid_client');
+      await database.query("UPDATE oauth_clients SET disabled_at=now() WHERE client_id='fixture-rp'");
+      await assert.rejects(redeemAuthorizationCode(await input(),deps),
+        (e:unknown)=>e instanceof CodeRedemptionError&&e.status===401&&e.code==='invalid_client');
+      await database.query("UPDATE oauth_clients SET disabled_at=NULL WHERE client_id='fixture-rp'");
+      await assert.rejects(redeemAuthorizationCode(stale,deps),
+        (e:unknown)=>e instanceof CodeRedemptionError&&e.status===400&&e.code==='invalid_grant');
       assert.equal(signed,0);
       const fresh=randomUUID();
       await database.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at) VALUES($1,$2,digest($3::text,'sha256'),now()+interval '1 hour')",[fresh,sub,randomUUID()]);

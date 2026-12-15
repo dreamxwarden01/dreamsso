@@ -297,6 +297,88 @@ test('login-flow ordering fences suspension, restoration and concurrent session 
       }
     });
 
+    await t.test('a replaced RP requires a new browser SID, including step-up, while other RPs keep the original session', async t => {
+      const { default: express } = await import('express');
+      const { default: cookieParser } = await import('cookie-parser');
+      const { default: argon2 } = await import('argon2');
+      const { authorizeRouter } = await import('../src/routes/authorize.js');
+      const { getTxn, consumeTxn } = await import('../src/oidc/transactions.js');
+      const { consumeCode } = await import('../src/oidc/codes.js');
+      const { invalidateClientSessions } = await import('../src/rootReplacement.js');
+      const app = express();
+      app.use(cookieParser(), express.urlencoded({ extended: false }), authorizeRouter);
+      const server = app.listen(0, '127.0.0.1');
+      await new Promise<void>((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      const address = server.address(); assert.ok(address && typeof address === 'object');
+      const base = 'http://127.0.0.1:' + address.port;
+      const sub = await seed(), password = randomBytes(24).toString('hex');
+      await database.query('UPDATE identities SET password_hash=$2 WHERE sub=$1', [sub, await argon2.hash(password)]);
+      const redirectUri = 'https://rp.example.invalid/callback', rp = 'rotated', other = 'unrelated';
+      for (const id of [rp, other]) await database.query(
+        'INSERT INTO oauth_clients(client_id,name,redirect_uris) VALUES($1,$1,ARRAY[$2::text])', [id, redirectUri]);
+      const original = response();
+      const { sid } = await createSession(original.res, {
+        userSub: sub, amr: ['pwd'], loginFlowGeneration: await startLoginFlow(database),
+      }, creator);
+      let cookie = 'sso_session=' + original.calls[0].value;
+      // Isolate the session cutoff that runs while the target is disabled.
+      await database.query('UPDATE sessions SET clients=$1 WHERE sid=$2', [[rp, other], sid]);
+      await database.query('UPDATE oauth_clients SET disabled_at=now() WHERE client_id=$1', [rp]);
+      assert.equal(await withRoleTransaction(db => invalidateClientSessions(db, rp), mutator), 1);
+      await database.query('UPDATE oauth_clients SET disabled_at=NULL WHERE client_id=$1', [rp]);
+      const request = async (path: string, body?: Record<string, string>) => {
+        const res = await fetch(base + path, { method: body ? 'POST' : 'GET', redirect: 'manual',
+          headers: { cookie }, body: body && new URLSearchParams(body) });
+        await res.body?.cancel();
+        return res;
+      };
+      const authorize = async (id: string, extra: Record<string, string>) => {
+        const query = new URLSearchParams({ client_id: id, redirect_uri: redirectUri, response_type: 'code', scope: 'openid',
+          code_challenge_method: 'S256', code_challenge: 'test-challenge', state: 'test-state', ...extra });
+        const res = await request('/authorize?' + query);
+        assert.equal(res.status, 302);
+        return new URL(res.headers.get('location')!, base);
+      };
+      for (const stepup of ['', 'totp']) {
+        const silent = await authorize(rp, { prompt: 'none', stepup });
+        assert.equal(silent.searchParams.get('error'), 'login_required');
+        assert.equal(silent.searchParams.get('state'), 'test-state');
+        assert.equal(silent.searchParams.has('code'), false);
+      }
+      const unchanged = await authorize(other, { prompt: 'none' });
+      assert.equal((await consumeCode(unchanged.searchParams.get('code')!))?.sid, sid);
+      const challenge = await authorize(rp, { stepup: 'totp' });
+      assert.equal(challenge.pathname, '/login');
+      const challengeId = challenge.searchParams.get('txn')!;
+      const step = await getTxn(challengeId); assert.ok(step);
+      assert.equal(step.mfa, undefined);
+      await consumeTxn(challengeId);
+
+      const login = await authorize(rp, {});
+      assert.equal(login.pathname, '/login');
+      const txn = login.searchParams.get('txn')!, initial = await getTxn(txn); assert.ok(initial);
+      const verified = await request('/login', { txn, csrf: initial.csrf, username: 'fixture_' + sub.slice(0, 12), password });
+      assert.equal(verified.status, 200);
+      const setCookie = verified.headers.get('set-cookie'); assert.ok(setCookie);
+      cookie = setCookie.split(';')[0];
+      const fresh = await getTxn(txn); assert.ok(fresh?.kmsi);
+      assert.notEqual(fresh.kmsi.sid, sid);
+      const accepted = await request('/login/stay', { txn, csrf: fresh.csrf, choice: 'no' });
+      assert.equal(accepted.status, 302);
+      const code = new URL(accepted.headers.get('location')!).searchParams.get('code');
+      assert.ok(code);
+      assert.equal((await consumeCode(code))?.sid, fresh.kmsi.sid);
+
+      // Even when the pending logout arrives after the login it addresses only the old SID.
+      const queued = await database.query("SELECT payload FROM event_outbox WHERE kind='logout' AND target_client_id=$1", [rp]);
+      assert.deepEqual(queued.rows, [{ payload: { sub, sid } }]);
+      const repeated = await authorize(rp, { prompt: 'none' });
+      assert.equal((await consumeCode(repeated.searchParams.get('code')!))?.sid, fresh.kmsi.sid);
+      assert.equal((await loadSessionBySid(sid))?.userSub, sub);
+      assert.deepEqual((await database.query('SELECT clients FROM sessions WHERE sid=$1', [sid])).rows[0].clients, [other]);
+    });
+
     await t.test('an ambiguous COMMIT response never exposes a session cookie', async () => {
       const sub = await seed(), output = response();
       await assert.rejects(createSession(output.res, { userSub: sub, amr: ['pwd'], loginFlowGeneration: await startLoginFlow(database) },
