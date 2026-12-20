@@ -1,3 +1,19 @@
+// Shared by Account and SSO Admin. Keep the viewer's local zone while fixing
+// field order, punctuation and the 12-hour clock across browser locales.
+const localTimestamp = new Intl.DateTimeFormat('en-US', {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit',
+  hourCycle: 'h12', timeZoneName: 'short',
+});
+
+export function fmtTimestamp(value, fallback = '—') {
+  if (value == null || value === '') return fallback;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return fallback;
+  const p = Object.fromEntries(localTimestamp.formatToParts(date).map(({ type, value }) => [type, value]));
+  return `${p.year.padStart(4, '0')}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second} ${p.dayPeriod} ${p.timeZoneName}`;
+}
+
 // cf-ipcountry (2-char ISO) -> human label. T1 = Tor exit; null/XX/unknown -> Unknown.
 export function fmtCountry(code) {
   if (!code || code === 'XX') return 'Unknown';

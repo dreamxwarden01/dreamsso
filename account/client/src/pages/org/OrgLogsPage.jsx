@@ -3,6 +3,7 @@ import { useOutletContext } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { getOrgLogs, clearOrgLogs } from '../../api.js';
 import { Ph } from '../../components/Skeleton.jsx';
+import { fmtTimestamp } from '../../format.js';
 
 // The server stores and serves UTC only; grouping is pure presentation in the
 // viewer's local timezone.
@@ -17,8 +18,6 @@ function bucketOf(iso) {
   if (days <= 30) return 'Previous 30 days';
   return 'Earlier';
 }
-const fmtTime = (iso) =>
-  new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 // First group of placeholder entries — shared by the pane's own loading state
 // and the gate-level skeleton.
@@ -162,7 +161,7 @@ export default function OrgLogsPage() {
                     )}
                     {e.cleared_at && <span className="pill" style={{ marginLeft: 8 }}>cleared</span>}
                   </p>
-                  <p className="text-faint" style={{ margin: 0, fontSize: 12, whiteSpace: 'nowrap' }}>{fmtTime(e.created_at)}</p>
+                  <p className="text-faint" style={{ margin: 0, fontSize: 12, maxWidth: '48%', textAlign: 'right', textWrap: 'balance' }}>{fmtTimestamp(e.created_at)}</p>
                 </div>
               ))}
             </div>

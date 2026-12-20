@@ -58,11 +58,7 @@ export function manualPage(value, wanted, pages) {
   const digits = String(value).replace(/\D/g, ''), parsed = Number(digits);
   return !digits || !Number.isFinite(parsed) || parsed < 1 ? wanted : Math.min(pages, parsed);
 }
-export function formatInvitationTime(value) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: true, timeZoneName: 'short' }).formatToParts(new Date(value)).map((p) => [p.type, p.value]));
-  return `${parts.year.padStart(4, '0')}/${parts.month}/${parts.day} ${parts.hour.padStart(2, '0')}:${parts.minute} ${parts.dayPeriod} ${parts.timeZoneName}`;
-}
+export { fmtTimestamp as formatInvitationTime } from '../../../format.js';
 export function relativeInvitationTime(value, now = Date.now()) {
   if (!Number.isFinite(value) || !Number.isFinite(now)) return '—';
   const future = value > now, seconds = Math.abs(value - now) / 1000;

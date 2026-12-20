@@ -11,6 +11,8 @@ test('PQ progress stops polling when complete and reports paused/retention state
   assert.match(rotationMessage(value), /24-hour/); assert.equal(rotationMessage(value).includes('five'), false);
   const legacy = { rotation: { activate_after: null } };
   assert.equal(pendingRotation(legacy), legacy.rotation); assert.match(rotationMessage(legacy), /Publishing/);
+  const scheduled = new Date(2026, 0, 2, 13, 4, 5).toISOString();
+  assert.match(rotationMessage({ rotation: { activate_after: scheduled } }), /^Starts no earlier than 2026-01-02 01:04:05 PM .+$/);
 });
 
 import { canRevoke, hasOperation, keyLabel, rolloutSummary, validSigningStatus } from './keyRotation.js';

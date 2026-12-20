@@ -6,7 +6,7 @@ import Icon from '../../components/Icon.jsx';
 import Modal from '../../components/Modal.jsx';
 import ActionChallengeModal from '../../components/ActionChallengeModal.jsx';
 import PasswordRules, { passwordValid } from '../../components/PasswordRules.jsx';
-import { fmtLocation } from '../../format.js';
+import { fmtLocation, fmtTimestamp } from '../../format.js';
 import { Ph, Skeleton } from '../../components/Skeleton.jsx';
 import { initials } from '../../components/Avatar.jsx';
 import SaveBar from '../../components/SaveBar.jsx';
@@ -22,7 +22,7 @@ const DEVICE_ICON = { desktop: 'laptop', mobile: 'phone', tablet: 'tablet' };
 const deviceLabel = (d) => (typeof d === 'string' ? d : (d?.name || 'Unknown device'));
 const deviceType = (d) => (d && typeof d === 'object' ? d.type : undefined);
 const fmtDate = (iso) => (iso ? new Date(iso).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : '—');
-const fmtWhen = (iso) => (iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'never');
+const fmtWhen = (iso) => fmtTimestamp(iso, 'never');
 
 // Loading: keep the fixed chrome (back link, header frame, section rail) and
 // skeleton only the variable parts (name, badges, section body). Exported so

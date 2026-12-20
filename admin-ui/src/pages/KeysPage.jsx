@@ -5,10 +5,7 @@ import IconDialog from '../IconDialog.jsx';
 import { SkelListRow } from '../Skel.jsx';
 import { canRevoke, hasOperation, keyLabel, pendingRotation, rolloutSummary, rotationMessage } from '../keyRotation.js';
 import SigningProgress, { DirectoryRoot } from './SigningProgress.jsx';
-
-const fmt = iso => iso ? new Date(iso).toLocaleString(undefined, {
-  year:'numeric', month:'short', day:'numeric', hour:'numeric', minute:'2-digit',
-}) : '—';
+import { fmtTimestamp } from '../../../account/client/src/format.js';
 
 function statusPill(key, rollout) {
   if (['active','staged','retiring'].includes(key.status))
@@ -21,8 +18,8 @@ function statusPill(key, rollout) {
 
 function describeKey(key, data) {
   if (data.profile!=='pq') {
-    if (key.status==='next') return key.activate_after ? 'starts no earlier than ' + fmt(key.activate_after) : 'publishing';
-    return 'activated ' + fmt(key.activated_at) + (key.retired_at ? ' · retired ' + fmt(key.retired_at) : '');
+    if (key.status==='next') return key.activate_after ? 'starts no earlier than ' + fmtTimestamp(key.activate_after) : 'publishing';
+    return 'activated ' + fmtTimestamp(key.activated_at) + (key.retired_at ? ' · retired ' + fmtTimestamp(key.retired_at) : '');
   }
   if (key.status==='retiring') return 'verifies previously signed tokens';
   if (key.status==='staged') return 'checking with connected apps';

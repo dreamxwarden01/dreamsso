@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getMtls, mtlsCsr, mtlsInstall, mtlsEnforce, mtlsReset } from './api.js';
+import { fmtTimestamp } from '../../account/client/src/format.js';
 
 // Service-to-service mTLS — the SSO twin of videosite's card. The edge
 // (Cloudflare) enforces mTLS and lets S2S calls skip bot management; the cert
@@ -7,10 +8,6 @@ import { getMtls, mtlsCsr, mtlsInstall, mtlsEnforce, mtlsReset } from './api.js'
 // leaves) and is stripped at the edge, so there is no verification side here.
 // Enforce = present the certificate on all outbound service calls (event
 // delivery); it applies immediately on flip.
-
-// Server sends ISO UTC; render in the viewer's zone like "Sep 7, 2026 at
-// 1:41:47 AM PDT" — Intl falls back to GMT+N where the zone has no short name.
-const fmtTs = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' }) : '—');
 
 // Same validation vocabulary as videosite's card (mtls service reasons).
 const CERT_ERR = {
@@ -208,8 +205,8 @@ export default function MtlsCard() {
               <div className="grid2">
                 <InfoCell label="Common name" value={mtls.cn || '—'} />
                 <InfoCell label="Issuer" value={mtls.issuer || '—'} />
-                <InfoCell label="Not valid before" value={fmtTs(mtls.not_before)} />
-                <InfoCell label="Not valid after" value={fmtTs(mtls.not_after)} style={expired ? { color: 'var(--danger)' } : undefined} />
+                <InfoCell label="Not valid before" value={fmtTimestamp(mtls.not_before)} />
+                <InfoCell label="Not valid after" value={fmtTimestamp(mtls.not_after)} style={expired ? { color: 'var(--danger)' } : undefined} />
               </div>
               {expired && (
                 <p className="err" style={{ margin: 0 }}>

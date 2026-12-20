@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { rolloutSummary } from '../keyRotation.js';
 import { CopyValue, Fingerprint } from './ClientDirectory.jsx';
+import { fmtTimestamp } from '../../../account/client/src/format.js';
 
-const fmt = time => typeof time === 'number' && Number.isFinite(time)
-  ? new Date(time).toLocaleString(undefined,{day:'numeric',month:'short',hour:'numeric',minute:'2-digit',second:'2-digit'}) : null;
+const fmt = time => Number.isFinite(time) ? fmtTimestamp(time, null) : null;
 const labels = {
   current: ['Current', 'pill-ok'],
   waiting: ['Waiting', 'pill-warn'],

@@ -14,6 +14,7 @@ RUN cd admin-ui && npm ci
 COPY admin-ui/ ./admin-ui/
 COPY src/ ./src/
 COPY account/client/src/components/BrandMark.jsx ./account/client/src/components/BrandMark.jsx
+COPY account/client/src/format.js ./account/client/src/format.js
 COPY account/client/public/brand ./account/client/public/brand
 RUN cd admin-ui && npm run build
 

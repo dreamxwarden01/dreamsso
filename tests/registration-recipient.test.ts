@@ -56,7 +56,8 @@ function clientFixture(page: 'start' | 'complete' = 'start', options: Record<str
     crypto: { randomUUID: () => `00000000-0000-4000-8000-${String((options.uuidOffset || 0) + ++sequence).padStart(12, '0')}` },
     window: { location: { replace: (value: string) => redirects.push(value) } },
   };
-  const helpers = sourceModule('account/client/src/components/registration/invitation.js', {}, globals);
+  const format = sourceModule('account/client/src/format.js', {}, globals);
+  const helpers = sourceModule('account/client/src/components/registration/invitation.js', { '../../format.js': format }, globals);
   const Icon = () => null;
   const ui = sourceModule('account/client/src/components/registration/RecipientUi.jsx', {
     react, 'react/jsx-runtime': runtime, '../Icon.jsx': { __esModule: true, default: Icon }, './invitation.js': helpers, './recipient.css': {},
@@ -647,8 +648,9 @@ test('exact deadline and unknown metadata fail closed in the actual shared helpe
   assert.equal(h.helpers.invitationStatus(invitation(), now + 3600000), 'expired');
   assert.equal(h.helpers.invitationStatus(invitation({ expires_at: 'bad' }), now), 'unavailable');
   assert.equal(h.helpers.invitationStatus(invitation({ status: 'mystery' }), now), 'unavailable');
-  const value = h.helpers.formatInvitationTime(new Date(2026, 10, 18, 9, 4).toISOString());
-  assert.match(value, /^2026\/11\/18 09:04 AM .+$/);
+  const value = h.helpers.formatInvitationTime(new Date(2026, 10, 18, 9, 4, 6).toISOString());
+  assert.match(value, /^2026-11-18 09:04:06 AM .+$/);
+  assert.equal(h.helpers.formatInvitationTime('bad'), 'Deadline unavailable');
 });
 
 test('final account submit requires its own current human proof when configured', async () => {

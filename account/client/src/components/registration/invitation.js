@@ -1,3 +1,5 @@
+import { fmtTimestamp } from '../../format.js';
+
 export const INVITATION_CODE_RE = /^[A-Z0-9]{12}$/;
 export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const emailValid = (value) => EMAIL_RE.test(value) && value.length <= 254;
@@ -13,12 +15,7 @@ export function invitationStatus(invitation, now = Date.now()) {
 }
 
 export function formatInvitationTime(value) {
-  const at = new Date(value);
-  if (!value || !Number.isFinite(at.getTime())) return 'Deadline unavailable';
-  const parts = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: true, timeZoneName: 'short' }).formatToParts(at);
-  const part = (type) => parts.find((item) => item.type === type)?.value || '';
-  return `${part('year')}/${part('month')}/${part('day')} ${part('hour')}:${part('minute')} ${part('dayPeriod')} ${part('timeZoneName')}`;
+  return fmtTimestamp(value, 'Deadline unavailable');
 }
 
 export function invitationErrorStatus(error) {

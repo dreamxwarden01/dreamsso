@@ -51,7 +51,7 @@ test('manual page input sanitizes text, clamps and retains the requested target 
 test('relative and exact times keep strict boundaries and the actual timezone', () => {
   const now = 1000000000000;
   for (const [delta, expected] of [[0, 'just now'], [-60000, '1 minute ago'], [3600000, 'in 1 hour'], [-86400000, '1 day ago'], [-30 * 86400000, '1 month ago'], [365 * 86400000, 'in 1 year']]) assert.equal(relativeInvitationTime(now + delta, now), expected);
-  assert.match(formatInvitationTime(now), /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2} (AM|PM) .+$/);
+  assert.match(formatInvitationTime(now), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (AM|PM) .+$/);
   assert.equal(invitationError({ code: 'rate_limited', data: { retry_after: 37 } }), 'Please wait 37 seconds before sending another email.');
   assert.doesNotMatch(invitationError({ code: 'rate_limited', data: { retry_after: 'private-token' } }), /private-token/);
 });

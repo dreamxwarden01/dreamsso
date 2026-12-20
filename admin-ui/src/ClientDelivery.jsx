@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { apiErrorMessage, getClientDelivery, recoverClientDelivery } from './api.js';
 import { SaveButton, useSaveFeedback } from './SaveFeedback.jsx';
 import { clearRecovery, deliveryOutcome, pendingRecovery, recoveryMessage, recoveryRequest, retainRecovery } from './clientDelivery.js';
+import { fmtTimestamp } from '../../account/client/src/format.js';
 
 const uncertainMessage = 'Recovery may already be queued. Resync access retries the same request; it does not replay old access grants.';
 
@@ -80,7 +81,7 @@ export default function ClientDelivery({ client, owner, locked, dirty, onBusyCha
     <p className="note" style={{ minHeight: '3em', margin: '0 0 14px', fontSize: 12, lineHeight: 1.5 }}>
       Counts cover retained notifications; delivered history is kept for 30 days.<br />
       {unavailable ? (loading ? 'Loading delivery status…' : 'Delivery status unavailable.') : summary.last_outcome
-        ? <>{deliveryOutcome(summary.last_outcome.code)} {summary.last_outcome.at && <time dateTime={summary.last_outcome.at}>{new Date(summary.last_outcome.at).toLocaleString()}</time>}</>
+        ? <>{deliveryOutcome(summary.last_outcome.code)} {summary.last_outcome.at && <time dateTime={summary.last_outcome.at}>{fmtTimestamp(summary.last_outcome.at)}</time>}</>
         : 'No delivery outcome recorded.'}
     </p>
     <div className="form-actions" style={{ flexWrap: 'wrap', alignItems: 'flex-start' }}>
