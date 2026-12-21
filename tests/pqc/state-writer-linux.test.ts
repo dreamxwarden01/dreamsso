@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
+import {tracingChannel} from 'node:diagnostics_channel';
 import {once} from 'node:events';
 import {compareAndSwapStateFile,readStateFile,stopStateWriters} from '../../src/pqc/stateFile.js';
 import {DurableState} from '../../src/pqc/durableState.js';
@@ -13,6 +14,28 @@ async function fixture(run:(file:string)=>Promise<void>){
  try{await run(path.join(parent,'state.bin'));}finally{fs.rmSync(parent,{recursive:true,force:true});}
 }
 const linux=process.platform==='linux';
+test('flock and its worker receive an empty environment even with parent coverage enabled',{skip:!linux},()=>fixture(async file=>{
+ const channel=tracingChannel('child_process.spawn').start;
+ const counts:number[]=[];
+ // Count the final entries after Node normalizes spawn options. Never record their contents.
+ function observe(message:unknown){
+  const {options}=message as {options:{file:string,envPairs:string[]}};
+  if(options.file==='/usr/bin/flock')counts.push(options.envPairs.length);
+ }
+ const previous=process.env.NODE_V8_COVERAGE;
+ channel.subscribe(observe);
+ try{
+  process.env.NODE_V8_COVERAGE=path.join(path.dirname(file),'synthetic-coverage');
+  await compareAndSwapStateFile(file,null,Buffer.from('initial'));
+  assert.deepEqual(counts,[0]);
+  assert.equal(readStateFile(file).bytes.toString(),'initial');
+ }finally{
+  channel.unsubscribe(observe);
+  if(previous===undefined)delete process.env.NODE_V8_COVERAGE;
+  else process.env.NODE_V8_COVERAGE=previous;
+ }
+}));
+
 test('actual flock worker serializes competing CAS updates without dropping or replacing another writer',{skip:!linux},()=>fixture(async file=>{
  await compareAndSwapStateFile(file,null,Buffer.from('initial'));
  const first=readStateFile(file);

@@ -128,7 +128,8 @@ export interface SessionPolicy {
   issuer: string;
   algorithms: readonly ApplicationAlgorithm[];
   revokedKids: readonly string[];
-  metadata: Readonly<{ revision: string; policy: PeerMode }>;
+  /** Durations at sampling, measured from the original challenge, including transit time. */
+  metadata: Readonly<{ revision: string; policy: PeerMode; directoryAgeMs: number; leaseRemainingMs: number }>;
   assertCurrent(): Promise<void>;
 }
 export interface RuntimePublisher extends Partial<Pick<LocalPublisher,'scopedView'|'scopedSigner'>> {
@@ -849,8 +850,13 @@ export class PqRuntime {
     const guard=this.#guard(issuer);
     const initial = await this.pair(issuer, this.issuer);guard();
     const accepted = algorithms(initial.mode), revoked = Object.freeze([...initial.floor.revokedKids]);
+    const { lease, snapshot } = initial.value;
+    const sample = this.#ports.clock.read();
+    requireFreshDirectory(lease, sample);
     return Object.freeze({ issuer, algorithms: accepted, revokedKids: revoked,
-      metadata: Object.freeze({ revision: initial.value.snapshot.revision, policy: initial.mode }),
+      metadata: Object.freeze({ revision: snapshot.revision, policy: initial.mode,
+        directoryAgeMs: sample.monotonicMs - lease.sentAtMonotonicMs,
+        leaseRemainingMs: lease.expiresAtMonotonicMs - sample.monotonicMs }),
       assertCurrent: async () => {
         const now = await this.pair(issuer, this.issuer);guard();
         requirePqc(JSON.stringify(algorithms(now.mode)) === JSON.stringify(accepted)

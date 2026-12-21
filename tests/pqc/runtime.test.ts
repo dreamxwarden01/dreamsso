@@ -95,6 +95,43 @@ test('business policy rejects staged keys, directory role, wrong purpose and ML 
   await assert.rejects(jwtVerify(await token(f), staged.keys, { algorithms: [...staged.algorithms] }));
 });
 
+test('session policy reports the original directory lease through cache hits and failed refresh', async t => {
+  const f = await runtimePair(); t.after(f.close);
+  const read = () => f.b.runtime.sessionPolicy(f.a.issuer);
+  const first = await read();
+  assert.equal(first.metadata.directoryAgeMs, 0);
+  assert.equal(first.metadata.leaseRemainingMs, 600_000);
+  assert.ok(Object.isFrozen(first.metadata));
+  f.clock.advance(15_000);
+  const cached = await read();
+  assert.equal(f.b.transports, 1);
+  assert.equal(cached.metadata.directoryAgeMs, 15_000);
+  assert.equal(cached.metadata.leaseRemainingMs, 585_000);
+
+  f.b.transportOverride = async () => { throw Error('Synthetic offline issuer'); };
+  f.clock.advance(575_000);
+  const fallback = await read();
+  assert.equal(f.b.transports, 2);
+  assert.equal(fallback.metadata.revision, first.metadata.revision);
+  assert.equal(fallback.metadata.directoryAgeMs, 590_000);
+  assert.equal(fallback.metadata.leaseRemainingMs, 10_000);
+  f.clock.advance(10_000);
+  await assert.rejects(read());
+  await assert.rejects(fallback.assertCurrent());
+
+  // A fresh proof can renew the same revision. Time in transit is already spent.
+  f.clock.advance(6_000);
+  f.b.transportOverride = async (_url, init) => {
+    const reply = await f.a.runtime.answerChallenge(JSON.parse(String(init.body)));
+    f.clock.advance(750);
+    return new Response(reply, { headers: { 'content-type': 'application/jose' } });
+  };
+  const renewed = await read();
+  assert.equal(renewed.metadata.revision, first.metadata.revision);
+  assert.equal(renewed.metadata.directoryAgeMs, 750);
+  assert.equal(renewed.metadata.leaseRemainingMs, 599_250);
+});
+
 test('session policy separates explicit revocation from ordinary retiring/unpublished history', async t => {
   const f = await runtimePair(); t.after(f.close);
   const policy = await f.b.runtime.sessionPolicy(f.a.issuer);

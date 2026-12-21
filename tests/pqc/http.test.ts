@@ -97,14 +97,14 @@ test('HTTP slow/incomplete body has a finite deadline and does not invoke signer
   assert.deepEqual(JSON.parse(response.body), { error: 'request_timeout' });
 });
 
-test('HTTP global and known-peer rates are bounded and reset only by process-monotonic window', async t => {
+test('anonymous JSON and public JWKS limits reset on the process-monotonic window', async t => {
   const f = await runtimePair(); t.after(f.close);
   let instant = 0;
   const app = await server({ runtime: f.a.runtime, now: () => instant, globalPerMinute: 4, peerPerMinute: 2, publicPerMinute: 2 }); t.after(app.close);
   const value = { v: 1, issuer: f.a.issuer, requester: f.b.issuer, nonce: Buffer.alloc(32, 2).toString('base64url') };
   for (let index = 0; index < 2; index++) assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(value) })).status, 200);
-  const peerLimited = await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(value) });
-  assert.equal(peerLimited.status, 429); assert.equal(peerLimited.headers['retry-after'], '5');
+  const limited = await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(value) });
+  assert.equal(limited.status, 429); assert.equal(limited.headers['retry-after'], '5');
   assert.equal((await send(app.port, PUBLIC_PQ_JWKS_PATH, { method: 'GET' })).status, 200);
   assert.equal((await send(app.port, PUBLIC_PQ_JWKS_PATH, { method: 'GET' })).status, 200);
   assert.equal((await send(app.port, PUBLIC_PQ_JWKS_PATH, { method: 'GET' })).status, 429);
@@ -113,6 +113,33 @@ test('HTTP global and known-peer rates are bounded and reset only by process-mon
   assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(value) })).status, 429);
   instant = 60_000;
   assert.equal((await send(app.port, DIRECTORY_CHALLENGE_PATH, { body: JSON.stringify(value) })).status, 200);
+});
+
+test('static JSON names share one allowance without using the verified v1 peer allowance', async t => {
+  for (const [globalPerMinute, peerPerMinute, signedSlots] of [[4, 1, 1], [3, 3, 2]] as const) {
+    const f = await runtimePair(); t.after(f.close);
+    const app = await server({ now: () => f.clock.read().monotonicMs, globalPerMinute, peerPerMinute, runtime: {
+      issuer: f.b.issuer,
+      hasPeer: id => id === f.a.issuer || id === 'other-static',
+      publicJwks: () => f.b.runtime.publicJwks(),
+      answerChallenge: async () => 'synthetic.legacy.response',
+      answerReadiness: (token, admit) => f.b.runtime.answerReadiness(token, admit),
+    } });
+    t.after(app.close);
+    const json = (requester: string) => send(app.port, DIRECTORY_CHALLENGE_PATH, {
+      body: JSON.stringify(new ChallengeBook().issue(f.b.issuer, requester, f.clock.read()).request),
+    });
+    assert.equal((await json(f.a.issuer)).status, 200);
+    assert.equal((await json('other-static')).status, 429);
+    // First case hits the signed peer limit. The second hits the shared v1 total.
+    for (let i = 0; i <= signedSlots; i++) {
+      const pending = await f.a.runtime.prepareReadiness(f.b.issuer, 'active');
+      const result = await send(app.port, READINESS_PATH, { type: 'application/jose', body: pending.requestToken });
+      assert.equal(result.status, i < signedSlots ? 200 : 429);
+      if (result.status === 200) await f.a.runtime.completeReadiness(pending, result.body);
+      f.clock.advance(5_000);
+    }
+  }
 });
 
 test('exhausted public JWKS budget, including bad methods, cannot starve admitted machine challenges', async t => {

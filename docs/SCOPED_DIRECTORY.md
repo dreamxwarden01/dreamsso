@@ -78,6 +78,14 @@ verified requester after validation and before signing a response. Propagate
 any error to the handler. Missing admission prevents a successful response.
 The wire format and the legacy JSON challenge remain unchanged.
 
+Legacy JSON challenges are available only for the original active static
+peers. All unsigned requests share one anonymous reply allowance, regardless
+of the requester name. By default they can use up to 30 of the 120 v1
+replies per minute. They never consume a verified peer's allowance or the
+v2 reply budget. A custom limit caps the anonymous share at the smaller of
+one peer's allowance and half the v1 total, rounded down with a minimum of
+one. A single available slot is first come, first served.
+
 ## Rollout and storage
 
 The service verifies a scoped response under the existing independent root
@@ -164,6 +172,20 @@ original lease for at most ten minutes from the original challenge, subject
 to the clock and persisted trust floor. An expired lease cannot authorize
 verification. Revocation does not forcibly terminate all existing sessions.
 Include session handling and confirmation of peer updates in incident recovery.
+
+For in-process consumers, `sessionPolicy(issuer).metadata` on the resolved
+policy includes `directoryAgeMs` and `leaseRemainingMs`. Both are sampled
+from the runtime's monotonic clock. Age starts when the original challenge
+was sent, so it includes network time. Cache hits and failed refreshes do
+not restart the lease. A new proof can renew it even at the same revision.
+
+If caching a snapshot, start a suspend-aware monotonic timer **before**
+calling `sessionPolicy` and cap its lifetime at the smaller of the local TTL
+and `leaseRemainingMs`. Discard expired snapshots and those from another
+boot. These fields are point-in-time observations. Keep calling
+`assertCurrent()` for admission, as the policy may change earlier.
+Only the local API gains these fields. Session evidence and wire messages
+keep their existing formats.
 
 ### Compatibility
 

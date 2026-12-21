@@ -263,8 +263,12 @@ export async function compareAndSwapStateFile(file: string, expected: string | n
   return new Promise<void>((resolve, reject) => {
     let child: ReturnType<typeof spawn>;
     try {
+      // flock, Node and the optional source loader all use absolute paths.
+      // Node forwards coverage from the parent unless explicitly overridden.
+      const env: NodeJS.ProcessEnv = Object.create(null);
+      env.NODE_V8_COVERAGE = undefined;
       child = spawn('/usr/bin/flock', ['--exclusive', '--wait', '5', '--no-fork', lock, process.execPath, ...loader, worker, file],
-        { shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+        { env, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch { input.fill(0); closed(); reject(new StateFileError('state_unavailable')); return; }
     let output = '', length = 0, failed = false, settled = false;
     const finish = (error?: StateFileError) => {
