@@ -7,7 +7,7 @@ import {closeS2SFetch,destroyS2SFetch} from './s2sFetch.js';
 import express, { type ErrorRequestHandler } from 'express';
 import { ClientAssertionUnavailable } from './oidc/clientAssertionValidation.js';
 import cookieParser from 'cookie-parser';
-import { config } from './config.js';
+import { config, isConfigured } from './config.js';
 import { getSetting, hasSetting } from './settings.js';
 import { securityHeaders } from './security.js';
 import { wellKnownRouter } from './routes/wellknown.js';
@@ -40,6 +40,7 @@ import { orgRouter } from './routes/org.js';
 import { setupGate, setupRouter, useDirectoryInstaller } from './routes/setup.js';
 import { createPqInstall, freshInstallRequested, localSsoBinding, requireEmptyInstallation, canResumeBoundAccount } from './setup/pqInstall.js';
 import { resolveSetupState, isSetupComplete, isSetupConfigured } from './setup/state.js';
+import { legacyDatabaseTarget, splitDatabaseMode } from './setup/database.js';
 import { ensureSetupToken, SETUP_TOKEN_FILE } from './setup/token.js';
 import { wakeActivatedEvents,startEventPump,stopEventPump,settleEventPump } from './events.js';
 import { sweepInvitations } from './registration.js';
@@ -51,7 +52,7 @@ import { pool } from './db.js';
 import { redis } from './redis.js';
 import { getSigningKey,getJwks } from './keys.js';
 import { cleanExpiredSessions } from './oidc/sessions.js';
-import { runMigrations } from './db/migrations.js';
+import { verifySchema } from './db/migrations.js';
 import crypto from 'node:crypto';
 import { render404Page } from './views.js';
 
@@ -205,16 +206,29 @@ app.use(async (req, res) => {
 });
 
 async function main() {
+  const split = splitDatabaseMode(process.env);
+  const fresh = freshInstallRequested(process.env);
+  // Even the held PQ installer requires a pre-migrated database. An
+  // explicitly empty legacy installation may still serve the original wizard.
+  const blank = !split && !fresh && !pqConfigurationDeclared()
+    && (!config.databaseUrl || (await legacyDatabaseTarget(pool)).empty);
+  if (!blank) {
+    if (!isConfigured()) throw Error('database_configuration_required');
+    await verifySchema();
+    await assertEmailChangeSchema();
+  }
+  if (lifecycle.stopping) return;
   await initializePqTrust(wakeActivatedEvents);
-  await resolveSetupState();
-  if (freshInstallRequested(process.env)) {
+  if (!blank) {
+    await resolveSetupState();
+    if (!isSetupConfigured() || (split && !fresh && !isSetupComplete())) throw Error('database_setup_unavailable');
+  }
+  if (fresh) {
     const runtime = currentPqRuntime();
     if (!runtime || !migrationAdmission.enabled || !isSetupConfigured() || isSetupComplete()
       || config.accountClientId !== 'account' || process.env.ISSUER !== config.issuer
       || process.env.ACCOUNT_PORTAL_URL !== runtime.peerOrigin('account')) throw Error('pq_install_configuration_invalid');
     await requireEmptyInstallation(pool);
-    await runMigrations({ strict: true });
-    await assertEmailChangeSchema();
     directoryOnly = true;
     const binding = localSsoBinding(process.env);
     useDirectoryInstaller(createPqInstall(runtime, async () =>
@@ -255,11 +269,6 @@ async function main() {
     return;
   }
 
-  // Authentication and event delivery depend on the current schema. Refuse a
-  // configured boot after migration failure instead of serving broken routes.
-  // The unconfigured installer branch above still starts without a database.
-  await runMigrations({ strict: true });
-  await assertEmailChangeSchema();
   const signingStatus = currentPqRuntime() ? 'pinned directory trust' : 'signing kid ' + (await getSigningKey()).kid;
   await migrationAdmission.startBusiness(async()=>{
   await confirmDirectoryAdmission();

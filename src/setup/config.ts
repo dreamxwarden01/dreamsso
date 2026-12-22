@@ -8,6 +8,7 @@ import { applyConfig, isValidKek } from '../config.js';
 import { reconnectDb } from '../db.js';
 import { reconnectRedis } from '../redis.js';
 import { markConfigured } from './state.js';
+import { legacyDatabaseTarget, splitDatabaseMode } from './database.js';
 
 // Where the wizard writes the resolved .env, and the consolidated schema it applies
 // to a fresh DB. Overridable for tests so the real files are never touched.
@@ -125,9 +126,10 @@ const short = (m: string): string => (m.length > 160 ? m.slice(0, 157) + '…' :
 
 // Connectivity probes on throwaway clients — run before anything is committed.
 export async function testDb(url: string): Promise<string | null> {
+  if (splitDatabaseMode(process.env)) return 'Use the deployment job to prepare this database.';
   const p = new pg.Pool({ connectionString: url, connectionTimeoutMillis: 4000, max: 1 });
   try {
-    await p.query('SELECT 1');
+    await legacyDatabaseTarget(p);
     return null;
   } catch (e) {
     return short((e as Error).message);
@@ -198,6 +200,7 @@ function upsertEnv(updates: Record<string, string>): void {
 // nothing) → write .env → adopt the config in-process (reconnect DB/Redis) →
 // mark configured. Callers must have validated + probed connectivity first.
 export async function applyAndPersist(r: ResolvedConfig): Promise<void> {
+  if (splitDatabaseMode(process.env)) throw Error('database_setup_unavailable');
   const databaseUrl = r.databaseUrl;
   const redisUrl = r.redisUrl;
   const issuer = r.issuer.replace(/\/+$/, ''); // no trailing slash in the issuer
@@ -215,8 +218,8 @@ export async function applyAndPersist(r: ResolvedConfig): Promise<void> {
   // than failing the step.
   const tmp = new pg.Pool({ connectionString: databaseUrl, max: 1 });
   try {
-    const { rows } = await tmp.query<{ t: string | null }>("SELECT to_regclass('public.identities') AS t");
-    if (!rows[0]?.t) await tmp.query(fs.readFileSync(SCHEMA_FILE, 'utf8'));
+    const { empty } = await legacyDatabaseTarget(tmp);
+    if (empty) await tmp.query(fs.readFileSync(SCHEMA_FILE, 'utf8'));
     await runMigrations({ strict: true, pool: tmp });
   } finally {
     await tmp.end().catch(() => {});

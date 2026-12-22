@@ -90,7 +90,9 @@ test('Account session Lua preserves expiry and index integrity across late write
     });
     await t.test('expiry, absent, non-expiring and corrupt records are never given a new lifetime', async () => {
       const sid = await createSession(data(), 60);
-      await redis.pexpireat(sessionKey(sid), Date.now() - 1);
+      // The Redis fixture and the test process can run on different clocks.
+      // Use a deadline unambiguously in the past on both.
+      await redis.pexpireat(sessionKey(sid), 1);
       assert.equal(await updateSession(sid, data()), false); assert.equal(await redis.exists(sessionKey(sid)), 0);
       assert.equal(await updateSession('never-created', data()), false);
       await redis.set(sessionKey(sid), JSON.stringify(data()));

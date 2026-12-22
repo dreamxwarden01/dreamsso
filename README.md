@@ -50,6 +50,13 @@ against.
 - **First-run installers.** Each app boots unconfigured behind a token-locked `/setup` (or `/install`)
   wizard and adopts its configuration in-process — no hand-edited `.env` required.
 
+## Database deployments
+
+Configured servers verify migration history before accepting requests. Use the
+[PostgreSQL roles and release guide](docs/POSTGRES_ROLES.md) for upgrades,
+separate migration credentials, first-time adoption and failure recovery.
+The legacy unconfigured wizard still supports local setup.
+
 ## Getting started (local dev)
 
 ```bash

@@ -1,8 +1,7 @@
 // Apply pending schema migrations by hand.
 //
-// The SSO also runs these at boot (lenient) and during install (strict); this is
-// for applying them deliberately — e.g. on a prod database before rolling the new
-// image, so the schema is ready when the app starts rather than racing it.
+// Explicit legacy upgrades only. Configured startup verifies the schema.
+// Split databases use the compiled, isolated migration job instead.
 //
 // Run: npx tsx scripts/migrate.ts
 import { runMigrations } from '../src/db/migrations.js';

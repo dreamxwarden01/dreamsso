@@ -34,6 +34,9 @@ jobs:
       - run: npm ci --prefix account/client --ignore-scripts
       - run: npm run typecheck
       - run: node --test tests/image-release-policy.test.mjs
+      - run: npm run test:database-roles
+        env:
+          DREAMSSO_TEST_DOCKER_CONTEXT: default
       - run: npm run test:events
       - run: npm run test:invitations
       - run: npm run test:auth-security
