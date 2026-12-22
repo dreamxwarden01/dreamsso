@@ -29,6 +29,22 @@ test('provisioning binds explicit origin, peers and assurance; policy accepts on
  assert.equal(parseOperatorRequest(canonicalJson(raise),'account').expectedGeneration,'1');for(const patch of [{businessQuiesced:false},{expectedGeneration:1},{expectedDigest:'f'},{purposes:['client-assertion']}])rejects({...raise,...patch});
  assert(OPERATOR_COMMANDS.includes('canary'));
 });
+test('a canonical pins digest is optional only on initial publication and never overrides a seal',async()=>{
+ const publish={...base,command:'provision-publish',bootstrapAssurance:'classical-integrity-at-bootstrap'};
+ const expectedPinsDigest='a'.repeat(64);
+ const parse=(value:unknown)=>parseOperatorRequest(canonicalJson(value),'account');
+ assert.deepEqual(parse(publish),publish);
+ const pinned={...publish,expectedPinsDigest};
+ assert.deepEqual(parse(pinned),pinned);
+ for(const invalid of [null,'',false,1,'a'.repeat(63),'a'.repeat(65),'G'.repeat(64),'A'.repeat(64),[expectedPinsDigest]])
+  rejects({...publish,expectedPinsDigest:invalid});
+ for(const command of OPERATOR_COMMANDS.filter(c=>c!=='provision-publish'))rejects({...base,command,expectedPinsDigest});
+ rejects({...publish,expectedTrustConfigDigest:expectedPinsDigest});
+ let closes=0;
+ const app={service:'account',expectedTrustConfigDigest:expectedPinsDigest,close(){closes++;}} as unknown as OperatorApplication;
+ for(const request of [publish,pinned])await assert.rejects(executeOperator(parse(request),app),{code:'operator_already_sealed'});
+ assert.equal(closes,2);
+});
 test('stdin framing rejects excessive bytes and invalid UTF8 and accepts exact bounded public input',async()=>{
  const stream=new PassThrough(),read=readOperatorInput(stream);stream.end(canonicalJson(base));assert.equal(await read,canonicalJson(base));
  for(const bytes of [Buffer.alloc(32769,65),Buffer.from([0xc0,0x80])]){const input=new PassThrough(),result=readOperatorInput(input);input.end(bytes);await assert.rejects(result);}

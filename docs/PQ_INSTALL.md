@@ -38,9 +38,26 @@ Run `node dist/pqcOperator.js` in the corresponding image. Each invocation reads
 
 1. Call `provision-prepare` in each service. Add an `initial` object with `pqOnly: true`, `issuer`, `origin`, a unique `storeId` (UUID v4) and `peers` (a single object in an array with the peer's `issuer` and `origin`). SSO's issuer is the SSO HTTPS origin. Account's issuer is the identifier `account`, and its origin is the Account HTTPS origin. Keep both listeners stopped during preparation.
 2. Compare both returned public anchor fingerprints through the trusted management channel. This bootstrap assumes integrity of that channel. Install a version-1 trust file on each side with its `issuer`, `storeId`, `ownAnchor`, one reciprocal peer containing `issuer`, `origin` and `anchor`, `privateSealing` (`aes-256-gcm` for SSO, `os-protected` for Account) and `bootstrapAssurance` set to `classical-integrity-at-bootstrap`. Use the exact prepared public anchors. Never infer an anchor from a remote JWKS.
-3. Call `provision-publish` on both sides with that same `bootstrapAssurance`. Check `local-status` for the expected roots and `pq_only` policies. **Before starting either listener**, run `node dist/setup/pqSeal.js` once inside Account with its normal UID, mounts and held environment. This records the initial Account instance, public URL, local store ID and both root fingerprints in `account-directory.binding` beside `MTLS_STATE_FILE`. An identical replay can confirm the same seal. Back up and restore that file with the transport state. Start both services with admission still held. Directory requests can now reach both runtimes.
+3. Call `provision-publish` on both sides with that same `bootstrapAssurance` and each service's own [approved pins digest](#bind-publication-to-the-approved-trust-configuration) in `expectedPinsDigest`. Check `local-status` for the expected roots and `pq_only` policies. **Before starting either listener**, run `node dist/setup/pqSeal.js` once inside Account with its normal UID, mounts and held environment. This records the initial Account instance, public URL, local store ID and both root fingerprints in `account-directory.binding` beside `MTLS_STATE_FILE`. An identical replay can confirm the same seal. Back up and restore that file with the transport state. Start both services with admission still held. Directory requests can now reach both runtimes.
 4. Run the remaining operator commands **inside the serving containers** so the authenticated instance identity matches. Call `rotation-start` on each side. Alternate `rotation-advance` calls, staging both operational keys before waiting for peer acknowledgements. Inspect `rotation-status` and require `complete` with each staged, active and switched acknowledgement. Respect directory refresh cooldowns. Both initial policies are already `pq_only`, so the legacy policy-raise stage is unnecessary.
 5. Run `canary` on both sides. Check both signed peer identities, builds, active signing purposes and legacy rejection. Retain the verified deployment receipt with its SHA-256 digest. Stop on a mismatch, a failed check, or an ambiguous result. Resume the original operation using its public inspection commands.
+
+### Bind publication to the approved trust configuration
+
+When approving the anchors in step 2, save a trusted copy of each complete public configuration. In the corresponding image, calculate its digest once from that approved copy. The digest covers the validated canonical JSON in UTF-8 and preserves the order of the peers.
+
+```sh
+node --input-type=module -e '
+  import {readFileSync} from "node:fs";
+  import {validateRuntimeTrustConfig} from "./dist/pqc/runtimeConfig.js";
+  import {canonicalDigest} from "./dist/pqc/canonical.js";
+  console.log(canonicalDigest(validateRuntimeTrustConfig(JSON.parse(readFileSync(0, "utf8")))));
+' < approved-trust.json
+```
+
+Pass the resulting 64 lowercase hexadecimal characters as the top-level `expectedPinsDigest` field of every `provision-publish` request for that service, including retries. Keep it with the approved installation plan. Never recompute it from the live mount at publication time. A mismatch returns `provision_pins_invalid` before any publication writes. Stop and compare the installed file to the approved copy.
+
+Older callers can omit this field and retain their existing checks. Only `provision-publish` accepts the field. An existing installation seal continues to block provisioning.
 
 ## Complete installation
 

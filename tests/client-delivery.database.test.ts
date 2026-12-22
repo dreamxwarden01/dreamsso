@@ -203,6 +203,32 @@ test('delivery pause and reconciliation preserve logout facts without replaying 
       const queued=(await db.query("SELECT kind,payload FROM event_outbox WHERE target_client_id='metadata' AND status='pending' ORDER BY sequence")).rows;
       assert.deepEqual(queued,[{kind:'account.profile_change',payload:{sub:subject,avatar:'current.webp'}},{kind:'org.settings',payload:{site_name:'Current name'}},{kind:'roles.sync_request',payload:{}}]);
       assert.equal((await db.query('SELECT status FROM event_outbox WHERE id=$1',[invalid])).rows[0].status,'dead');
+      assert.deepEqual((await readClientDelivery(db,'metadata')).logout_failures,{total:1,manual:0,invalid:1});
+    });
+
+    await t.test('sign-out alerts exclude unrelated events and count only valid rejections for manual recovery', async () => {
+      const name='signout-counts';
+      await fresh(name);
+      const mark=async(kind:string,payload:Record<string,unknown>,code:string)=>{
+        const [id]=await enqueue(name,kind,payload);
+        await db.query("UPDATE event_outbox SET status='dead',last_error_code=$2 WHERE id=$1",[id,code]);
+      };
+      const event=()=>({sub:subject,sid:randomUUID()});
+      for(const code of ['peer_rejected_unsupported_event','peer_rejected_invalid_event','peer_rejected_event_conflict','event_encoding_invalid'])
+        await mark('logout',event(),code);
+      await mark('logout',event(),'delivery_failed');
+      await mark('logout',{sid:'malformed'},'event_encoding_invalid');
+      await mark('future.event',event(),'peer_rejected_invalid_event');
+      await enqueue(name,'logout',event());
+      await db.query("UPDATE event_destinations SET last_outcome_code='delivered' WHERE client_id=$1",[name]);
+      const counts=async()=>(await readClientDelivery(db,name)).logout_failures;
+      assert.deepEqual(await counts(),{total:6,manual:4,invalid:1});
+      await tx(c=>setClientEnabled(c,name,false));
+      assert.deepEqual(await counts(),{total:6,manual:4,invalid:1});
+      await tx(c=>setClientEnabled(c,name,true));
+      assert.deepEqual(await counts(),{total:5,manual:4,invalid:1});
+      await tx(c=>recoverClientDelivery(c,name,actor,randomUUID()));
+      assert.deepEqual(await counts(),{total:1,manual:0,invalid:1});
     });
 
     await t.test('summary is bounded metadata and never exposes endpoint/payload/error text',async()=>{

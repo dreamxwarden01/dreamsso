@@ -10,7 +10,8 @@ import type { ServingInstance } from './readiness.js';
 export function instanceIdentifier(value: { hostname: string; bootId: string; processOneStartTicks: string }): string {
   requirePqc(/^[A-Za-z0-9_.-]{1,128}$/.test(value.hostname)
     && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.bootId)
-    && /^[1-9][0-9]{0,29}$/.test(value.processOneStartTicks), 'serving_instance_invalid');
+    // A host's init process can start within the first clock tick after boot.
+    && typeof value.processOneStartTicks === 'string' && /^(?:0|[1-9][0-9]{0,29})$/.test(value.processOneStartTicks), 'serving_instance_invalid');
   return canonicalDigest(value);
 }
 

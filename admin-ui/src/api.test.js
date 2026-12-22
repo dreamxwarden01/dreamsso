@@ -145,6 +145,18 @@ test('me requires stable authenticated subject before RP restoration is possible
   await assert.rejects(getMe(), (e) => e.code === 'invalid_response');
 });
 
+test('client list accepts older responses and only valid sign-out counts', async t => {
+  const app = { client_id: 'app', name: 'App', hostname: 'app.invalid', redirect_paths: [], allowed_scopes: [] };
+  fixture(t, async () => json({ clients: [app] }));
+  assert.deepEqual((await listClients()).clients, [app]);
+  app.failed_logouts = 2;
+  assert.equal((await listClients()).clients[0].failed_logouts, 2);
+  for (const bad of ['2', -1, 1.5, null]) {
+    app.failed_logouts = bad;
+    await assert.rejects(listClients(), e => e.code === 'invalid_response');
+  }
+});
+
 const delivery = () => ({ state: 'ready', counts: { pending: 1, paused: 0, dead: 0, delivered: 4 }, last_outcome: null, can_recover: true });
 const recovery = () => ({ logout_requeued: 1, role_snapshots: 2, role_superseded: 3, other_retained: 0 });
 test('delivery APIs use encoded client paths, CSRF and the supplied idempotency key; responses expose aggregates only', async (t) => {

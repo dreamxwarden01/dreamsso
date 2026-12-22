@@ -16,6 +16,14 @@ export function deliverySummary(value) {
     counts[key] = value.counts[key];
   }
   if (value.state === 'ready' ? counts.paused !== 0 : counts.pending !== 0 || value.can_recover) return null;
+  // Older responses lack this breakdown. A failed delivery alone says nothing
+  // about the kind of event or whether manual recovery can retry it.
+  const extra = {};
+  if (value.logout_failures !== undefined) {
+    const { total, manual, invalid } = value.logout_failures ?? {};
+    if (![total, manual, invalid].every(count) || total > counts.dead || manual + invalid > total) return null;
+    extra.logout_failures = { total, manual, invalid };
+  }
   let last = null;
   if (value.last_outcome !== null) {
     if (!value.last_outcome || typeof value.last_outcome.code !== 'string') return null;
@@ -23,7 +31,25 @@ export function deliverySummary(value) {
     if (at !== null && (typeof at !== 'string' || !Number.isFinite(Date.parse(at)) || new Date(at).toISOString() !== at)) return null;
     last = { code: knownOutcomes.has(value.last_outcome.code) ? value.last_outcome.code : 'unknown_error', at };
   }
-  return { state: value.state, counts, last_outcome: last, can_recover: value.can_recover };
+  return { state: value.state, counts, ...extra, last_outcome: last, can_recover: value.can_recover };
+}
+
+export function signOutWarning(summary) {
+  const failures = summary?.logout_failures;
+  if (!failures?.total) return null;
+  const { total, manual, invalid } = failures;
+  const title = `${total.toLocaleString()} sign-out notification${total === 1 ? '' : 's'} failed`;
+  const details = ['Affected sessions may still be active in this app.'];
+  if (manual) {
+    details.push(`${manual.toLocaleString()} ${manual === 1 ? 'requires' : 'require'} a manual retry after rejection or encoding failure. Re-enabling the app or changing its endpoint will not retry ${manual === 1 ? 'it' : 'them'}.`);
+  }
+  if (invalid) details.push(`Investigate ${invalid.toLocaleString()} malformed notification${invalid === 1 ? '' : 's'} that cannot be retried.`);
+  if (total > invalid) {
+    if (summary.state === 'paused') details.push('Enable the app before retrying.');
+    if (summary.state === 'unconfigured') details.push('Save a notification endpoint before retrying.');
+    details.push('Fix the cause, then select Resync access to queue eligible retries.');
+  }
+  return { title, detail: details.join(' ') };
 }
 
 export function recoverySummary(value) {
@@ -53,8 +79,10 @@ export function deliveryOutcome(code) {
 }
 
 export function recoveryMessage(result) {
-  const notices = result.logout_requeued + result.role_snapshots;
-  const queued = notices ? 'This recovery request queued sign-out retries and current access synchronization.' : 'This recovery request completed without additional access notices.';
+  const work = [];
+  if (result.logout_requeued) work.push(`${result.logout_requeued.toLocaleString()} sign-out ${result.logout_requeued === 1 ? 'retry' : 'retries'}`);
+  if (result.role_snapshots) work.push('current access updates');
+  const queued = work.length ? `This recovery request queued ${work.join(' and ')}. Select Refresh to check delivery.` : 'This recovery request completed without additional access notices.';
   return result.other_retained ? `${queued} ${result.other_retained.toLocaleString()} failed notification${result.other_retained === 1 ? ' still needs' : 's still need'} attention.` : queued;
 }
 

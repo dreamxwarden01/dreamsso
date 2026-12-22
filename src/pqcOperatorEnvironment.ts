@@ -6,7 +6,7 @@ import {lazyOperatorTransport} from './pqc/operatorTransport.js';
 import {guardKekStartup} from './ops/kekAdmission.js';
 import {configuredTrustPaths,loadRuntimeTrustConfig} from './pqc/runtimeConfig.js';
 import {requirePqc} from './pqc/errors.js';
-import type {OperatorApplication,OperatorRequest} from './pqc/operatorCli.js';
+import {safeOperatorError,type OperatorApplication,type OperatorRequest} from './pqc/operatorCli.js';
 /** Check enrollment before any operator write. mTLS material is still loaded
  * lazily on the first directory request. */
 export async function createOperatorEnvironment(request?:OperatorRequest):Promise<OperatorApplication>{
@@ -41,7 +41,7 @@ export async function createOperatorEnvironment(request?:OperatorRequest):Promis
   if(env.DREAMSSO_KEK_CONTROL!==undefined)
    requirePqc(env.DATABASE_URL&&!initial&&env.PQC_FRESH_INSTALL!=='1','operator_configuration_unavailable');
   if(env.DATABASE_URL)release=await guardKekStartup({databaseUrl:env.DATABASE_URL,issuer:env.ISSUER,
-    key,paths:configuredTrustPaths(env),env});
+    key,paths:configuredTrustPaths(env),env,operatorTrustDiagnostic:safeOperatorError});
   else requirePqc(initial||request?.command==='local-status'||request?.command==='policy-inspect','operator_database_required');
   app=createOperatorApplication({requirePqOnly:env.PQC_FRESH_INSTALL==='1',service:'sso',registration,env,origin:operatorOrigin(env.ISSUER),expectedIssuer:env.ISSUER,sealing:{mode:'aes-256-gcm',key},transport:transport.request,close});return app;
  }catch(error){await close();throw error;}finally{key.fill(0);}

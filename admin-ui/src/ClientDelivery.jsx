@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { apiErrorMessage, getClientDelivery, recoverClientDelivery } from './api.js';
 import { SaveButton, useSaveFeedback } from './SaveFeedback.jsx';
-import { clearRecovery, deliveryOutcome, pendingRecovery, recoveryMessage, recoveryRequest, retainRecovery } from './clientDelivery.js';
+import { clearRecovery, deliveryOutcome, pendingRecovery, recoveryMessage, recoveryRequest, retainRecovery, signOutWarning } from './clientDelivery.js';
 import { fmtTimestamp } from '../../account/client/src/format.js';
 
-const uncertainMessage = 'Recovery may already be queued. Resync access retries the same request; it does not replay old access grants.';
+const uncertainMessage = 'Recovery may already be queued. Select Resync access to retry the same request safely.';
 
 export default function ClientDelivery({ client, owner, locked, dirty, onBusyChange }) {
   const [summary, setSummary] = useState(null), [loading, setLoading] = useState(true);
@@ -63,9 +63,10 @@ export default function ClientDelivery({ client, owner, locked, dirty, onBusyCha
   };
 
   const unavailable = loading || readError || !summary;
+  const warning = unavailable ? null : signOutWarning(summary);
   const stateNote = summary?.state === 'paused' ? 'Delivery is paused while this app is disabled.'
     : summary?.state === 'unconfigured' ? 'Save a notification endpoint to resume delivery.'
-    : 'Retries sign-outs and queues current access state. Previous access grants are not replayed.';
+    : 'Queues eligible sign-outs and current access updates. Delivery is confirmed separately.';
   const note = dirty ? 'Save or discard registration changes before resynchronizing access.' : stateNote;
   return <section className="card pad" aria-labelledby="client-delivery-title">
     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14 }}>
@@ -79,16 +80,20 @@ export default function ClientDelivery({ client, owner, locked, dirty, onBusyCha
       </div>)}
     </dl>
     <p className="note" style={{ minHeight: '3em', margin: '0 0 14px', fontSize: 12, lineHeight: 1.5 }}>
-      Counts cover retained notifications; delivered history is kept for 30 days.<br />
+      Counts cover retained notifications. Delivered history is kept for 30 days.<br />
       {unavailable ? (loading ? 'Loading delivery status…' : 'Delivery status unavailable.') : summary.last_outcome
         ? <>{deliveryOutcome(summary.last_outcome.code)} {summary.last_outcome.at && <time dateTime={summary.last_outcome.at}>{fmtTimestamp(summary.last_outcome.at)}</time>}</>
         : 'No delivery outcome recorded.'}
     </p>
     <div className="form-actions" style={{ flexWrap: 'wrap', alignItems: 'flex-start' }}>
       <SaveButton state={feedback.state} label="Resync access" disabled={locked || unavailable || !summary?.can_recover}
-        onClick={recover} describedBy="client-delivery-note client-delivery-feedback" />
+        onClick={recover} describedBy={`client-delivery-note client-delivery-feedback${warning ? ' client-delivery-warning' : ''}`} />
       <span className="rp-action-note" id="client-delivery-note" style={{ flex: '1 1 240px' }}>{note}</span>
     </div>
+    {warning && <div className="note-warn" id="client-delivery-warning" role="alert" style={{ marginTop: 14, lineHeight: 1.5 }}>
+      <strong>{warning.title}</strong><br />
+      {warning.detail}
+    </div>}
     <div id="client-delivery-feedback" role={failed ? 'alert' : 'status'} aria-live={failed ? 'assertive' : 'polite'}
       style={{ height: '4.5em', marginTop: 12, overflowY: 'auto', overflowWrap: 'anywhere', fontSize: 13, lineHeight: 1.5, color: failed ? 'var(--danger)' : 'var(--mut)' }}>
       {message}

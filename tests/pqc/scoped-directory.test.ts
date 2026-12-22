@@ -175,3 +175,35 @@ test('completed exchanges with other identities do not consume outstanding slots
   for (let i=0;i<8;i++) book.issue(host,'rp-'+i,clock.read(),2);
   assert.throws(()=>book.issue(host,'rp-8',clock.read(),2));
 });
+
+test('a concurrent v2 directory update can satisfy a pending permission without another challenge', async t => {
+  const base = legacy(), clock = new FixtureClock(), floors = new MemoryFloors(), verifier = new RequestVerifier();
+  let revision = '20', requests = 0;
+  const directory = new DirectoryClient({
+    requester:client, clock, floors, confirmClock:async()=>{},
+    issuers:[{version:2,issuer:host,anchor:ownAnchor,challengeUrl:host+SCOPED_DIRECTORY_CHALLENGE_PATH,
+      signChallenge: req=>signRequest(req,clientAnchor,clientKeys.directory.privateKey,clock.read())}],
+    transport:async (_,init)=>{
+      requests++;
+      const request=await verifier.verify(String(init.body),clientAnchor,host,()=>clock.read());
+      return new Response(await sign(scopedDirectorySnapshot(base,client,revision),request),
+        {headers:{'content-type':'application/jose'}});
+    },
+  });
+  t.after(()=>directory.close());
+  await directory.refresh(host);
+  clock.advance(6_000);
+  const read=floors.read.bind(floors);
+  const entered=Promise.withResolvers<void>(), resume=Promise.withResolvers<void>();
+  let reads=0;
+  floors.read=async issuer=>{
+    if (++reads===2) { entered.resolve(); await resume.promise; }
+    return read(issuer);
+  };
+  const pending=directory.permission({issuer:host,peer:client,purpose:'event-envelope',operation:'verify',
+    channel:'backchannel-v2',algorithm:'ML-DSA-65',kid:keys.operationalPublic.kid});
+  await entered.promise;
+  try { revision='21'; await directory.refresh(host); } finally { resume.resolve(); }
+  assert.equal((await pending).revision,'21');
+  assert.equal(requests,2);
+});

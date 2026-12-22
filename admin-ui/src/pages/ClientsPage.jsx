@@ -87,6 +87,10 @@ export default function ClientsPage() {
                   <p className="k mono">
                     {c.client_id} · {signingLabel(c,c.peer)}
                   </p>
+                  {c.failed_logouts > 0 && <span className="pill pill-warn"
+                    style={{ display: 'inline-block', marginTop: 6 }}>
+                    {c.failed_logouts.toLocaleString()} failed sign-out notice{c.failed_logouts === 1 ? '' : 's'}
+                  </span>}
                 </span>
               </span>
               <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

@@ -182,19 +182,19 @@ Relying parties publish persistent, versioned catalog snapshots. Role updates an
 their outbound notifications share a PostgreSQL transaction, so delivery can
 resume after a worker restart or temporary receiver outage. Retries preserve the
 event ID and payload while refreshing the signed envelope.
-Receivers acknowledge processed or duplicate batches with exactly `204 No Content`.
-Other responses, including `200` HTML from an intermediary, remain retryable failures.
+Version 1 requires `204 No Content` for processed or duplicate batches.
+Version 2 requires a signed completion receipt. A signed rejection of a batch
+triggers individual retries to isolate the event that failed.
 
-Disabling a client or removing its events endpoint pauses delivery without consuming
-retry attempts. Re-enabling a configured client, changing its endpoint, or selecting
-**Resync access** in its admin page retries valid sign-outs and publishes current
-access state. Previously exhausted sign-outs receive three retry attempts per recovery,
-limiting how long a rejected notification can delay newer access updates.
-Older role notifications are superseded rather than replayed. Unknown
-failed notifications remain visible for investigation. The delivery card shows
-queued, paused, failed and delivered counts; a successful resync means work was queued,
-not that the receiving application has applied it. An uncertain response can be retried
-with the same recovery request ID.
+Disabling a client or removing its events endpoint pauses delivery without
+consuming retry attempts. Re-enabling a configured client or changing the
+endpoint of an enabled client queues eligible sign-outs and current access
+state. Current role snapshots replace older role notifications.
+
+Sign-outs that received a signed rejection or failed encoding require manual
+recovery. Check the warning under **Admin → Clients**, correct the issue and
+select **Resync access**. A successful request queues work. Check delivery
+separately. See [Recover failed sign-outs](docs/SIGN_OUT_RECOVERY.md).
 
 `account.roles_change` carries `sub`, `role_id`, `authority_epoch`,
 `authority_revision` and the current `account_status`. Status changes advance the

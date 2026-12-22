@@ -27,11 +27,12 @@ async function deliveryProjection() {
   // strict stub; role/outbox mutators and runtime modules are never imported.
   const text = await readFile(new URL('../src/events/clientDelivery.ts', import.meta.url), 'utf8');
   const source = ts.createSourceFile('clientDelivery.ts', text, ts.ScriptTarget.Latest, true);
-  const wanted = new Set(['ClientDeliveryError', 'count', 'readClientDelivery']);
+  const wanted = new Set(['ClientDeliveryError', 'count', 'validLogout', 'readClientDelivery']);
   const selected = source.statements.filter(node =>
     ((ts.isClassDeclaration(node) || ts.isFunctionDeclaration(node)) && node.name && wanted.has(node.name.text))
-    || (ts.isVariableStatement(node) && node.declarationList.declarations.some(decl => ts.isIdentifier(decl.name) && ['SUPERSEDED', 'OUTCOMES'].includes(decl.name.text))));
-  assert.equal(selected.length, 5);
+    || (ts.isVariableStatement(node) && node.declarationList.declarations.some(decl => ts.isIdentifier(decl.name)
+      && ['UUID', 'SUPERSEDED', 'FAILED_LOGOUT', 'MANUAL_LOGOUT', 'OUTCOMES'].includes(decl.name.text))));
+  assert.equal(selected.length, 9);
   const exports: Record<string, unknown> = {};
   runInNewContext(ts.transpileModule(selected.map(node => node.getText(source)).join('\n'),
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText,
@@ -47,8 +48,15 @@ async function fixture() {
   const safeRecovery = { logout_requeued: 2, role_snapshots: 3, role_superseded: 4, other_retained: 1 };
   const privateMarker = 'synthetic-private-payload-marker';
   const pool = { query: async (sql: string, args: unknown[]) => {
-    assert.ok(sql.startsWith('SELECT c.disabled_at,c.events_uri'));assert.deepEqual([...args], [client, 'superseded_by_reconcile']);
+    if (sql.includes('FROM oauth_clients ORDER BY created_at')) {
+      assert.match(sql, /target_client_id=oauth_clients\.client_id AND kind='logout' AND status='dead'/);
+      assert.doesNotMatch(sql, /payload|event_token/);
+      return { rows: [{ client_id: client, redirect_uris: [], failed_logouts: 1 }] };
+    }
+    assert.ok(sql.startsWith('SELECT c.disabled_at,c.events_uri'));assert.deepEqual([...args].slice(0, 2), [client, 'superseded_by_reconcile']);
+    assert.equal(args.length, 3);assert.match(actor, new RegExp(String(args[2])));
     return { rows: [{ disabled_at: null, events_uri: 'https://private-host.example.invalid/events', pending: '2', dead: '1', delivered: '7',
+      failed_logouts: '1', manual_logouts: '1', invalid_logouts: '0',
       last_outcome_code: privateMarker, last_outcome_at: '2026-01-01T00:00:00.000Z',
       payload: { sub: privateMarker, sid: privateMarker }, event_token: privateMarker, raw_error: privateMarker }] };
   } };
@@ -86,7 +94,7 @@ async function fixture() {
     '../directoryEnrollment.js': {},
     '../rootReplacement.js': {},
     '../clientTrust.js': {directoryAdmission:unused, directorySummary:unused},
-    '../pqcBootstrap.js': { currentPqRuntime: unused },
+    '../pqcBootstrap.js': { currentPqRuntime: () => null },
     '../pqc/preparedRotation.js': { operationId: unused }, '../pqc/keyControlRelay.js': { relayKeyControl: unused },
     '../clientKeyStatus.js': { readClientKeyStatus: unused }, '../clientKeys.js': { verifyJwksUri: unused },
     jose: { SignJWT: class { constructor() { unused(); } } }, '../s2sFetch.js': { s2sFetch: unused }, '../mtls.js': {},
@@ -128,9 +136,18 @@ test('admin session and permission guards prevent all delivery reads and recover
   for (const [authenticated, permitted, expected] of [[false, true, 401], [true, false, 403]] as const) {
     f.state.authenticated = authenticated;f.state.permitted = permitted;
     assert.equal((await f.request('GET')).status, expected);
+    assert.equal((await f.request('GET', '/admin/api/clients')).status, expected);
     assert.equal((await f.request('POST', base + '/recover', { request_id: requestId }, csrf)).status, expected);
   }
   assert.deepEqual(f.calls.reads, []);assert.deepEqual(f.calls.recoveries, []);assert.equal(f.calls.transactions, 0);assert.equal(f.calls.kicks, 0);
+});
+
+test('client list exposes only the aggregate sign-out failure count', async () => {
+  const f = await fixture();
+  const res = await f.request('GET', '/admin/api/clients');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body, { clients: [{ client_id: client, redirect_uris: [], failed_logouts: 1,
+    hostname: '', redirect_paths: [], events_path: null }] });
 });
 
 test('icon reads require admin permission and icon mutations retain fresh step-up and CSRF gates', async () => {
@@ -167,6 +184,7 @@ test('valid admin recovery forwards verified actor, selected client and request 
   const res = await f.request('POST', base + '/recover', { request_id: requestId, requested_by: 'untrusted-body-actor', payload: f.privateMarker }, csrf);
   assert.equal(res.status, 200);assert.deepEqual(f.calls.recoveries, [{ client, actor, requestId }]);assert.equal(f.calls.transactions, 1);assert.equal(f.calls.kicks, 1);
   assert.deepEqual(res.body, { recovery: f.safeRecovery, delivery: { state: 'ready', protocol:2, counts: { pending: 2, paused: 0, dead: 1, delivered: 7 },
+    logout_failures: { total: 1, manual: 1, invalid: 0 },
     last_outcome: { code: 'unknown_error', at: '2026-01-01T00:00:00.000Z' }, can_recover: true } });
   const json = JSON.stringify(res.body);
   for (const value of [f.privateMarker, 'private-host', 'payload', 'event_token', 'untrusted-body-actor']) assert.ok(!json.includes(value));

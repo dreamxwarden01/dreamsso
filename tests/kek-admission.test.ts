@@ -8,6 +8,8 @@ import ts from 'typescript';
 import * as application from '../src/pqc/operatorApplication.js';
 import * as runtimeConfig from '../src/pqc/runtimeConfig.js';
 import * as errors from '../src/pqc/errors.js';
+import { safeOperatorError } from '../src/pqc/operatorCli.js';
+import { canonicalJson } from '../src/pqc/canonical.js';
 import { admitConfiguredKek } from '../src/ops/kekEntrypoint.js';
 import { legacyDatabaseTarget, splitDatabaseMode } from '../src/setup/database.js';
 
@@ -22,7 +24,7 @@ function load(file: string, dependencies: Record<string, unknown>, env: NodeJS.P
   const code = ts.transpileModule(text, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
   }).outputText;
-  vm.runInNewContext(code, { exports, Buffer, process: { env, cwd: () => '/fixture' },
+  vm.runInNewContext(code, { exports, Buffer, process: { env, platform: 'linux', cwd: () => '/fixture' },
     require: (name: string) => dependencies[name] ?? {} }, { filename: file });
   return exports;
 }
@@ -39,6 +41,7 @@ test('only unconfigured installations without a KEK control declaration can ente
   const entry = load('ops/kekEntrypoint', {
     '../pqc/runtimeConfig.js': { configuredTrustPaths: () => null },
     './kekAdmission.js': { async guardKekStartup(input: { databaseUrl: string }) {
+      assert.ok(!('operatorTrustDiagnostic' in input));
       observed.push(input.databaseUrl); throw Error('closed');
     } },
   });
@@ -154,6 +157,73 @@ test('operator checks before use, releases on failed creation and keeps offline 
   assert.deepEqual(calls, ['acquired', 'closed', 'released']);
 });
 
+test('only the enrolled operator reports listed trust failures and releases both leases', async () => {
+  const env = { ISSUER: issuer, DATABASE_URL: 'fixture', KEY_ENCRYPTION_KEY: key,
+    SSO_BACKCHANNEL_V2_CLIENTS: 'account', DREAMSSO_KEK_CONTROL: '/fixture/control',
+    PQC_REQUIRED: '1', PQC_TRUST_FILE: '/fixture/missing/trust.json', PQC_STATE_DIRECTORY: '/fixture/state' };
+  const ticket = { epoch: '2', operation: crypto.randomUUID() };
+  const calls: string[] = [];
+  let issue: Error = new errors.PqcValidationError('trust_config_unavailable');
+  class Client {
+    on() {}
+    once() {}
+    async connect() {}
+    async query(sql: string) {
+      if (sql.startsWith('SET ')) return { rows: [] };
+      if (sql.includes('pg_try_advisory_lock_shared')) {
+        calls.push('lock'); return { rows: [{ locked: true }] };
+      }
+      if (sql.includes('to_regclass')) return { rows: [{ enrolled: true }] };
+      assert.match(sql, /FROM public\.sso_kek_epochs/);
+      return { rows: [{ ...ticket, ticket, released: true, release_tag: 'a'.repeat(64) }] };
+    }
+    async end() { calls.push('db.end'); }
+  }
+  const admission = load('ops/kekAdmission', {
+    pg: { Client }, 'node:path': path, 'node:fs': {
+      constants: fs.constants, realpathSync: (name: string) => name,
+      lstatSync: (name: string) => name === env.DREAMSSO_KEK_CONTROL
+        ? { isDirectory: () => true, uid: 0, mode: 0o700 } : undefined,
+      openSync() { return 42; }, closeSync(fd: number) { assert.equal(fd, 42); calls.push('fd.close'); },
+    },
+    'node:child_process': { spawnSync: () => ({ status: 0 }) },
+    // The canonicalizer checks object prototypes. Normalize the VM's JSON realm.
+    '../pqc/canonical.js': { canonicalJson: (v: unknown) => canonicalJson(structuredClone(v)) },
+    '../pqc/errors.js': errors,
+    '../pqc/operatorApplication.js': { readOperatorFile: () => Buffer.from(canonicalJson(ticket)) },
+    '../pqc/runtimeConfig.js': { loadRuntimeTrustConfig(file: string) {
+      assert.equal(file, env.PQC_TRUST_FILE); calls.push('pins'); throw issue;
+    } },
+  });
+  const operator = load('pqcOperatorEnvironment', {
+    './pqc/operatorApplication.js': { ...application, existingOperatorEnv: () => ({ ...env }) },
+    './pqc/operatorCli.js': { safeOperatorError }, './pqc/runtimeConfig.js': runtimeConfig,
+    './pqc/errors.js': errors, './ops/kekAdmission.js': admission,
+    './pqc/operatorTransport.js': { lazyOperatorTransport: () => ({ close: async () => calls.push('closed') }) },
+  }).createOperatorEnvironment;
+  for (const code of ['trust_config_unavailable', 'trust_config_invalid', 'trust_config_permissions']) {
+    issue = new errors.PqcValidationError(code);
+    issue.message = env.PQC_TRUST_FILE;
+    await assert.rejects(operator({ command: 'local-status' }), error => {
+      assert.ok(error instanceof errors.PqcValidationError && error !== issue, calls.join(','));
+      assert.equal(safeOperatorError(error), code);
+      assert.ok(!error.message.includes(env.PQC_TRUST_FILE));
+      return true;
+    });
+    assert.deepEqual(calls.splice(0), ['lock','pins','db.end','fd.close','closed']);
+  }
+  // The service and attestation use the default guard with no diagnostic callback.
+  await assert.rejects(admission.guardKekStartup({ env, issuer, databaseUrl: 'fixture',
+    key: Buffer.from(key, 'hex'), paths: runtimeConfig.configuredTrustPaths(env) }), /kek_admission_closed/);
+  assert.deepEqual(calls.splice(0), ['lock','pins','db.end','fd.close']);
+  for (const failure of [new errors.PqcValidationError('trust_custom'), new errors.PqcValidationError('rotation_missing'),
+    Object.assign(Error(env.PQC_TRUST_FILE), { code: 'trust_config_invalid' })]) {
+    issue = failure;
+    await assert.rejects(operator({ command: 'local-status' }), /kek_admission_closed/);
+    assert.deepEqual(calls.splice(0), ['lock','pins','db.end','fd.close','closed']);
+  }
+});
+
 test('attestation holds the lease until SQL cleanup even on initialization failure', async () => {
   const calls: string[] = [];
   const entry = load('ops/attestationEnvironment', {
@@ -164,7 +234,8 @@ test('attestation holds the lease until SQL cleanup even on initialization failu
     } },
     './attestation.js': { need: assert.ok },
     '../pqc/runtimeConfig.js': runtimeConfig,
-    './kekAdmission.js': { async guardKekStartup() {
+    './kekAdmission.js': { async guardKekStartup(input: object) {
+      assert.ok(!('operatorTrustDiagnostic' in input));
       calls.push('acquired'); return async () => calls.push('released');
     } },
   }, { DATABASE_URL: 'fixture', ISSUER: issuer, KEY_ENCRYPTION_KEY: key,

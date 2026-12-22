@@ -189,3 +189,146 @@ test('ClockGuard non-PQC time_uncertain errors are consistently retryable, never
   (error: unknown) => error instanceof DirectoryUnavailable && error.reason === 'time_uncertain');
   assert.equal(f.calls, 1); await client.close();
 });
+
+function diagnostic(reason: string, retryAfterMs?: number) {
+  return (error: unknown) => error instanceof DirectoryUnavailable && error.code === 'trust_unavailable'
+    && error.reason === reason && error.retryAfterMs === retryAfterMs;
+}
+
+test('slow failure starts a separate bounded retry delay without renewing the lease', async t => {
+  const f = serverFixture(), transport = f.options.transport;
+  let attempts = 0;
+  const client = new DirectoryClient({ ...f.options, transport: async (...args) => {
+    if (++attempts === 1) return transport(...args);
+    f.clock.advance(10_000);
+    throw new DOMException('synthetic', 'TimeoutError');
+  } });
+  t.after(() => client.close());
+  const issuer = f.config.issuer, initial = await client.getVerified(issuer);
+  f.clock.advance(120_000);
+  assert.equal(await client.getVerified(issuer), initial);
+  await assert.rejects(client.refresh(issuer), diagnostic('directory_transport_timeout', 5_000));
+  f.clock.advance(4_999);
+  for (const copy of await Promise.all([client.getVerified(issuer),client.getVerified(issuer)])) assert.equal(copy, initial);
+  assert.equal(attempts, 2);
+  f.clock.advance(1);
+  await Promise.all([client.getVerified(issuer), client.getVerified(issuer)]);
+  assert.equal(attempts, 3);
+  f.clock.advance(initial.lease.expiresAtMonotonicMs - f.clock.read().monotonicMs - 1_000);
+  await assert.rejects(client.getVerified(issuer), DirectoryUnavailable);
+  assert.equal(f.floors.writes, 1);
+  assert.equal(initial.lease.expiresAtMonotonicMs, 601_000);
+});
+
+test('fresh readiness honors failure completion and requires a new verified response', async t => {
+  const f = serverFixture(), issuer = f.config.issuer, waits: number[] = [];
+  f.mode = 'redirect';
+  const client = new DirectoryClient({ ...f.options, wait: async ms => { waits.push(ms); f.clock.advance(ms); } });
+  t.after(() => client.close());
+  await assert.rejects(client.getVerified(issuer), diagnostic('directory_http_unavailable'));
+  f.clock.advance(1_000);
+  await assert.rejects(client.getVerified(issuer), diagnostic('directory_http_unavailable', 4_000));
+  f.mode = 'ok';
+  const after = f.clock.read();
+  const fresh = await client.refreshAfter(issuer, after);
+  assert.deepEqual(waits,[4_000]);
+  assert(fresh.lease.sentAtMonotonicMs >= after.monotonicMs);
+  await assert.rejects(client.refresh(issuer), diagnostic('challenge_rate_limited', 4_990));
+  assert.equal(f.calls, 2);
+});
+
+test('failure timers are scoped to the issuer and boot, and do not throttle local publication', async t => {
+  const f = serverFixture(), issuer = f.config.issuer;
+  let calls = 0;
+  const transport = async () => { calls++; return new Response('', {status:503}); };
+  const other = 'https://other.example';
+  const client = new DirectoryClient({ ...f.options, transport, issuers: [f.config, {issuer:other,
+    anchor:{...f.config.anchor,issuer:other},challengeUrl:other+'/pq-directory/v1/challenge'}] });
+  const local = new DirectoryClient({ ...f.options, requester: issuer, selfTransport: 'in-process', transport });
+  t.after(async () => { await client.close(); await local.close(); });
+  await assert.rejects(client.refresh(issuer), diagnostic('directory_http_unavailable'));
+  await assert.rejects(client.refresh(other), diagnostic('directory_http_unavailable'));
+  f.clock.value.bootId = 'new-boot';
+  await assert.rejects(client.refresh(issuer), diagnostic('directory_http_unavailable'));
+  await assert.rejects(local.refresh(issuer), diagnostic('directory_http_unavailable'));
+  await assert.rejects(local.refresh(issuer), diagnostic('directory_http_unavailable'));
+  assert.equal(calls,5);
+});
+
+test('stream interruptions, upstream timeouts and HTTP failures stay distinct from storage errors', async t => {
+  for (const [issue, reason] of [
+    ['stream','directory_response_interrupted'], ['body','directory_response_interrupted'],
+    ['format','directory_response_invalid'], ['size','directory_response_limit'],
+    ['challenge','directory_challenged'], ['timeout','directory_transport_timeout'],
+    ['unavailable','directory_http_unavailable'], ['arbitrary','directory_transport_failed']
+  ]) {
+    const f = serverFixture();
+    const client = new DirectoryClient({ ...f.options, transport: async () => {
+      if (issue !== 'stream') throw Object.assign(new Error('fixture message'), {issue,status:503,code:'synthetic_detail'});
+      let sent = false;
+      return new Response(new ReadableStream<Uint8Array>({ pull(c) {
+        if (sent) { c.error(Error('fixture message')); return; }
+        c.enqueue(new Uint8Array([65])); sent=true;
+      } }),{headers:{'content-type':'application/jose'}});
+    } });
+    t.after(() => client.close());
+    await assert.rejects(client.getVerified(f.config.issuer), diagnostic(reason));
+    await assert.rejects(client.getVerified(f.config.issuer), diagnostic(reason,5_000));
+    assert.equal(f.floors.writes,0);
+  }
+});
+
+test('a missing key, a revoked key and a failed floor read retain their own diagnostics', async t => {
+  const f = serverFixture(), issuer=f.config.issuer, revoked=await material(), unknown=await material();
+  f.snapshot = {...f.snapshot,revokedKids:[revoked.operationalPublic.kid]};
+  const client=new DirectoryClient(f.options);
+  t.after(()=>client.close());
+  await client.getVerified(issuer);
+  const context = { issuer, peer:'account', purpose:'event-envelope', operation:'verify',
+    channel:'backchannel-v2', algorithm:'ML-DSA-65'} as const;
+  await assert.rejects(client.permission({...context,kid:unknown.operationalPublic.kid}),
+    diagnostic('operational_key_unavailable',4_990));
+  await assert.rejects(client.permission({...context,kid:revoked.operationalPublic.kid}),
+    diagnostic('operational_key_revoked'));
+  f.clock.advance(5_000);
+  await assert.rejects(client.permission({...context,kid:revoked.operationalPublic.kid}),diagnostic('operational_key_revoked'));
+  assert.equal(f.calls,1);
+  await assert.rejects(client.permission({...context,kid:unknown.operationalPublic.kid}),diagnostic('operational_key_unavailable'));
+  assert.equal(f.calls,2);
+  const read=f.floors.read.bind(f.floors);
+  f.floors.read=async()=>{throw new Error('synthetic storage failure');};
+  await assert.rejects(client.getVerified(issuer), diagnostic('directory_floor_read_failed',4_990));
+  f.clock.advance(1_000);
+  await assert.rejects(client.getVerified(issuer), diagnostic('directory_floor_read_failed',3_990));
+  f.floors.read=read;
+  f.clock.advance(3_990);
+  assert.equal((await client.getVerified(issuer)).snapshot.revision,'1');
+  assert.equal(f.calls,3);
+});
+
+test('concurrent refresh never loses the new cache entry or skips its current policy', async t => {
+  for (const [pauseAt, revoke] of [[1,false],[2,false],[2,true]] as const) {
+    const f = serverFixture(), issuer=f.config.issuer, client=new DirectoryClient(f.options);
+    t.after(()=>client.close());
+    await client.getVerified(issuer);
+    f.clock.advance(6_000);
+    const read=f.floors.read.bind(f.floors);
+    const entered=Promise.withResolvers<void>(), resume=Promise.withResolvers<void>();
+    let count=0;
+    f.floors.read=async id=>{
+      if (++count===pauseAt) { entered.resolve(); await resume.promise; }
+      return read(id);
+    };
+    const pending=client.permission({ issuer,peer:'account',purpose:'event-envelope',operation:'verify',
+      channel:'backchannel-v2',algorithm:'ML-DSA-65',kid:keys.operationalPublic.kid });
+    await entered.promise;
+    try {
+      f.snapshot={...f.snapshot,revision:'2',...(revoke?{keys:[],revokedKids:[keys.operationalPublic.kid]}:{})};
+      await client.refresh(issuer);
+    } finally { resume.resolve(); }
+    if (revoke) await assert.rejects(pending,diagnostic('operational_key_revoked'));
+    else assert.equal((await pending).revision,'2');
+    assert.equal((await client.getVerified(issuer)).snapshot.revision,'2');
+    assert.equal(f.calls,2);
+  }
+});

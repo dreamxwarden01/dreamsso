@@ -3,7 +3,6 @@
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
 import {calculateJwkThumbprint} from 'jose';
 import {confirmBootstrapFingerprint} from '../pqc/bootstrap.js';
 import {canonicalDigest,canonicalJson} from '../pqc/canonical.js';
@@ -129,7 +128,7 @@ export async function buildRootTransition(text:string,env:NodeJS.ProcessEnv){
   return proof;
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
+if(import.meta.main){
   try{
     requirePqc(process.argv.length===2,issue);
     const proof=await buildRootTransition(await readOperatorInput(),process.env);

@@ -42,6 +42,7 @@ export function transportFailure(error:unknown, field:Field='jwks_uri'):Enrollme
     mtls:'The configured outbound client certificate is unavailable. Check the mTLS settings.',
     tls:'The client failed HTTPS certificate verification.',
     timeout:'The client did not respond before the deadline. Check its connectivity and retry.',
+    body:'The directory response was interrupted or empty. Check the connection and retry.',
     size:'The directory response exceeded the size limit.',
     format:'The directory endpoint did not return the expected content type and format.',
     challenge:'The edge returned a browser challenge. Permit authenticated directory requests and try again.',

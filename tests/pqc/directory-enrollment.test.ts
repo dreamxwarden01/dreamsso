@@ -198,3 +198,18 @@ test('actual mutual TLS verifies the registered hostname and sends only the dire
    error=>error instanceof DirectoryTransportError && error.issue==='tls');
  assert.equal(count,4);
 });
+
+test('managed directory transport identifies incomplete responses after receiving headers',async()=>{
+ for(const terminal of ['aborted','error','end']){
+  const request=((_:URL,_options:any,respond:any)=>Object.assign(new EventEmitter(),{destroy(){},end(){
+    const response=Object.assign(new EventEmitter(),{headers:{'content-type':'application/jose'},statusCode:200,complete:false});
+    respond(response);
+    response.emit('data',Buffer.from('partial'));
+    response.emit(terminal,new Error('synthetic reset'));
+  }})) as unknown as typeof https.request;
+  const client=createDirectoryTransport(origin,validIdentity,{request,lookupHost:async()=>[{address:'10.0.0.5',family:4}]});
+  await assert.rejects(client(origin+'/pq-directory/v1/challenge',{method:'POST',redirect:'manual',credentials:'omit',
+    headers:{'content-type':'application/jose',accept:'application/jose'},body:'SYNTHETIC'}),
+    e=>e instanceof DirectoryTransportError&&e.issue==='body');
+ }
+});

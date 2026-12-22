@@ -159,6 +159,7 @@ export const getPublicSettings = () =>
 export const listClients = () => req('/clients', { timeoutMs: 15_000,
   validate: (d) => isObject(d) && (d.directory === undefined || (Array.isArray(d.directory) && d.directory.every(peer => validDirectoryPeer(peer, peer?.issuer)))) && Array.isArray(d.clients) && d.clients.every((c) =>
     isObject(c) && typeof c.client_id === 'string' && typeof c.name === 'string' &&
+    (c.failed_logouts === undefined || (Number.isSafeInteger(c.failed_logouts) && c.failed_logouts >= 0)) &&
     typeof c.hostname === 'string' && Array.isArray(c.redirect_paths) && Array.isArray(c.allowed_scopes)) });
 export const reviewClientDirectory = (body, relevant) => req('/clients/directory/review', {
   relevant,

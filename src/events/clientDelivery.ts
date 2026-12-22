@@ -5,6 +5,14 @@ import { publishRoleChanges } from '../rbac/roleChanges.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUPERSEDED = 'superseded_by_reconcile';
+// The list and detail cards count retained failures, independent of the latest outcome.
+export const FAILED_LOGOUT = `kind='logout' AND status='dead' AND last_error_code IS DISTINCT FROM '${SUPERSEDED}'`;
+const MANUAL_LOGOUT = `COALESCE(last_error_code,'') IN
+  ('peer_rejected_unsupported_event','peer_rejected_invalid_event','peer_rejected_event_conflict','event_encoding_invalid')`;
+function validLogout(uuid: '$2' | '$3'): string {
+  return `COALESCE(jsonb_typeof(payload->'sub')='string' AND jsonb_typeof(payload->'sid')='string'
+    AND payload->>'sub' ~* ${uuid} AND payload->>'sid' ~* ${uuid},false)`;
+}
 const OUTCOMES = new Set(['delivered','http_rejected','delivery_failed','signing_failed','event_too_large','destination_unavailable','paused','recovered','peer_rejected_unsupported_event','peer_rejected_invalid_event','peer_rejected_event_conflict','peer_rejected_split','receipt_unavailable','protocol_changed','event_encoding_invalid','event_encoding_split']);
 export class ClientDeliveryError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code); }
@@ -29,14 +37,17 @@ const endpointReady = (client: Client) => !!client.events_uri?.trim();
 export async function readClientDelivery(db: EventQuery, clientId: string) {
   const { rows: [row] } = await db.query(`SELECT c.disabled_at,c.events_uri,
       d.last_outcome_code,d.last_outcome_at,
-      totals.pending,totals.dead,totals.delivered
+      totals.pending,totals.dead,totals.delivered,totals.failed_logouts,totals.manual_logouts,totals.invalid_logouts
     FROM oauth_clients c LEFT JOIN event_destinations d USING(client_id)
     LEFT JOIN LATERAL (SELECT
       count(*) FILTER(WHERE status='pending') AS pending,
       count(*) FILTER(WHERE status='dead' AND last_error_code IS DISTINCT FROM $2) AS dead,
+      count(*) FILTER(WHERE ${FAILED_LOGOUT}) AS failed_logouts,
+      count(*) FILTER(WHERE ${FAILED_LOGOUT} AND ${MANUAL_LOGOUT} AND ${validLogout('$3')}) AS manual_logouts,
+      count(*) FILTER(WHERE ${FAILED_LOGOUT} AND NOT ${validLogout('$3')}) AS invalid_logouts,
       count(*) FILTER(WHERE status='delivered') AS delivered
       FROM event_outbox WHERE target_client_id=c.client_id) totals ON true
-    WHERE c.client_id=$1`, [clientId, SUPERSEDED]);
+    WHERE c.client_id=$1`, [clientId, SUPERSEDED, UUID.source]);
   if (!row) throw new ClientDeliveryError(404, 'not_found');
   const state = row.disabled_at ? 'paused' : row.events_uri?.trim() ? 'ready' : 'unconfigured';
   const pending = count(row.pending);
@@ -44,6 +55,7 @@ export async function readClientDelivery(db: EventQuery, clientId: string) {
     state, protocol:backchannelProtocol(clientId),
     counts: { pending: state === 'ready' ? pending : 0, paused: state === 'ready' ? 0 : pending,
       dead: count(row.dead), delivered: count(row.delivered) },
+    logout_failures: { total: count(row.failed_logouts), manual: count(row.manual_logouts), invalid: count(row.invalid_logouts) },
     last_outcome: row.last_outcome_code ? {
       code: OUTCOMES.has(row.last_outcome_code) ? row.last_outcome_code : 'unknown_error',
       at: row.last_outcome_at ? new Date(row.last_outcome_at).toISOString() : null,
@@ -71,20 +83,15 @@ async function reconcileClientDelivery(db: pg.PoolClient, client: Client, retryP
     WHERE target_client_id=$1 AND kind='account.roles_change' AND status IN ('pending','dead')
       AND last_error_code IS DISTINCT FROM $2`, [client.client_id, SUPERSEDED]);
   await db.query(`UPDATE event_outbox SET status='dead',last_error_code='invalid_logout_payload'
-    WHERE target_client_id=$1 AND kind='logout' AND status='pending' AND NOT COALESCE(
-      jsonb_typeof(payload->'sub')='string' AND jsonb_typeof(payload->'sid')='string'
-      AND payload->>'sub' ~* $2 AND payload->>'sid' ~* $2,false)`, [client.client_id, UUID.source]);
+    WHERE target_client_id=$1 AND kind='logout' AND status='pending' AND NOT ${validLogout('$2')}`, [client.client_id, UUID.source]);
   // Give previously exhausted logout facts a small renewed budget, so a
   // deterministic rejection cannot block fresh snapshots for another 50 tries.
   // Ordinary pending facts keep the full budget; IDs, payloads and FIFO stay put.
   const { rowCount: logouts } = await db.query(`UPDATE event_outbox SET status='pending',
     attempts=CASE WHEN status='dead' THEN $3::int ELSE 0 END,
     next_attempt_at=now(),last_error_code=NULL WHERE target_client_id=$1 AND kind='logout'
-      AND status IN ('pending','dead') AND jsonb_typeof(payload->'sub')='string'
-      AND jsonb_typeof(payload->'sid')='string'
-      AND payload->>'sub' ~* $2 AND payload->>'sid' ~* $2
-      AND ($4::boolean OR COALESCE(last_error_code,'') NOT IN
-        ('peer_rejected_unsupported_event','peer_rejected_invalid_event','peer_rejected_event_conflict','event_encoding_invalid'))`,
+      AND status IN ('pending','dead') AND ${validLogout('$2')}
+      AND ($4::boolean OR NOT (${MANUAL_LOGOUT}))`,
     [client.client_id, UUID.source, MAX_ATTEMPTS - 3, retryPeerRejected]);
   // Refresh known display metadata from current storage, not from old payloads.
   // Restrict profile reconciliation to subjects already in this client's queue.

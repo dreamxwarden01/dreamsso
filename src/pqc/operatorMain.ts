@@ -4,8 +4,15 @@ import type {ServiceProfile} from './serviceProfile.js';
 export async function readOperatorInput(input:NodeJS.ReadableStream=process.stdin):Promise<string>{
  return new Promise((resolve,reject)=>{let bytes=0;const parts:Buffer[]=[];
   const cleanup=()=>{clearTimeout(timer);input.off('data',data);input.off('end',end);input.off('error',error);};
-  const error=()=>{cleanup();for(const part of parts)part.fill(0);reject(Error('operator_input_unavailable'));};
-  const data=(part:Buffer|string)=>{const value=Buffer.from(part);bytes+=value.length;if(bytes>OPERATOR_MAX_INPUT_BYTES){value.fill(0);error();input.pause();return;}parts.push(value);};
+  const error=()=>{
+   cleanup();
+   for(const part of parts)part.fill(0);
+   // Removing listeners alone leaves a flowing stdin pipe keeping the CLI alive.
+   input.pause();
+   if(input===process.stdin)process.stdin.destroy();
+   reject(Error('operator_input_unavailable'));
+  };
+  const data=(part:Buffer|string)=>{const value=Buffer.from(part);bytes+=value.length;if(bytes>OPERATOR_MAX_INPUT_BYTES){value.fill(0);error();return;}parts.push(value);};
   const end=()=>{cleanup();const joined=Buffer.concat(parts);try{resolve(new TextDecoder('utf8',{fatal:true}).decode(joined));}catch{reject(Error('operator_input_invalid'));}finally{joined.fill(0);for(const part of parts)part.fill(0);}};
   const timer=setTimeout(error,5000);timer.unref();input.on('data',data);input.once('end',end);input.once('error',error);
  });

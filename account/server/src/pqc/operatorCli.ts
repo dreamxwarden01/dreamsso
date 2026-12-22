@@ -27,7 +27,7 @@ export const OPERATOR_COMMANDS=['provision-prepare','provision-inspect','provisi
 export type OperatorCommand=typeof OPERATOR_COMMANDS[number];
 interface Base {version:1;operationId:string;command:OperatorCommand;service:ServiceProfile}
 interface Initial {pqOnly?:true;issuer:string;storeId:string;origin:string;peers:{issuer:string;origin:string}[]}
-export type OperatorRequest=Base&{initial?:Initial;bootstrapAssurance?:'classical-integrity-at-bootstrap';peer?:string;expectedGeneration?:string;expectedDigest?:string;businessQuiesced?:true};
+export type OperatorRequest=Base&{initial?:Initial;bootstrapAssurance?:'classical-integrity-at-bootstrap';expectedPinsDigest?:string;peer?:string;expectedGeneration?:string;expectedDigest?:string;businessQuiesced?:true};
 /** App launchers supply a fixed service literal and existing server-local
  * configuration. No stdin field can choose a path, module or secret source. */
 export interface OperatorApplication {
@@ -57,10 +57,18 @@ export function parseOperatorRequest(text:string,service:ServiceProfile):Operato
  const value=raw as Record<string,unknown>;
  requirePqc(value&&value.version===1&&value.service===service&&uuid(value.operationId)&&OPERATOR_COMMANDS.includes(value.command as OperatorCommand),'operator_input_invalid');
  const command=value.command as OperatorCommand,extra=command==='provision-prepare'?['initial']:command==='provision-publish'?['bootstrapAssurance']:command==='policy-raise'?['peer','expectedGeneration','expectedDigest','businessQuiesced']:[];
+ if(command==='provision-publish'&&Object.hasOwn(value,'expectedPinsDigest'))extra.push('expectedPinsDigest');
  members(value,['version','operationId','command','service',...extra],'operator_input_invalid');
  const result:OperatorRequest={version:1,operationId:value.operationId,command,service};
  if(command==='provision-prepare')result.initial=initial(value.initial);
- if(command==='provision-publish'){requirePqc(value.bootstrapAssurance==='classical-integrity-at-bootstrap','operator_bootstrap_assurance');result.bootstrapAssurance=value.bootstrapAssurance;}
+ if(command==='provision-publish'){
+  requirePqc(value.bootstrapAssurance==='classical-integrity-at-bootstrap','operator_bootstrap_assurance');
+  result.bootstrapAssurance=value.bootstrapAssurance;
+  if(Object.hasOwn(value,'expectedPinsDigest')){
+   requirePqc(typeof value.expectedPinsDigest==='string'&&/^[a-f0-9]{64}$/.test(value.expectedPinsDigest),'operator_input_invalid');
+   result.expectedPinsDigest=value.expectedPinsDigest;
+  }
+ }
  if(command==='policy-raise'){
   requirePqc(value.businessQuiesced===true,'operator_quiescence_required');result.peer=principal(value.peer);result.expectedGeneration=counter(value.expectedGeneration,true);result.expectedDigest=digest(value.expectedDigest);result.businessQuiesced=true;
  }
@@ -96,8 +104,15 @@ export function operatorPublisher(app:OperatorApplication,pins:RuntimeTrustConfi
   publisherFloor:new DurableState(paths.publisher,{issuer:pins.issuer,storeId:pins.storeId,kind:'publisher-floor'},validateTrustFloor),clock,serving:servingInstance(app.build),channelForPurpose:channel,inUsePurposes:()=>requiredSigningPurposes(app.service)});
  return{value,clock};
 }
+const operatorTrustErrors=new Set([
+ 'trust_required_invalid','trust_config_unavailable','trust_config_invalid','trust_config_path',
+ 'trust_config_permissions','trust_config_changed','trust_config_shape','trust_config_identity',
+ 'trust_config_peers','trust_peer_shape','trust_peer_identity','trust_peer_duplicate',
+ 'trust_origin_invalid','trust_sealing_invalid','trust_bootstrap_assurance',
+]);
 export function safeOperatorError(error:unknown):string{
  const value=error as {code?:unknown;message?:unknown},code=typeof value?.code==='string'?value.code:typeof value?.message==='string'?value.message:'';
+ if(operatorTrustErrors.has(code))return code;
  return /^(operator_[a-z_]+|state_(?:io_fault|unavailable|conflict|invalid)|host_time_[a-z_]+|publisher_[a-z_]+|rotation_[a-z_]+|provision_[a-z_]+|time_uncertain)$/.test(code)&&code.length<=100?code:'operator_unavailable';
 }
 export async function executeOperator(request:OperatorRequest,app:OperatorApplication):Promise<unknown>{
@@ -105,14 +120,16 @@ export async function executeOperator(request:OperatorRequest,app:OperatorApplic
  let runtime:PqRuntime|undefined,failed=false;
  try{
   request=parseOperatorRequest(canonicalJson(request),app.service);
+  // A request-scoped digest cannot reopen an installation with a stored seal.
+  const provisioning=request.command.startsWith('provision-');
+  if(provisioning)requirePqc(app.expectedTrustConfigDigest===undefined,'operator_already_sealed');
   if(mutating||request.command==='canary')assertHostTimeReady(app.hostTimeReadyFile);
-  if(request.command.startsWith('provision-')){
-   requirePqc(app.expectedTrustConfigDigest===undefined,'operator_already_sealed');
+  if(provisioning){
    const saved=await initialRecord(request,app),tool=new InitialProvisioner({directory:app.paths.stateDirectory,sealing:app.sealing});
    try{
     if(request.command==='provision-prepare')return await tool.prepareInitial(saved);
     if(request.command==='provision-inspect')return await tool.inspectInitial(saved);
-    return await tool.publishInitial(saved,app.paths.file,request.bootstrapAssurance!);
+    return await tool.publishInitial(saved,app.paths.file,request.bootstrapAssurance!,request.expectedPinsDigest);
    }finally{tool.close();}
   }
   const pins=loadRuntimeTrustConfig(app.paths.file);requirePqc(pins.privateSealing===app.sealing.mode&&(!app.expectedIssuer||pins.issuer===app.expectedIssuer),'operator_identity_mismatch');

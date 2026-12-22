@@ -33,7 +33,7 @@ import {
 import { getSetting, setSetting, setSecretSetting, hasSetting } from '../settings.js';
 import { enqueueEvents, kickDrain } from '../events.js';
 import { withRoleTransaction } from '../rbac/roleChanges.js';
-import { readClientDelivery, recoverClientDelivery, setClientEnabled, reconcileChangedEndpoint, ClientDeliveryError } from '../events/clientDelivery.js';
+import { FAILED_LOGOUT, readClientDelivery, recoverClientDelivery, setClientEnabled, reconcileChangedEndpoint, ClientDeliveryError } from '../events/clientDelivery.js';
 import { normalizeAppDisplay, ICON_ASSET_RE } from '../appDisplay.js';
 import { appIcons, AppIconOperationError, invalidateIconFetch, sameIconSource } from '../appIconStore.js';
 import { sendEmail } from '../email.js';
@@ -368,7 +368,9 @@ const CLIENT_COLS = `client_id, name, is_first_party, entry_policy, redirect_uri
   launch_uri, description, app_icon_url, icon_asset, icon_status, icon_error, icon_updated_at, icon_last_attempt_at`;
 
 adminRouter.get('/admin/api/clients', async (_req: AdminRequest, res: Response) => {
-  const { rows } = await pool.query<ClientRow>(`SELECT ${CLIENT_COLS} FROM oauth_clients ORDER BY created_at`);
+  const { rows } = await pool.query<ClientRow>(`SELECT ${CLIENT_COLS},
+    (SELECT count(*)::int FROM event_outbox WHERE target_client_id=oauth_clients.client_id AND ${FAILED_LOGOUT}) AS failed_logouts
+    FROM oauth_clients ORDER BY created_at`);
   const runtime = currentPqRuntime();
   if (!runtime) return res.json({ clients: rows.map(decomposeRow) });
   try { res.json({ clients: rows.map(decomposeRow), directory: await directorySummary(runtime) }); }

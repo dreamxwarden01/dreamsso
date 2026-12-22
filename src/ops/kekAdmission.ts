@@ -4,6 +4,7 @@ import path from 'node:path';
 import pg from 'pg';
 import { spawnSync } from 'node:child_process';
 import { canonicalDigest, canonicalJson } from '../pqc/canonical.js';
+import { PqcValidationError } from '../pqc/errors.js';
 import { readOperatorFile } from '../pqc/operatorApplication.js';
 import { loadRuntimeTrustConfig } from '../pqc/runtimeConfig.js';
 import { clearPrivateStore, decodePrivateStore } from '../pqc/privateStore.js';
@@ -161,12 +162,13 @@ export async function verifySelection(control: string, paths: Paths, issuer: str
 // connection invalidates the lease, so a managed process must terminate.
 export async function guardKekStartup(input: {
   databaseUrl:string; issuer:string; key:Buffer; paths:Paths|null; env:NodeJS.ProcessEnv;
+  operatorTrustDiagnostic?: (issue: { code: string }) => string;
 }): Promise<() => Promise<void>> {
   const control = input.env.DREAMSSO_KEK_CONTROL;
   requireGate(input.databaseUrl && (control === undefined || control.length));
   const db = new pg.Client({connectionString:input.databaseUrl, connectionTimeoutMillis:5000, query_timeout:5000, keepAlive:true, keepAliveInitialDelayMillis:5000});
   const fd = control===undefined ? null : controlLease(control,true);
-  let holding = false, lost = false;
+  let holding = false, lost = false, checkingSelection = false;
   const disconnected = () => {
     lost = true;
     if (holding) { killStateWriters(); process.exit(1); }
@@ -181,7 +183,9 @@ export async function guardKekStartup(input: {
     const current = await currentGeneration(db);
     if (current) {
       requireGate(control && input.paths && current.released && !present(path.join(directory(control),'intent.json')));
+      checkingSelection = true;
       await verifySelection(control,input.paths,input.issuer,input.key,current.ticket);
+      checkingSelection = false;
       confirmRelease(control,input.key,current.ticket);
       requireGate(current.releaseTag===releaseReceipt(input.key,current.ticket).tag);
     } else requireGate(control === undefined);
@@ -202,8 +206,15 @@ export async function guardKekStartup(input: {
       activeControl = undefined;
       try { await db.end(); } finally { dropWriterLease?.(); if (fd!==null) fs.closeSync(fd); }
     };
-  } catch { throw Error('kek_admission_closed'); }
-  finally {
+  } catch (error) {
+    // Only the local CLI supplies its diagnostic allowlist. Never relay the
+    // original exception or consult the trust file a second time on failure.
+    if (checkingSelection && input.operatorTrustDiagnostic && error instanceof PqcValidationError
+        && typeof error.code==='string' && error.code.startsWith('trust_')
+        && input.operatorTrustDiagnostic({code:error.code}) === error.code)
+      throw new PqcValidationError(error.code);
+    throw Error('kek_admission_closed');
+  } finally {
     if (!holding) {
       await db.end().catch(() => {});
       if (fd!==null) fs.closeSync(fd);

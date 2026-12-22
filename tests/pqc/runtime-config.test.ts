@@ -37,7 +37,12 @@ test('serving instance identifier binds container hostname, kernel boot and PID1
  assert.notEqual(instanceIdentifier({...input,hostname:'container-b'}),identifier);
  assert.notEqual(instanceIdentifier({...input,bootId:randomUUID()}),identifier);
  assert.notEqual(instanceIdentifier({...input,processOneStartTicks:'123457'}),identifier);
- assert.throws(()=>instanceIdentifier({...input,processOneStartTicks:'0'}));
+ const first=instanceIdentifier({...input,processOneStartTicks:'0'});
+ assert.match(first,/^[0-9a-f]{64}$/);
+ assert.notEqual(first,instanceIdentifier({...input,processOneStartTicks:'1'}));
+ assert.notEqual(first,instanceIdentifier({...input,processOneStartTicks:'0',bootId:randomUUID()}));
+ for(const processOneStartTicks of ['', '00', '01', '-1', '+1', '0.0', ' 0', '0\n', '1'.repeat(31)])
+  assert.throws(()=>instanceIdentifier({...input,processOneStartTicks}),{code:'serving_instance_invalid'});
 });
 
 test('bootstrap confirmation binds principal, role profile and epoch without suggesting a replacement fingerprint',async()=>{

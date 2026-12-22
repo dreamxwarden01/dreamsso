@@ -31,7 +31,7 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
  process.env.DOTENV_CONFIG_PATH='/dev/null';process.env.DATABASE_URL=databaseUrl;process.env.REDIS_URL=redisUrl;
  const {withRoleTransaction,ensureRoleSyncState,publishRoleChanges}=await import('../src/rbac/roleChanges.js');
  const {clientKeySet}=await import('../src/clientKeys.js');
- const {setClientEnabled,reconcileChangedEndpoint,recoverClientDelivery}=await import('../src/events/clientDelivery.js');
+ const {setClientEnabled,reconcileChangedEndpoint,recoverClientDelivery,readClientDelivery}=await import('../src/events/clientDelivery.js');
  const {pool:unusedPool}=await import('../src/db.js');const{redis}=await import('../src/redis.js');
  const schema='backchannel_v2_'+randomUUID().replaceAll('-',''),admin=new pg.Pool({connectionString:databaseUrl,max:2});
  const pool=new pg.Pool({connectionString:databaseUrl,max:10,options:`-c search_path=${schema},public`,application_name:schema});
@@ -205,7 +205,9 @@ test('real PostgreSQL v2 receipts, immutable wire identity, outbox settlement an
    let row=(await outbox(id)).find(row=>row.id===e.id);assert.equal(row?.status,'dead');assert.equal(row?.last_error_code,reason);
    await withRoleTransaction(async db=>{await db.query('UPDATE oauth_clients SET events_uri=$2 WHERE client_id=$1',[id,rpOrigin+'/events/'+id+'?updated=1']);await reconcileChangedEndpoint(db,id);},pool,true);
    row=(await outbox(id)).find(row=>row.id===e.id);assert.equal(row?.status,'dead');assert.equal(row?.last_error_code,reason);
+   assert.deepEqual((await readClientDelivery(pool,id)).logout_failures,{total:1,manual:1,invalid:0});
    const result=await withRoleTransaction(db=>recoverClientDelivery(db,id,seed,randomUUID()),pool,true);assert.equal(result.logout_requeued,1);
+   assert.deepEqual((await readClientDelivery(pool,id)).logout_failures,{total:0,manual:0,invalid:0});
    row=(await outbox(id)).find(row=>row.id===e.id);assert.equal(row?.status,'pending');assert.equal(row?.last_error_code,null);assert.deepEqual(row?.payload,e.payload);
    }
   });

@@ -174,18 +174,21 @@ export class InitialProvisioner {
    ...pins.peers.map(peer=>({file:paths.receiver(peer.issuer),binding:{issuer:peer.issuer,storeId:value.storeId,kind:'receiver-floor' as const},value:floor(peer.issuer,peer.anchor.epoch),validate:validateTrustFloor}))];
   return rows.map(row=>({...row,bytes:Buffer.from(canonicalJson({version:1,...row.binding,generation:'0',value:row.validate(row.value)}))}));
  }
- async #publishInitial(input:InitialProvisioningRequest,pinFile:string,expectedAssurance:BootstrapAssurance):Promise<InitialProvisioningInspection>{
+ async #publishInitial(input:InitialProvisioningRequest,pinFile:string,expectedAssurance:BootstrapAssurance,expectedPinsDigest?:string):Promise<InitialProvisioningInspection>{
   this.#open();const value=request(input,this.#sealing.mode);if(!this.#intent(value))return fail('provision_incomplete');
   const prepared=await this.#prepared(value);if(!prepared||!prepared.receiptReady){prepared?.bytes.fill(0);return fail('provision_incomplete');}
   const floorRows:FloorRow[] = [];
   try{
    let pins:RuntimeTrustConfig;try{pins=validateRuntimeTrustConfig(this.#loadPins(pinFile));}catch{return fail('provision_pins_invalid');}
+   // Bind the approved configuration to the exact snapshot used for every publication write.
+   const pinConfigDigest=canonicalDigest(pins);
+   if(expectedPinsDigest!==undefined&&expectedPinsDigest!==pinConfigDigest)return fail('provision_pins_invalid');
    if(!['physical-console','local-filesystem','classical-integrity-at-bootstrap'].includes(expectedAssurance)||pins.bootstrapAssurance!==expectedAssurance
     ||pins.issuer!==value.issuer||pins.storeId!==value.storeId||pins.privateSealing!==value.sealingMode||!equal(pins.ownAnchor,prepared.anchor)
     ||!equal(pins.peers.map(peer=>({issuer:peer.issuer,origin:peer.origin})).sort((a,b)=>a.issuer<b.issuer?-1:a.issuer>b.issuer?1:0),value.peers))return fail('provision_pins_invalid');
    floorRows.push(...this.#floors(value,pins));
    const paths=runtimeStatePaths(this.#directory,value.issuer),artifacts=Object.fromEntries([...floorRows.map(row=>[path.basename(row.file),hash(row.bytes)]),[path.basename(paths.purpose),hash(prepared.bytes)]]);
-   const completion:Completion={version:1,operationId:value.operationId,requestDigest:canonicalDigest(value),pinConfigDigest:canonicalDigest(pins),artifacts};
+   const completion:Completion={version:1,operationId:value.operationId,requestDigest:canonicalDigest(value),pinConfigDigest,artifacts};
    const completionBytes=Buffer.from(canonicalJson(completion));
    try{
     // Preflight every existing file before the first publication. Concurrent
@@ -240,7 +243,7 @@ export class InitialProvisioner {
   return fail('provision_unavailable');
  }
  async prepareInitial(input:InitialProvisioningRequest):Promise<InitialProvisioningInspection>{try{return await this.#prepareInitial(input);}catch(error){return this.#safe(error);}}
- async publishInitial(input:InitialProvisioningRequest,pinFile:string,expectedAssurance:BootstrapAssurance):Promise<InitialProvisioningInspection>{try{return await this.#publishInitial(input,pinFile,expectedAssurance);}catch(error){return this.#safe(error);}}
+ async publishInitial(input:InitialProvisioningRequest,pinFile:string,expectedAssurance:BootstrapAssurance,expectedPinsDigest?:string):Promise<InitialProvisioningInspection>{try{return await this.#publishInitial(input,pinFile,expectedAssurance,expectedPinsDigest);}catch(error){return this.#safe(error);}}
  async inspectInitial(input:InitialProvisioningRequest):Promise<InitialProvisioningInspection>{try{return await this.#inspectInitial(input);}catch(error){return this.#safe(error);}}
  close():void{this.#closed=true;if(this.#sealing.mode==='aes-256-gcm')this.#sealing.key.fill(0);}
 }

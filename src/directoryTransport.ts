@@ -17,7 +17,7 @@ type Dependencies = {
   lookupHost?: (name: string) => Promise<LookupAddress[]>;
   request?: typeof https.request;
 };
-type TransportIssue = 'origin'|'address'|'request'|'mtls'|'tls'|'unavailable'|'timeout'|'format'|'size'|'challenge'|'redirect';
+type TransportIssue = 'origin'|'address'|'request'|'mtls'|'tls'|'unavailable'|'timeout'|'format'|'size'|'challenge'|'redirect'|'body';
 export class DirectoryTransportError extends Error {
   constructor(readonly issue: TransportIssue, readonly status?: number) { super('Directory transport unavailable.'); }
 }
@@ -109,8 +109,9 @@ function send(url:URL,address:LookupAddress,identity:Identity,body:string|undefi
       headers:{Accept:post?'application/jose':'application/json, application/jwk-set+json', 'Accept-Encoding':'identity',
         ...(post?{'Content-Type':'application/jose','Content-Length':Buffer.byteLength(body!)}:{})},
     },res=>{
-      res.once('aborted',()=>fail(new DirectoryTransportError('unavailable')));
-      res.once('error',fail);
+      const interrupted=()=>fail(new DirectoryTransportError('body'));
+      res.once('aborted',interrupted);
+      res.once('error',interrupted);
       const status=res.statusCode ?? 0, type=res.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
       if (String(res.headers['cf-mitigated']??'').toLowerCase()==='challenge')return fail(new DirectoryTransportError('challenge',status));
       if (status!==200)return fail(new DirectoryTransportError(status>=300&&status<400?'redirect':'unavailable',status));
@@ -128,7 +129,7 @@ function send(url:URL,address:LookupAddress,identity:Identity,body:string|undefi
       });
       res.once('end',()=>{
         if(completed)return;
-        if(!res.complete || !size || signal.aborted)return fail(new DirectoryTransportError('unavailable'));
+        if(!res.complete || !size || signal.aborted)return interrupted();
         let text:string;
         try {text=new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks,size));}
         catch {return fail(new DirectoryTransportError('format'));}

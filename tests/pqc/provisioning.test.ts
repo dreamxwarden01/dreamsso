@@ -7,6 +7,7 @@ import {randomUUID,randomBytes,createHash} from 'node:crypto';
 import {InitialProvisioner,ProvisioningError,type InitialProvisioningRequest,type ProvisioningIO} from '../../src/pqc/provisioning.js';
 import {generatePrivateSlot} from '../../src/pqc/privateStore.js';
 import {StateFileError} from '../../src/pqc/stateFile.js';
+import {canonicalDigest} from '../../src/pqc/canonical.js';
 import {runtimeStatePaths} from '../../src/pqc/runtime.js';
 import type {RuntimeTrustConfig} from '../../src/pqc/runtimeConfig.js';
 const digest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -53,6 +54,30 @@ test('initial preparation generates once and publishes only exact prepared bytes
   const publicText=JSON.stringify(published);assert.equal(/privateDer|sealingKey|ownerNonce|slots|clockBaseline/.test(publicText),false);
   assert.equal(f.generated(),1);
  }finally{f.close();}
+});
+
+test('initial publication checks the approved pins digest before writing and records the same snapshot',async()=>{
+ const f=await fixture();
+ let loads=0;
+ const tool=new InitialProvisioner({...f.options,loadPins(){loads++;return f.pins();}});
+ try{
+  await f.prepare();
+  const assurance=f.pins().bootstrapAssurance;
+  const approved=canonicalDigest(f.pins()),writes=f.files.writes.length;
+  const mismatch=canonicalDigest({other:'synthetic'});
+  await assert.rejects(tool.publishInitial(f.request,'/root/pins',assurance,mismatch),code('provision_pins_invalid'));
+  assert.equal(f.files.writes.length,writes);
+  assert.equal((await tool.inspectInitial(f.request)).phase,'prepared');
+  assert.equal(loads,1);
+  assert.equal((await tool.publishInitial(f.request,'/root/pins',assurance,approved)).phase,'published');
+  assert.equal(loads,2);
+  const receipt=f.files.values.get(path.join(f.directory,'provision-complete.json'))!;
+  assert.equal(JSON.parse(receipt.toString()).pinConfigDigest,approved);
+  const complete=f.files.writes.length;
+  await assert.rejects(tool.publishInitial(f.request,'/root/pins',assurance,mismatch),code('provision_pins_invalid'));
+  assert.equal((await tool.publishInitial(f.request,'/root/pins',assurance,approved)).phase,'published');
+  assert.equal(f.files.writes.length,complete);
+ }finally{tool.close();f.close();}
 });
 
 test('simultaneous same-input prepare has one root generator; changed input never replaces existing intent',async()=>{
