@@ -3,13 +3,14 @@ import pg from 'pg';
 import {operatorIdentity} from './ops/operatorIdentity.js';
 import {createOperatorApplication,existingOperatorEnv,existingOperatorKek,operatorOrigin} from './pqc/operatorApplication.js';
 import {lazyOperatorTransport} from './pqc/operatorTransport.js';
-import {loadRuntimeTrustConfig} from './pqc/runtimeConfig.js';
+import {guardKekStartup} from './ops/kekAdmission.js';
+import {configuredTrustPaths,loadRuntimeTrustConfig} from './pqc/runtimeConfig.js';
 import {requirePqc} from './pqc/errors.js';
-import type {OperatorApplication} from './pqc/operatorCli.js';
-/** Offline construction: SQL and TLS credentials are loaded only at first
- * directory request, with a dedicated read-only transaction and no app imports. */
-export async function createOperatorEnvironment():Promise<OperatorApplication>{
- const env=existingOperatorEnv(['PQC_FRESH_INSTALL','ISSUER','KEY_ENCRYPTION_KEY','DATABASE_URL','SSO_BACKCHANNEL_V2_CLIENTS'],process.env,true);
+import type {OperatorApplication,OperatorRequest} from './pqc/operatorCli.js';
+/** Check enrollment before any operator write. mTLS material is still loaded
+ * lazily on the first directory request. */
+export async function createOperatorEnvironment(request?:OperatorRequest):Promise<OperatorApplication>{
+ const env=existingOperatorEnv(['PQC_FRESH_INSTALL','ISSUER','KEY_ENCRYPTION_KEY','DATABASE_URL','SSO_BACKCHANNEL_V2_CLIENTS','DREAMSSO_KEK_CONTROL'],process.env,true);
  requirePqc(env.PQC_FRESH_INSTALL===undefined||env.PQC_FRESH_INSTALL==='1'&&env.PQC_REQUIRED==='1','operator_configuration_unavailable');
  const key=existingOperatorKek(env.KEY_ENCRYPTION_KEY);delete env.KEY_ENCRYPTION_KEY;
  let app:OperatorApplication|undefined;
@@ -32,8 +33,16 @@ export async function createOperatorEnvironment():Promise<OperatorApplication>{
    const id=await loadIdentity();
    try{return id.mtls?{cert:id.cert,key:id.key.toString('utf8')}:null;}finally{id.dispose();}
  });
+ let release:(()=>Promise<void>)|undefined;
+ const close=async()=>{try{await transport.close();}finally{await release?.();}};
  try{
   requirePqc(env.ISSUER&&env.SSO_BACKCHANNEL_V2_CLIENTS?.trim(),'operator_protocol_required');
-  app=createOperatorApplication({requirePqOnly:env.PQC_FRESH_INSTALL==='1',service:'sso',registration,env,origin:operatorOrigin(env.ISSUER),expectedIssuer:env.ISSUER,sealing:{mode:'aes-256-gcm',key},transport:transport.request,close:()=>transport.close()});return app;
- }catch(error){await transport.close();throw error;}finally{key.fill(0);}
+  const initial=request?.command.startsWith('provision-');
+  if(env.DREAMSSO_KEK_CONTROL!==undefined)
+   requirePqc(env.DATABASE_URL&&!initial&&env.PQC_FRESH_INSTALL!=='1','operator_configuration_unavailable');
+  if(env.DATABASE_URL)release=await guardKekStartup({databaseUrl:env.DATABASE_URL,issuer:env.ISSUER,
+    key,paths:configuredTrustPaths(env),env});
+  else requirePqc(initial||request?.command==='local-status'||request?.command==='policy-inspect','operator_database_required');
+  app=createOperatorApplication({requirePqOnly:env.PQC_FRESH_INSTALL==='1',service:'sso',registration,env,origin:operatorOrigin(env.ISSUER),expectedIssuer:env.ISSUER,sealing:{mode:'aes-256-gcm',key},transport:transport.request,close});return app;
+ }catch(error){await close();throw error;}finally{key.fill(0);}
 }

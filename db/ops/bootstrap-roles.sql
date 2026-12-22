@@ -4,6 +4,7 @@
 -- Provision login credentials separately. This script neither changes existing
 -- credentials nor transfers database, schema, extension or KEK ownership.
 -- Run the candidate's migration job before allowing the new runtime to start.
+-- KEK roles and their ledger require a separate, attended bootstrap-kek.sql.
 
 \set ON_ERROR_STOP on
 BEGIN;
@@ -50,6 +51,9 @@ BEGIN
   END IF;
 
   IF NOT marked THEN
+    IF to_regclass('public.sso_kek_epochs') IS NOT NULL THEN
+      RAISE EXCEPTION 'Refusing to adopt an unbound KEK ledger';
+    END IF;
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = ANY(role_names)) THEN
       RAISE EXCEPTION 'Unmarked database cannot adopt existing cluster roles';
     END IF;
@@ -112,10 +116,13 @@ BEGIN
   IF to_regclass('public.sso_kek_epochs') IS NOT NULL THEN
     IF NOT EXISTS (
       SELECT FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner
-      WHERE c.oid='public.sso_kek_epochs'::regclass AND c.relkind='r' AND NOT r.rolname=ANY(role_names)
-    ) THEN
-      RAISE EXCEPTION 'A separate KEK authority must own the epochs table';
+      WHERE c.oid='public.sso_kek_epochs'::regclass AND c.relkind='r' AND r.rolsuper
+        AND NOT (c.relrowsecurity OR c.relhassubclass OR c.relispartition)
+    ) OR to_regrole('dreamsso_kek_reader') IS NULL OR to_regrole('dreamsso_kek_maintainer') IS NULL THEN
+      RAISE EXCEPTION 'Expected a DBA-owned KEK ledger with separate operator roles';
     END IF;
+    -- Preserve the existing, direct reader/maintainer grants. Application DDL
+    -- runs under dreamsso_owner and does not need to inspect the ledger.
     REVOKE ALL ON public.sso_kek_epochs FROM PUBLIC, dreamsso_owner, dreamsso_migrator, dreamsso_runtime;
     GRANT SELECT ON public.sso_kek_epochs TO dreamsso_runtime, dreamsso_migrator;
   END IF;

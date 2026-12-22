@@ -9,7 +9,8 @@ function readUrl(): string {
   const file=process.env.DREAMSSO_MIGRATION_URL_FILE;
   if (!file || !path.isAbsolute(file) || fs.realpathSync(file)!==file ||
     ['DATABASE_URL','DREAMSSO_MIGRATION_URL','KEY_ENCRYPTION_KEY','REDIS_URL','POSTGRES_PASSWORD',
-     'POSTGRES_USER','DREAMSSO_KEK_CONTROL','MIGRATIONS_DIR','PGPASSWORD','PGSERVICE','PGOPTIONS']
+     'POSTGRES_USER','DREAMSSO_KEK_MAINTENANCE_URL_FILE','DREAMSSO_KEK_MAINTENANCE_URL',
+     'DREAMSSO_KEK_INVENTORY_URL_FILE','DREAMSSO_KEK_INVENTORY_URL','MIGRATIONS_DIR','PGPASSWORD','PGSERVICE','PGOPTIONS']
       .some(name => process.env[name]!==undefined)) throw Error('migration_configuration_invalid');
   const fd=fs.openSync(file,fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {

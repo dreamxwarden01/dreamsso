@@ -238,6 +238,15 @@ export function decodeStateUpdate(input: Buffer): { expected: string | null; byt
     throw new StateFileError('state_invalid');
   return { expected: input[FRAME.length] ? digest.toString('hex') : null, bytes };
 }
+// An enrolled SSO writer inherits only the read-only directory lease FD,
+// so losing the parent cannot release maintenance exclusion mid-publication.
+let writerLease: number | undefined;
+export function registerWriterLease(fd: number): () => void {
+  if (writerLease !== undefined || !fs.fstatSync(fd).isDirectory()) throw new StateFileError('state_unavailable');
+  writerLease = fd;
+  return () => { if (writerLease === fd) writerLease = undefined; };
+}
+
 const jobs = new Map<string, { closed: Promise<void>; kill(): void }>();
 let stopping = false;
 
@@ -268,7 +277,8 @@ export async function compareAndSwapStateFile(file: string, expected: string | n
       const env: NodeJS.ProcessEnv = Object.create(null);
       env.NODE_V8_COVERAGE = undefined;
       child = spawn('/usr/bin/flock', ['--exclusive', '--wait', '5', '--no-fork', lock, process.execPath, ...loader, worker, file],
-        { env, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+        { env, shell: false, stdio: writerLease === undefined
+          ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', writerLease] });
     } catch { input.fill(0); closed(); reject(new StateFileError('state_unavailable')); return; }
     let output = '', length = 0, failed = false, settled = false;
     const finish = (error?: StateFileError) => {

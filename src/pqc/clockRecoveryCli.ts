@@ -6,6 +6,9 @@ export async function clockRecoveryCommand(argv:readonly string[]){
  const[action,...rest]=argv;
  if(action==='--help'&&rest.length===0)return{usage:'inspect --trust-file PATH --state-directory PATH | reset --trust-file PATH --state-directory PATH --operation-id UUID --expected-generation N --expected-digest SHA256 --reason ntp-step|operator-clock-repair --business-quiesced --operator-time-confirmed'};
  if(action!=='inspect'&&action!=='reset')throw Error('clock_recovery_arguments');
+ // An offline clock repair has no database lease. It must never write into
+ // a managed generation during maintenance.
+ if(action==='reset'&&process.env.DREAMSSO_KEK_CONTROL!==undefined)throw Error('clock_recovery_maintenance');
  const values=new Map<string,string>(),flags=new Set<string>();
  const allowed=new Set(action==='inspect'?['--trust-file','--state-directory']:['--trust-file','--state-directory','--operation-id','--expected-generation','--expected-digest','--reason']);
  for(let i=0;i<rest.length;i++){

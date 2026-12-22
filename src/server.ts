@@ -8,6 +8,7 @@ import express, { type ErrorRequestHandler } from 'express';
 import { ClientAssertionUnavailable } from './oidc/clientAssertionValidation.js';
 import cookieParser from 'cookie-parser';
 import { config, isConfigured } from './config.js';
+import { admitConfiguredKek } from './ops/kekEntrypoint.js';
 import { getSetting, hasSetting } from './settings.js';
 import { securityHeaders } from './security.js';
 import { wellKnownRouter } from './routes/wellknown.js';
@@ -59,10 +60,15 @@ import { render404Page } from './views.js';
 const migrationAdmission=createMigrationAdmission('sso');
 let serverListening=false;
 let directoryOnly=false;
+let releaseKek: (() => Promise<void>) | undefined;
 const lifecycle=new ServiceLifecycle({
  quiesce:()=>{migrationAdmission.stop();quiescePqSchedulers();stopEventPump();stopInvitationMail();appIcons.stop();},
  drain:async()=>{await migrationAdmission.settle();await Promise.all([settleEventPump(),settleInvitationMail(),appIcons.settle()]);await settleMailReservationCleanup();await closePqTrust();},
- close:async()=>{const results=await Promise.allSettled([closeS2SFetch(),pool.end(),redis.quit()]);if(results.some(result=>result.status==='rejected'))throw Error('Client cleanup failed.');},
+ close:async()=>{
+  const results=await Promise.allSettled([closeS2SFetch(),pool.end(),redis.quit()]);
+  await releaseKek?.();
+  if(results.some(result=>result.status==='rejected'))throw Error('Client cleanup failed.');
+ },
  force:()=>{forceClosePqTrust();redis.disconnect();destroyS2SFetch();},
  exit:code=>process.exit(code),report:code=>console.warn('DreamSSO lifecycle: '+code),
 });
@@ -208,6 +214,8 @@ app.use(async (req, res) => {
 async function main() {
   const split = splitDatabaseMode(process.env);
   const fresh = freshInstallRequested(process.env);
+  releaseKek = await admitConfiguredKek(config);
+  if (lifecycle.stopping) return;
   // Even the held PQ installer requires a pre-migrated database. An
   // explicitly empty legacy installation may still serve the original wizard.
   const blank = !split && !fresh && !pqConfigurationDeclared()

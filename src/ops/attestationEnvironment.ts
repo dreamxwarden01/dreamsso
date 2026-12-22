@@ -1,5 +1,6 @@
 import pg from 'pg';
 import {operatorIdentity} from './operatorIdentity.js';
+import {guardKekStartup} from './kekAdmission.js';
 import {ManagedPeers,type ManagedPeer} from '../pqc/managedPeers.js';
 import {createDirectoryTransport} from '../directoryTransport.js';
 import {catalogScope} from './peerScope.js';
@@ -34,16 +35,17 @@ export const createSsoAttestationEnvironment:EnvironmentFactory=async init=>{
 
  const pool=new pg.Pool({connectionString:e.DATABASE_URL,max:2,connectionTimeoutMillis:5000,statement_timeout:10000});pool.on('error',()=>{});
  let transport:ReturnType<typeof operatorTransport>|undefined,pq:Awaited<ReturnType<typeof operatorRuntime>>|undefined;const key=Buffer.from(e.KEY_ENCRYPTION_KEY!,'hex');
- let identity:ReturnType<typeof operatorIdentity>|undefined;
- const close=async()=>{let failed=false;for(const fn of [()=>pq?.close(),()=>transport?.close(),()=>pool.end()])try{await fn();}catch{failed=true;}identity?.dispose();key.fill(0);if(failed)throw Error('operator_cleanup_failed');};
+ let identity:ReturnType<typeof operatorIdentity>|undefined,release:(()=>Promise<void>)|undefined;
+ const close=async()=>{let failed=false;for(const fn of [()=>pq?.close(),()=>transport?.close(),()=>pool.end(),()=>release?.()])try{await fn();}catch{failed=true;}identity?.dispose();key.fill(0);if(failed)throw Error('operator_cleanup_failed');};
  try{
+  const paths=configuredTrustPaths(e);need(paths,'policy_unavailable');
+  release=await guardKekStartup({databaseUrl:e.DATABASE_URL!,issuer:e.ISSUER!,key,paths,env:e});
   const db=await pool.connect();let settings:Record<string,string>;
   try{await db.query('BEGIN READ ONLY');const identity=(await db.query('SELECT current_database() AS database,current_schema() AS schema')).rows[0];need(identity.database===p.databaseTarget.database&&identity.schema==='public','scope_mismatch');
    const rows=(await db.query("SELECT key,value FROM settings WHERE key IN ('mtls_enforce','mtls_cert','mtls_private_key')")).rows;settings=Object.fromEntries(rows.map(r=>[r.key,r.value]));await db.query('ROLLBACK');
   }finally{db.release();}
   let clients:string;
   {
-   const paths=configuredTrustPaths(e);need(paths,'policy_unavailable');
    const pin=loadRuntimeTrustConfig(paths!.file);
    const managed=new ManagedPeers(paths!.stateDirectory,pin,key);
    try{

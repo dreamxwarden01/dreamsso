@@ -55,7 +55,10 @@ against.
 Configured servers verify migration history before accepting requests. Use the
 [PostgreSQL roles and release guide](docs/POSTGRES_ROLES.md) for upgrades,
 separate migration credentials, first-time adoption and failure recovery.
-The legacy unconfigured wizard still supports local setup.
+The legacy unconfigured wizard still supports local setup. The separate
+[KEK maintenance procedure](docs/KEK_MAINTENANCE.md) and
+[offline inventory](docs/KEK_INVENTORY.md) use dedicated roles. Routine
+releases never enroll or change keys.
 
 ## Getting started (local dev)
 

@@ -83,5 +83,19 @@ BEGIN
       RAISE EXCEPTION 'DreamSSO runtime metadata must be read-only';
     END IF;
   END LOOP;
+
+  -- The ledger belongs to the DBA. Validate the effective grants after
+  -- SET LOCAL ROLE without granting the DDL owner access to any tickets.
+  IF to_regclass('public.sso_kek_epochs') IS NOT NULL THEN
+    IF NOT EXISTS (SELECT FROM pg_class c JOIN pg_roles r ON c.relowner=r.oid
+                   WHERE c.oid='public.sso_kek_epochs'::regclass AND r.rolsuper AND c.relkind='r')
+       OR NOT has_table_privilege(session_user, 'public.sso_kek_epochs','SELECT')
+       OR has_table_privilege(session_user, 'public.sso_kek_epochs','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES,MAINTAIN')
+       OR has_any_column_privilege(session_user, 'public.sso_kek_epochs','INSERT,UPDATE,REFERENCES')
+       OR has_table_privilege(current_user, 'public.sso_kek_epochs','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES,MAINTAIN')
+       OR has_any_column_privilege(current_user, 'public.sso_kek_epochs','SELECT,INSERT,UPDATE,REFERENCES') THEN
+      RAISE EXCEPTION 'Unexpected KEK ledger ownership or migration grants';
+    END IF;
+  END IF;
 END
 $grant_runtime$;

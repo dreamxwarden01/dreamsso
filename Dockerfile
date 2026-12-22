@@ -40,7 +40,7 @@ RUN npm ci --omit=dev
 FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS runtime
 ARG PQC_BUILD_ID=""
 ENV PQC_BUILD_ID=${PQC_BUILD_ID}
-LABEL org.dreamsso.database="split-v1" org.dreamsso.pq-reader="1" org.dreamsso.backchannel="2" org.opencontainers.image.revision="${PQC_BUILD_ID}"
+LABEL org.dreamsso.kek-guard="1" org.dreamsso.database="split-v1" org.dreamsso.pq-reader="1" org.dreamsso.backchannel="2" org.opencontainers.image.revision="${PQC_BUILD_ID}"
 RUN test -x /usr/bin/flock && /usr/bin/flock --version
 WORKDIR /app
 ENV NODE_ENV=production \

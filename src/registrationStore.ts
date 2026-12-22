@@ -2,6 +2,8 @@ import type pg from 'pg';
 import { lockRoleWrites, publishInitialUserAccess } from './rbac/roleChanges.js';
 import { lockInvitation, validateLockedInvitation, InvitationError } from './invitations.js';
 import { resolveRegistrationRole } from './registrationRole.js';
+import { registrationHeld } from './ops/kekAdmission.js';
+export { registrationHeld };
 
 export interface RegistrationCommit {
   sub: string; username: string; displayName: string; email: string; passwordHash: string;
@@ -19,6 +21,9 @@ export async function commitRegistration(db: pg.PoolClient, input: RegistrationC
     if (!Buffer.from(prior.request_hash).equals(input.requestHash)) throw new InvitationError(409,'registration_completed');
     return {sub:prior.user_sub,role:'',replayed:true};
   }
+  // Recheck after the role-write lock and receipt lookup. An in-flight
+  // request may have passed the route before the registration drain began.
+  if (registrationHeld()) throw new InvitationError(503, 'registration_unavailable');
   const enabled = (await db.query("SELECT value FROM settings WHERE key='enable_registration'")).rows[0]?.value==='true';
   if (!enabled) throw new InvitationError(403,'registration_closed');
   if (input.modernProof) {

@@ -28,6 +28,9 @@
     "audit:public-keys": "node --import tsx scripts/audit-public-key-boundaries.ts",
     "test:events:v2:db": "node tests/run-backchannel-v2-db.mjs",
     "test:account-events:db": "node tests/run-account-backchannel-v2.mjs",
+    "test:kek": "node --import tsx --test tests/kek-*.test.ts",
+    "test:kek:restore": "node tests/run-kek-rehearsal.mjs",
+    "test:kek:rotate": "node tests/run-kek-rehearsal.mjs --rotate",
     "test:pqc": "node --import tsx --test tests/pqc/*.test.ts tests/backchannel-v2-pq.test.ts tests/attestation.test.ts tests/attestation-cli.test.ts tests/migration-gate.test.ts tests/attestation-transport.test.ts"
   },
   "dependencies": {

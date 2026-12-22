@@ -24,7 +24,7 @@ import {
 import { withRoleTransaction } from '../rbac/roleChanges.js';
 import { lockInvitation, validateLockedInvitation, readInvitationPreview, InvitationError } from '../invitations.js';
 import { queueInvitationMail, dispatchInvitationMailJob, trackInvitationMailWork, readInvitationProof, invitationProofHash } from '../invitationMail.js';
-import { commitRegistration } from '../registrationStore.js';
+import { commitRegistration, registrationHeld } from '../registrationStore.js';
 import { identityConflict } from '../identityConflicts.js';
 import { rememberRegistrationHandoff, readRegistrationHandoff } from '../registrationHandoff.js';
 import { kickDrain } from '../events.js';
@@ -198,6 +198,7 @@ registerRouter.post('/internal/register/complete',async(req:Request,res:Response
   const previous=(await pool.query('SELECT request_hash FROM registration_completions WHERE proof_hash=$1 AND retry_until>clock_timestamp()',[proofHash])).rows[0];
   if(previous){if(!Buffer.from(previous.request_hash).equals(requestHash))return res.status(409).json({error:'registration_completed'});
     return res.json({already_completed:true,complete_url:`${await portalUrl()}/auth/login`});}
+  if(registrationHeld())return res.status(503).json({error:'registration_unavailable'});
   const proof=await proofFor(email,token);
   if(!proof)return res.status(422).json({error:'invalid_token'});
   const sub=uuidv7(),passwordHash=await argon2.hash(password,{type:argon2.argon2id});

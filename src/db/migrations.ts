@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type pg from 'pg';
 import { createHash } from 'node:crypto';
+import { controlLease, currentGeneration, KEK_DRAIN_LOCK, KEK_LOCK, present, stored } from '../ops/kekAdmission.js';
+import { canonicalJson } from '../pqc/canonical.js';
 
 // Schema migrations for the SSO's Postgres.
 //
@@ -68,6 +70,7 @@ export async function runMigrations(
   const DIR = legacyDir;
   const client = await (pool ?? (await import('../db.js')).pool).connect();
   try {
+    requireDb((await client.query('SELECT pg_try_advisory_lock_shared($1::bigint) AS ok',[KEK_LOCK])).rows[0].ok,'kek_admission_required');
     await client.query('SELECT pg_advisory_lock($1)', [LOCK_KEY]);
     await checkProfile(client, 'legacy');
     await client.query(`
@@ -121,8 +124,8 @@ export async function runMigrations(
     if (strict) throw err;
     return result;
   } finally {
-    await client.query('SELECT pg_advisory_unlock($1)', [LOCK_KEY]).catch(() => {});
-    client.release();
+    // Never return either session-level lease to the pool.
+    client.release(true);
   }
 }
 
@@ -138,10 +141,13 @@ async function checkProfile(client: pg.PoolClient, caller: Caller) {
            current_schema() = 'public' AS primary_schema,
            to_regclass('public.dreamsso_role_profile') IS NOT NULL AS split,
            to_regclass('public.sso_kek_epochs') IS NOT NULL AS enrolled`);
-  requireDb(target?.direct);
+  requireDb(target?.direct && process.env.DREAMSSO_KEK_MAINTENANCE_URL===undefined
+    && process.env.DREAMSSO_KEK_MAINTENANCE_URL_FILE===undefined && process.env.DREAMSSO_KEK_INVENTORY_URL===undefined
+    && process.env.DREAMSSO_KEK_INVENTORY_URL_FILE===undefined);
   if (caller === 'legacy') {
     requireDb(!target.split && !target.enrolled && !process.env.DREAMSSO_DB_MODE
-      && !['dreamsso_runtime','dreamsso_owner','dreamsso_migrator'].includes(target.login));
+      && process.env.DREAMSSO_KEK_CONTROL===undefined
+      && !['dreamsso_runtime','dreamsso_owner','dreamsso_migrator','dreamsso_kek_reader','dreamsso_kek_maintainer'].includes(target.login));
     return;
   }
   requireDb(target.primary_schema && target.split && target.login === 'dreamsso_' + caller);
@@ -155,9 +161,7 @@ async function checkProfile(client: pg.PoolClient, caller: Caller) {
       AND (SELECT count(*)=1 AND bool_and(profile='split-v1') FROM public.dreamsso_role_profile)
       AS ok FROM pg_roles r WHERE r.rolname=current_user`, [caller==='migrator']);
   requireDb(role?.ok);
-  // The isolated KEK protocol requires a separate admission path. Do not
-  // accidentally start an unguarded service or migrator on such a store.
-  requireDb(!target.enrolled, 'kek_admission_required');
+  await checkKekAdmission(client, target.enrolled, caller === 'migrator');
   if (caller === 'runtime') {
     const { rows: [access] } = await client.query(`
       SELECT count(*)=2 AND bool_and(has_table_privilege(c.oid,'SELECT')
@@ -167,6 +171,31 @@ async function checkProfile(client: pg.PoolClient, caller: Caller) {
         AND c.relname IN ('schema_migrations','dreamsso_role_profile') AND c.relkind='r'`);
     requireDb(access?.ok, 'database_runtime_permissions');
   }
+}
+
+// A migration never receives a KEK. Compare the two files against the
+// DBA-owned ledger before assuming the schema owner. The runtime also
+// authenticates the ticket with its selected key in guardKekStartup.
+async function checkKekAdmission(client:pg.PoolClient, enrolled:boolean, migrating:boolean) {
+  const control=process.env.DREAMSSO_KEK_CONTROL;
+  requireDb(enrolled === (control!==undefined), 'kek_admission_required');
+  if (!enrolled) return;
+  try {
+    const {rows:[access]}=await client.query(`
+      SELECT has_table_privilege('public.sso_kek_epochs','SELECT')
+        AND NOT has_table_privilege('public.sso_kek_epochs','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES,MAINTAIN')
+        AND NOT has_any_column_privilege('public.sso_kek_epochs','INSERT,UPDATE,REFERENCES') AS ok`);
+    const record=await currentGeneration(client);
+    requireDb(access?.ok && record?.released && control && path.isAbsolute(control) && fs.realpathSync(control)===control);
+    const check=() => requireDb(!present(path.join(control,'intent.json')) && (!migrating || !present(path.join(control,'drain'))));
+    check();
+    const {ticket,releaseTag}=record;
+    requireDb(canonicalJson(stored(path.join(control,'active.json')))===canonicalJson(ticket));
+    requireDb(canonicalJson(stored(path.join(control,'released.json')))===canonicalJson({
+      epoch:ticket.epoch,operation:ticket.operation,tag:releaseTag,
+    }));
+    check();
+  } catch { throw Error('kek_admission_required'); }
 }
 
 function manifest(split: boolean) {
@@ -220,14 +249,22 @@ export async function migrateSplit(pool: pg.Pool, job: Job): Promise<MigrationRe
   const files = manifest(true), grants=fs.readFileSync(path.resolve('db/ops/runtime-grants.sql'),'utf8');
   const result: MigrationResult = {applied:[],baselined:[]};
   const client = await pool.connect();
+  let lease:number|undefined;
   try {
+    if (process.env.DREAMSSO_KEK_CONTROL!==undefined) {
+      try { lease=controlLease(process.env.DREAMSSO_KEK_CONTROL,true); }
+      catch { throw Error('kek_admission_required'); }
+    }
     await client.query('BEGIN');
     await client.query("SET LOCAL lock_timeout='5s'");
     await client.query("SET LOCAL statement_timeout='90s'");
     await client.query("SET LOCAL search_path=public");
     await client.query('SET LOCAL synchronous_commit=on');
-    await client.query('SELECT pg_advisory_xact_lock_shared(491702326::bigint)');
+    // Ordinary migrations serialize with each other. A maintenance window
+    // or concurrent drain must instead stop the job without queuing it.
+    requireDb((await client.query('SELECT pg_try_advisory_xact_lock_shared($1::bigint) AS ok',[KEK_LOCK])).rows[0].ok,'kek_admission_required');
     await client.query('SELECT pg_advisory_xact_lock($1::bigint)',[LOCK_KEY]);
+    requireDb((await client.query('SELECT pg_try_advisory_xact_lock($1::bigint) AS ok',[KEK_DRAIN_LOCK])).rows[0].ok,'kek_admission_required');
     await checkProfile(client,'migrator');
     await client.query('SET LOCAL ROLE dreamsso_owner');
     const {rows:[state]} = await client.query(`
@@ -269,5 +306,8 @@ export async function migrateSplit(pool: pg.Pool, job: Job): Promise<MigrationRe
   } catch (error) {
     await client.query('ROLLBACK').catch(()=>{});
     throw error;
-  } finally { client.release(true); }
+  } finally {
+    client.release(true);
+    if (lease!==undefined) fs.closeSync(lease);
+  }
 }

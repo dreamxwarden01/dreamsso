@@ -37,6 +37,16 @@ jobs:
       - run: npm run test:database-roles
         env:
           DREAMSSO_TEST_DOCKER_CONTEXT: default
+      - run: npm run test:kek
+      - name: Rehearse isolated recovery and migration exclusion
+        env:
+          DREAMSSO_TEST_DOCKER_CONTEXT: default
+        run: |
+          docker pull node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f
+          docker pull postgres@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+          docker pull redis@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
+          npm run test:kek:restore
+          npm run test:kek:rotate
       - run: npm run test:events
       - run: npm run test:invitations
       - run: npm run test:auth-security

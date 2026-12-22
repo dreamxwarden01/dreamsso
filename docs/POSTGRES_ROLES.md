@@ -17,9 +17,10 @@ from a separate session before changing any application wiring.
 | `dreamsso_migrator` | Non-inheriting login. Uses `SET LOCAL ROLE dreamsso_owner` only in the dedicated deployment transaction. |
 | `dreamsso_runtime` | Non-inheriting login with [explicit business grants](../db/ops/runtime-grants.sql), sequence usage and read-only deployment metadata. |
 
-The role profile is independent of signing and encryption keys. This release
-refuses a database already enrolled in the separate KEK-generation protocol.
-Keep the existing key, policy and trust data unchanged.
+The role profile is independent of signing and encryption keys. The separate
+[KEK enrollment and maintenance procedure](KEK_MAINTENANCE.md) is an explicit
+DBA operation. Installing the compatible application does not enroll a
+database. A normal deployment must never execute bootstrap-kek.sql.
 
 ## Provision or adopt
 
@@ -71,6 +72,10 @@ Keep the existing key, policy and trust data unchanged.
 CI tests both upgrade and fresh provisioning in isolated clusters before
 publishing the application image. A deployment host serializes updates and
 validates the candidate digest and `org.dreamsso.database=split-v1` label.
+Require the candidate label `org.dreamsso.kek-guard=1`. An enrolled
+installation needs a matching read-only `DREAMSSO_KEK_CONTROL` mount for
+both the runtime and the job, never a KEK or signing store in the job.
+Hold the host's shared deployment lock through the final health check.
 While the previous service is healthy, run the isolated candidate's
 `node dist/scripts/migrate.js --auto`. Wait for a successful exit and a
 ready report, revalidate the image and deployment model, then replace the
