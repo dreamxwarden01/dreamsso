@@ -94,7 +94,8 @@ export async function drainAll(): Promise<void> {
           const response = await s2sFetch(uri, {
             method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
             body: new URLSearchParams({ event_token: token }), signal: AbortSignal.timeout(5000),
-            ...(protocol===2?{redirect:'manual' as const}:{}),
+            // Only the registered endpoint may receive or acknowledge this batch.
+            redirect: 'manual',
           });
           if(protocol===2){
             const receipt=await receiptTokenFromResponse(response);

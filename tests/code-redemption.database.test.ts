@@ -92,6 +92,19 @@ test('Redis GETDEL and PostgreSQL row locks serialize code redemption with revoc
         assert.ok(remaining > 0 && remaining < 86400, 'exercise the Account TTL branch capped by SSO expiry');
       }
     });
+    await t.test('disable waits for an in-flight participant before deletion can inspect the recipient list', async () => {
+      await reset();
+      let enter!: () => void, release!: () => void;
+      const entered = new Promise<void>(resolve => { enter = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+      pauseSigning = async () => { enter(); await gate; };
+      const redemption = redeemAuthorizationCode(await input(), deps);
+      await Promise.race([entered, redemption]);
+      const disable = other.query("UPDATE oauth_clients SET disabled_at=now() WHERE client_id='fixture-rp'");
+      try { await waitForLock(schema + '_revoke'); }
+      finally { release(); await Promise.all([redemption, disable]); }
+      assert.deepEqual((await other.query('SELECT clients FROM sessions WHERE sid=$1', [sid])).rows[0].clients, ['fixture-rp']);
+      await other.query("UPDATE oauth_clients SET disabled_at=NULL WHERE client_id='fixture-rp'");
+    });
     await t.test('redemption owns session lock until both signatures and commit; logout waits', async () => {
       await reset();let enter!: () => void, release!: () => void;
       const entered = new Promise<void>(resolve => { enter = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });

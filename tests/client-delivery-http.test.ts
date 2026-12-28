@@ -85,6 +85,7 @@ async function fixture() {
       assert.equal(sub, actor);assert.equal(mode, 'strong-mandatory');calls.factors++;return { accepted: ['passkey'] };
     }, stepupSatisfies: (accepted: string[], method: string, fresh: boolean) => fresh && accepted.includes(method) },
     '../oidc/transactions.js': { createTxn: unused },
+    '../oidc/sessionRevocation.js': { forgetLogoutRecipient: unused },
     '../rbac/index.js': { hasPerm: async (sub: string, permission: string) => { assert.equal(sub, actor);assert.equal(permission, 'org.siteSettings.sso');return state.permitted; } },
     '../mfa.js': { countAuthenticators: unused }, '../webauthn.js': { countPasskeys: unused },
     '../keys.js': { getJwks: unused, rotateSigningKey: unused, getSigningKey: unused, getSigningKeyStatus: unused },

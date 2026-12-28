@@ -82,6 +82,9 @@ export async function applyUserAccess(db: pg.PoolClient, actorSub: string, targe
     if (key !== MFA_DISABLE && !actor.granted.has(key)) return fail(403, 'permission_denied', { permission: key, item: { type: 'permission', key } });
   }
   const clients = (await db.query<{ client_id: string }>('SELECT client_id FROM app_role_catalogs ORDER BY client_id')).rows.map(row => row.client_id);
+  // A missing delivery snapshot is common after an allowed-only registration.
+  // Scope a normal edit by its effective before/after roles, not by missing rows.
+  const affected = new Set<string>();
   const before = new Map<string, number | null>();
   for (const client of clients) before.set(client, (await effectiveAppRole(targetSub, client, db)).role_id);
   for (const [client, value] of appEntries) {
@@ -92,6 +95,7 @@ export async function applyUserAccess(db: pg.PoolClient, actorSub: string, targe
     const actorLevel = await appRoleLevel(client, (await effectiveAppRole(actorSub, client, db)).role_id, db);
     if (await appRoleLevel(client, before.get(client)!, db) < actorLevel) return fail(403, 'app_role_above_level', { item });
     const resulting = value === 'inherit' ? await orgDefault(db, newSlug, client) : value;
+    if (resulting !== before.get(client)) affected.add(client);
     if (await appRoleLevel(client, resulting, db) < actorLevel) return fail(403, 'app_role_above_level', { item });
   }
   if (orgRole !== undefined) {
@@ -99,6 +103,7 @@ export async function applyUserAccess(db: pg.PoolClient, actorSub: string, targe
       if (Object.hasOwn(appRoles, client) || (await db.query('SELECT 1 FROM user_app_role_overrides WHERE user_sub=$1 AND client_id=$2', [targetSub, client])).rowCount) continue;
       const resulting = await orgDefault(db, newSlug, client);
       if (resulting === before.get(client)) continue;
+      affected.add(client);
       const actorLevel = await appRoleLevel(client, (await effectiveAppRole(actorSub, client, db)).role_id, db);
       if (await appRoleLevel(client, resulting, db) < actorLevel) return fail(403, 'app_role_above_level', { item: { type: 'app_role', client } });
     }
@@ -115,7 +120,7 @@ export async function applyUserAccess(db: pg.PoolClient, actorSub: string, targe
     else await db.query(`INSERT INTO user_app_role_overrides(user_sub,client_id,app_role_id) VALUES($1,$2,$3)
       ON CONFLICT(user_sub,client_id) DO UPDATE SET app_role_id=excluded.app_role_id,updated_at=now()`, [targetSub, client, value]);
   }
-  if (orgRole !== undefined || appEntries.length) await publishRoleChanges(db, orgRole !== undefined ? clients : appEntries.map(([client]) => client), [targetSub]);
+  if (affected.size) await publishRoleChanges(db, [...affected], [targetSub], { previousRoles: before });
   await writeAudit(db, actor, action, { ...(orgRole !== undefined ? { org_role: { from: target.org_role_slug, to: newSlug } } : {}),
     ...(permissionEntries.length ? { permissions } : {}), ...(appEntries.length ? { app_roles: appRoles } : {}) },
     { sub: targetSub, label: target.display_name || target.username || targetSub });
@@ -137,6 +142,7 @@ export async function applyRoleAccess(db: pg.PoolClient, actorSub: string, slug:
     if (!PERM_KEYS.has(key) || !['grant', 'deny'].includes(String(effect))) return fail(400, 'invalid_request', { item: { type: 'permission', key } });
     if (key !== MFA_DISABLE && !actor.granted.has(key)) return fail(403, 'permission_denied', { permission: key, item: { type: 'permission', key } });
   }
+  const changedDefaults = new Map<string, number | null>();
   for (const [client, value] of defaultEntries) {
     const item = { type: 'app_default', client };
     const { rows: [catalog] } = await db.query('SELECT default_role_id FROM app_role_catalogs WHERE client_id=$1', [client]);
@@ -144,8 +150,10 @@ export async function applyRoleAccess(db: pg.PoolClient, actorSub: string, slug:
     if (!validValue(value)) return fail(400, 'invalid_request', { item });
     if (typeof value === 'number' && !(await db.query('SELECT 1 FROM app_roles WHERE client_id=$1 AND role_id=$2', [client, value])).rowCount) return fail(400, 'unknown_app_role', { item });
     const actorLevel = await appRoleLevel(client, (await effectiveAppRole(actorSub, client, db)).role_id, db);
-    if (await appRoleLevel(client, await orgDefault(db, slug, client), db) < actorLevel) return fail(403, 'app_role_above_level', { item });
+    const before = await orgDefault(db, slug, client);
+    if (await appRoleLevel(client, before, db) < actorLevel) return fail(403, 'app_role_above_level', { item });
     const resulting = value === 'inherit' ? catalog.default_role_id : value;
+    if (before !== resulting) changedDefaults.set(client, before);
     if (await appRoleLevel(client, resulting, db) <= actorLevel) return fail(403, 'app_role_above_level', { item });
   }
   for (const [key, effect] of permissionEntries) await db.query(`INSERT INTO role_permissions(role_slug,perm_key,effect) VALUES($1,$2,$3)
@@ -155,7 +163,8 @@ export async function applyRoleAccess(db: pg.PoolClient, actorSub: string, slug:
     else await db.query(`INSERT INTO org_role_app_defaults(role_slug,client_id,app_role_id) VALUES($1,$2,$3)
       ON CONFLICT(role_slug,client_id) DO UPDATE SET app_role_id=excluded.app_role_id,updated_at=now()`, [slug, client, value]);
   }
-  if (defaultEntries.length) await publishRoleChanges(db, defaultEntries.map(([client]) => client));
+  if (changedDefaults.size) await publishRoleChanges(db, [...changedDefaults.keys()], null,
+    { inheritedFrom: slug, previousRoles: changedDefaults });
   await writeAudit(db, actor, action, { slug, ...(permissionEntries.length ? { permissions } : {}), ...(defaultEntries.length ? { app_defaults: defaults } : {}) });
 }
 

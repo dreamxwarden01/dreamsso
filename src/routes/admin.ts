@@ -1,3 +1,4 @@
+import type pg from 'pg';
 import { applicationTrust } from '../applicationTrust.js';
 import { signSelected } from '../signaturePolicy.js';
 import crypto from 'node:crypto';
@@ -11,6 +12,7 @@ import { config } from '../config.js';
 import { loadSession, isStepupFresh, type ActiveSession } from '../oidc/sessions.js';
 import { acceptedStepupMethods, stepupSatisfies } from '../oidc/stepupPolicy.js';
 import { createTxn } from '../oidc/transactions.js';
+import { forgetLogoutRecipient } from '../oidc/sessionRevocation.js';
 import { hasPerm } from '../rbac/index.js';
 import { countAuthenticators } from '../mfa.js';
 import { countPasskeys } from '../webauthn.js';
@@ -566,8 +568,8 @@ adminRouter.post('/admin/api/clients/:id/directory/refresh',requireCsrf,director
   }catch(error){directoryError(res,error);}
 });
 
-function insertClient(id:string,value:ClientInput,db:Pick<typeof pool,'query'>=pool) {
-  return db.query<ClientRow>(
+async function insertClient(id:string,value:ClientInput,db:pg.PoolClient) {
+  const saved=await db.query<ClientRow>(
     `INSERT INTO oauth_clients
        (client_id, name, is_first_party, entry_policy, redirect_uris,
         events_uri, jwks_uri, jwks, allowed_scopes, launch_uri, description, app_icon_url)
@@ -577,6 +579,11 @@ function insertClient(id:string,value:ClientInput,db:Pick<typeof pool,'query'>=p
      value.redirect_paths.map(p=>composeUrl(value.hostname,p)),
      value.events_path?composeUrl(value.hostname,value.events_path):null,
      value.jwks_uri,value.jwks,value.allowed_scopes,value.launch_uri,value.description,value.app_icon_url]);
+  // A pre-upgrade removal can have left this ID in sessions.clients.
+  // Only a successful, still-uncommitted INSERT owns the new registration.
+  // Conflict retries must never detach an existing client's participants.
+  await forgetLogoutRecipient(db,id);
+  return saved;
 }
 
 // All managed client creations and removals use the same role-write lock.
@@ -686,7 +693,7 @@ adminRouter.post('/admin/api/clients', requireCsrf,directoryWrite,async (req: Ad
       if(fetched.error)return res.status(422).json({errors:{jwks_uri:fetched.error}});
       value.jwks=fetched.jwks!;
     }
-    const {rows:[client]}=await insertClient(slug.value,value);
+    const {rows:[client]}=await withRoleTransaction(db=>insertClient(slug.value,value,db),pool,true);
     res.status(201).json({client:decomposeRow(client)});
   }catch(error){directoryError(res,error);}
 });
@@ -918,7 +925,9 @@ adminRouter.delete('/admin/api/clients/:id', requireCsrf, directoryWrite, async 
       Object.keys(req.body).some(k=>k!=='pending')||(Object.hasOwn(req.body,'pending')&&!pending)))
       throw enrollment.changedClient();
     await withRoleTransaction(async db=>{
-      const {rows:[client]}=await db.query('SELECT disabled_at,is_system FROM oauth_clients WHERE client_id=$1 FOR UPDATE',[id]);
+      // Logout locks sessions before taking KEY SHARE on clients. Allow
+      // that to finish before DELETE needs the exclusive client row lock.
+      const {rows:[client]}=await db.query('SELECT disabled_at,is_system FROM oauth_clients WHERE client_id=$1 FOR NO KEY UPDATE',[id]);
       const managed=runtime?.isManagedPeer(id)&&!(await runtime.peerStatus(id)).staticPin;
       if(pending&&(client||!managed))throw enrollment.changedClient();
       if(!pending&&!client)throw new ClientDeliveryError(404,'not_found');
@@ -933,6 +942,7 @@ adminRouter.delete('/admin/api/clients/:id', requireCsrf, directoryWrite, async 
         }
       }
       if(!pending){
+        await forgetLogoutRecipient(db,id);
         const deleted=await db.query('DELETE FROM oauth_clients WHERE client_id=$1 AND disabled_at IS NOT NULL AND NOT is_system',[id]);
         if(!deleted.rowCount)throw enrollment.changedClient();
       }

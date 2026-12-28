@@ -76,7 +76,9 @@ interface EffectiveRow extends ProvisioningIdentity {
 
 /** The state mutation, authority revision, ledger and delivery intent share one transaction. */
 export async function publishRoleChanges(db: pg.PoolClient, clientIds: string[], subjects?: readonly string[] | null,
-  options: { force?: boolean; forceSubjects?: readonly string[]; allowedOnly?: boolean } = {}): Promise<number> {
+  options: { force?: boolean; forceSubjects?: readonly string[]; allowedOnly?: boolean; inheritedFrom?: string;
+    /** Only ordinary edits supply the raw role at the affected layer before the edit. */
+    previousRoles?: ReadonlyMap<string, number | null> } = {}): Promise<number> {
   let count = 0;
   const forcedSubjects = new Set(options.forceSubjects ?? []);
   for (const clientId of [...new Set(clientIds)].sort()) {
@@ -84,6 +86,10 @@ export async function publishRoleChanges(db: pg.PoolClient, clientIds: string[],
     const { rows: [client] } = await db.query<{ allowed_scopes: string[] }>(
       'SELECT allowed_scopes FROM oauth_clients WHERE client_id=$1', [clientId]);
     if (!client) throw new Error('Role authority client is unavailable.');
+    // A vanished role and an explicit denial both mean no access. Do not
+    // announce a first denial between them. Preserve any outstanding grant
+    // in the ledger and genuine revocations even without a prior snapshot.
+    const previousRole = options.previousRoles?.get(clientId);
     const { rows } = await db.query<EffectiveRow>(`WITH effective AS(
       SELECT i.sub AS user_sub,i.username::text,i.display_name,i.avatar,i.email::text,i.email_verified,
         CASE WHEN ov.user_sub IS NOT NULL THEN ov.app_role_id
@@ -95,6 +101,7 @@ export async function publishRoleChanges(db: pg.PoolClient, clientIds: string[],
       LEFT JOIN user_org_roles ur ON ur.user_sub=i.sub
       LEFT JOIN org_role_app_defaults od ON od.role_slug=ur.org_role_slug AND od.client_id=$1
       WHERE ($2::uuid[] IS NULL OR i.sub=ANY($2::uuid[]))
+        AND ($3::text IS NULL OR (ur.org_role_slug=$3 AND ov.user_sub IS NULL))
         AND (i.deleted_at IS NULL OR $2::uuid[] IS NOT NULL OR EXISTS(
           SELECT 1 FROM app_role_effective prior WHERE prior.client_id=$1 AND prior.user_sub=i.sub)))
       SELECT e.user_sub,e.username,e.display_name,e.avatar,e.email,e.email_verified,
@@ -102,7 +109,10 @@ export async function publishRoleChanges(db: pg.PoolClient, clientIds: string[],
         p.role_id AS previous_role,p.managed AS previous_managed,p.account_status AS previous_account_status
       FROM effective e LEFT JOIN app_roles r ON r.client_id=$1 AND r.role_id=e.raw_role
       LEFT JOIN app_role_effective p ON p.client_id=$1 AND p.user_sub=e.user_sub
-      ORDER BY e.user_sub`, [clientId, subjects ? [...new Set(subjects)] : null]);
+      WHERE $4::boolean OR r.role_id IS NOT NULL OR p.role_id IS NOT NULL
+        OR EXISTS (SELECT 1 FROM app_roles old_role WHERE old_role.client_id=$1 AND old_role.role_id=$5)
+      ORDER BY e.user_sub`, [clientId, subjects ? [...new Set(subjects)] : null, options.inheritedFrom ?? null,
+      previousRole === undefined, previousRole ?? null]);
     // Explicit operator reconciliation can seed existing eligible users without
     // changing unrelated denied-user snapshots or resetting any queued work.
     const changed = rows.filter(row => (!options.allowedOnly || row.account_status === 'active' && row.role_id !== null)

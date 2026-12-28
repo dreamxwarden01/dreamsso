@@ -3,7 +3,7 @@ import test from 'node:test';
 import { randomUUID, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg from 'pg';
-import { revokeSessions, withRevocationTransaction } from '../src/oidc/sessionRevocation.js';
+import { forgetLogoutRecipient, revokeSessions, withRevocationTransaction } from '../src/oidc/sessionRevocation.js';
 import { changeAccountStatus } from '../src/rbac/accountStatus.js';
 import { withRoleTransaction } from '../src/rbac/roleChanges.js';
 
@@ -79,6 +79,51 @@ test('session deletion and logout intents commit or roll back together', { skip:
       assert.equal(await revoke({ subject: sub, sid }), 1);
       assert.deepEqual((await database.query('SELECT target_client_id FROM event_outbox')).rows, [{ target_client_id:'disabled' }]);
       assert.equal(await count('sessions'), 0);
+    });
+    await t.test('permanent registration removal forgets only its old recipients, including after rollback and ID reuse', async () => {
+      await reset();
+      const original = ['a', 'temporary', 'b', 'temporary'];
+      const sid = await seed(sub, original), single = await seed(foreign, ['temporary']), unrelated = await seed(foreign, ['b']);
+      const clients = async (key: string) => (await database.query('SELECT clients FROM sessions WHERE sid=$1', [key])).rows[0].clients;
+      await database.query("INSERT INTO oauth_clients(client_id,name,redirect_uris,disabled_at) VALUES('temporary','Old','{}',now())");
+      const remove = (rollback: boolean) => withRoleTransaction(async db => {
+        await db.query("SELECT client_id FROM oauth_clients WHERE client_id='temporary' FOR NO KEY UPDATE");
+        await forgetLogoutRecipient(db, 'temporary');
+        assert.equal((await db.query("DELETE FROM oauth_clients WHERE client_id='temporary' AND disabled_at IS NOT NULL")).rowCount, 1);
+        if (rollback) throw Error('rollback deletion');
+      }, database);
+      await assert.rejects(remove(true), /rollback deletion/);
+      assert.deepEqual(await clients(sid), original);
+      await remove(false);
+      assert.deepEqual(await clients(sid), ['a','b']);
+      assert.deepEqual(await clients(single), []);
+      assert.deepEqual(await clients(unrelated), ['b']);
+      assert.equal(await count('event_outbox'), 0);
+      await database.query("INSERT INTO oauth_clients(client_id,name,redirect_uris) VALUES('temporary','New','{}')");
+      const fresh = await seed(sub, ['temporary']);
+      assert.equal(await revoke({ subject: sub, sid }), 1);
+      assert.equal(await revoke({ subject: sub, sid: fresh }), 1);
+      const events = (await database.query("SELECT target_client_id, payload->>'sid' AS sid FROM event_outbox ORDER BY target_client_id")).rows;
+      assert.deepEqual(events.map(row => [row.target_client_id, row.sid]), [['a',sid], ['b',sid], ['temporary',fresh]]);
+    });
+    await t.test('a new registration never inherits pre-upgrade participants, even after a failed retry', async () => {
+      await reset();
+      const sid = await seed(sub,['a','historic','b','historic']);
+      const register = (rollback:boolean) => withRoleTransaction(async db => {
+        await db.query("INSERT INTO oauth_clients(client_id,name,redirect_uris) VALUES('historic','Restored ID','{}')");
+        await forgetLogoutRecipient(db,'historic');
+        if(rollback)throw Error('rollback registration');
+      },database);
+      await assert.rejects(register(true), /rollback registration/);
+      assert.deepEqual((await database.query('SELECT clients FROM sessions WHERE sid=$1',[sid])).rows[0].clients,
+        ['a','historic','b','historic']);
+      await register(false);
+      const fresh=await seed(foreign,['historic']);
+      await assert.rejects(register(false),{code:'23505'});
+      assert.equal(await revoke({subject:sub,sid}),1);
+      assert.equal(await revoke({subject:foreign,sid:fresh}),1);
+      const events=await database.query("SELECT target_client_id, payload->>'sid' AS sid FROM event_outbox ORDER BY target_client_id");
+      assert.deepEqual(events.rows.map(r=>[r.target_client_id,r.sid]),[['a',sid],['b',sid],['historic',fresh]]);
     });
     await t.test('expiry cleanup retains exact subject and SID payload and leaves active sessions', async () => {
       await reset();const expired = await seed(), active = await seed();

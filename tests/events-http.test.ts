@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import express from 'express';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import type { AddressInfo } from 'node:net';
+import ts from 'typescript';
 import { generateKeyPair, exportJWK, createLocalJWKSet, SignJWT } from 'jose';
 import { createEventReceiver } from '../src/backchannel/eventReceiver.js';
 import { EVENT_PATH, MAX_EVENT_FORM_BYTES, MAX_EVENT_TOKEN_BYTES, eventForm } from '../src/backchannel/eventForm.js';
 import { EventError } from '../src/backchannel/rolesSync.js';
+import { receiptTokenFromResponse } from '../src/backchannel/protocolV2.js';
+import { deliverDestination, type DeliveryDependencies, type Settlement } from '../src/events/outboxStore.js';
 
 const ISSUER = 'https://issuer.example.invalid', CLIENT = 'synthetic-rp';
 const keys = await generateKeyPair('EdDSA'), jwk = await exportJWK(keys.publicKey);jwk.kid = 'test';
@@ -18,6 +23,68 @@ async function token(events: unknown, options: { typ?: string; iat?: number; exp
     .setJti(randomUUID()).sign(keys.privateKey);
 }
 const roles = () => [{ id: randomUUID(), type: 'roles.sync', payload: { default_role: null, roles: [{ role_id: 0, name: 'Owner', level: 0 }] } }];
+
+// Capture the production sender without initializing PostgreSQL, Redis or mTLS.
+async function pumpSender() {
+  let send: DeliveryDependencies['send'] | undefined;
+  let ready = true;
+  const dependencies: Record<string, unknown> = {
+    'node:crypto': {}, jose: {}, './lifecycle.js': { ActiveTasks: class {} },
+    './db.js': {}, './redis.js': {}, './config.js': {}, './applicationTrust.js': {},
+    './signaturePolicy.js': {}, './clientKeys.js': {}, './s2sFetch.js': { s2sFetch: fetch },
+    './backchannel/protocolPolicy.js': {}, './backchannel/protocolV2.js': { receiptTokenFromResponse },
+    './events/outboxStore.js': {
+      createLegacyImporter: () => async () => {},
+      PostgresOutboxStore: class { async destinations() { return ready ? [CLIENT] : []; } },
+      async drainDestination(deps: DeliveryDependencies) { ready = false; send = deps.send; },
+    },
+  };
+  const source = readFileSync(new URL('../src/events.ts', import.meta.url), 'utf8');
+  const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
+  const pump: Record<string, () => Promise<void>> = {};
+  runInNewContext(code.outputText, { exports: pump, AbortSignal, URLSearchParams,
+    require(name: string) { assert.ok(Object.hasOwn(dependencies, name), name); return dependencies[name]; } });
+  await pump.drainAll();
+  assert.ok(send);
+  return send;
+}
+
+test('event delivery stays at the registered endpoint and retries redirects in both protocols', async () => {
+  const send = await pumpSender();
+  const requested: string[] = [];
+  let status = 204;
+  const app = express();
+  app.post('/registered', (req, res) => {
+    requested.push(req.method + ' ' + req.path);
+    if (status !== 204) res.location('/other');
+    res.status(status).end();
+  });
+  app.all('/other', (req, res) => { requested.push(req.method + ' ' + req.path); res.status(204).end(); });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  try {
+    const uri = `http://127.0.0.1:${(server.address() as AddressInfo).port}/registered`;
+    const event = { id: randomUUID(), type: 'roles.sync_request', payload: {}, attempts: 0, due: true };
+    for (const protocol of [1, 2] as const) for (const code of [307, 308, 301, 302, 303, 204]) {
+      status = code;
+      const outcomes: Settlement[] = [];
+      const delivered = await deliverDestination({
+        protocol: () => protocol, send, sign: async () => 'synthetic', random: () => 0,
+        store: {
+          destinations: async () => [CLIENT], renew: async () => true,
+          claim: async clientId => ({ clientId, uri, failures: 0, token: randomUUID(), disabled: false, events: [event] }),
+          settle: async (_claim, _ids, outcome) => { outcomes.push(outcome); return true; },
+        },
+      }, CLIENT);
+      assert.deepEqual(requested.splice(0), ['POST /registered'], `protocol ${protocol}, status ${status}`);
+      const accepted = protocol === 1 && status === 204;
+      assert.equal(delivered, accepted);
+      assert.deepEqual(outcomes, [accepted ? { kind: 'delivered' } : {
+        kind: 'retry', code: protocol === 1 ? 'http_rejected' : 'delivery_failed', delayMs: 60_000,
+      }]);
+    }
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
 
 test('actual signed event route uses its bounded form parser before the global parser', async () => {
   let calls = 0, clientLoads = 0, blocked = false, failure: Error | null = null;

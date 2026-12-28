@@ -14,6 +14,7 @@ import {bootstrapFingerprint} from '../../src/pqc/bootstrap.js';
 import {operationId} from '../../src/pqc/preparedRotation.js';
 import {signTransition} from '../../src/pqc/rootTransition.js';
 import * as replacement from '../../src/rootReplacement.js';
+import {forgetLogoutRecipient} from '../../src/oidc/sessionRevocation.js';
 
 const file=new URL('../../src/routes/admin.ts',import.meta.url);
 const source=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{
@@ -29,7 +30,7 @@ const replacePreview=detail+'/directory/review', replacePath=detail+'/directory/
 const keysPath='/admin/api/keys', rotatePath=keysPath+'/rotate', revokePath=keysPath+'/revoke';
 type HttpReply={status:number;body:any};
 
-async function fixture(){
+async function fixture(legacy=false){
   const original=await material(), key=original.directoryPublic;
   const oldPin={issuer:id,origin,anchor:{issuer:id,epoch:'1',publicKey:key}};
   const keyId=original.operationalPublic.kid;
@@ -39,7 +40,7 @@ async function fixture(){
     keys:[{kid:keyId,alg:'ML-DSA-65',status:'active'}]};
   const input={...draft,directory:{mode:'paste',jwks:key}};
   const state={authorized:true,fresh:true,validSession:true,invalidateAfterProof:false,ready:false,reads:0,
-    confirmed:0,removals:0,holds:0,suspensions:0,resumed:0,duringProof:()=>{},
+    confirmed:0,registrationCleanups:0,removals:0,holds:0,suspensions:0,resumed:0,duringProof:()=>{},
     fetched:{keys:[key]} as unknown,pin:oldPin,replacements:0,rotations:0,
     records:[] as string[],audit:[] as Array<{target:string,action:string,detail:any}>,
     beforeSwitch:()=>{},beforeRotation:()=>{},beforePrepare:()=>{},legacyBusy:false,rotationError:null as string|null,failStatus:false,sessionIds:['synthetic-1','synthetic-2'],
@@ -160,6 +161,17 @@ async function fixture(){
       const payload=JSON.parse(String(args[3]));assert.equal(payload.sub,actor);
       state.records.push('logout-'+payload.sid);return {rows:[{id:args[0]}]};
     }
+    if(sql.startsWith('WITH participants AS MATERIALIZED')){
+      assert.ok(state.locked);assert.deepEqual(args,[id]);assert.ok(state.client);
+      assert.match(sql,/ORDER BY sid FOR UPDATE/);
+      if(!state.client.disabled_at){
+        state.registrationCleanups++;
+        return {rowCount:0,rows:[]};
+      }
+      assert.equal(state.peer.state,'removed');
+      state.records.push('forget-recipient');
+      return {rowCount:state.sessionIds.length,rows:[]};
+    }
     if(sql.startsWith('UPDATE sessions SET clients=array_remove')){
       assert.ok(state.locked);assert.deepEqual(args,[id]);state.records.push('detach-client');
       return {rowCount:state.sessionIds.length,rows:[]};
@@ -179,12 +191,14 @@ async function fixture(){
     '../oidc/stepupPolicy.js':{acceptedStepupMethods:async()=>({accepted:['passkey']}),
       stepupSatisfies:(_methods:any,_method:any,fresh:boolean)=>fresh},
     '../rbac/index.js':{hasPerm:async()=>state.authorized},'../settings.js':{getSetting:async()=> 'false'},
-    '../pqcBootstrap.js':{currentPqRuntime:()=>runtime,schedulePeerActivation:(key:string)=>{
+    '../clientKeys.js':{publicKeySet:()=>({})},
+    '../pqcBootstrap.js':{currentPqRuntime:()=>legacy?null:runtime,schedulePeerActivation:(key:string)=>{
       assert.equal(state.locked,false);
       assert.equal(state.client?.client_id,key);
       assert.ok(!state.client.disabled_at);
       state.scheduled.push(key);
     }},
+    '../oidc/sessionRevocation.js':{forgetLogoutRecipient},
     '../rootReplacement.js':replacement,'../pqc/preparedRotation.js':{operationId},
     '../directoryEnrollment.js':{...enrollment,async resolvePin(parsed:any){
       state.reads++;if(state.invalidateAfterProof)state.authorized=false;
@@ -253,6 +267,14 @@ test('directory verification always requires a live admin, CSRF and recent stron
  assert.equal(state.confirmed,0);
 });
 
+test('legacy registration clears stale recipients before committing',async()=>{
+ const {state,request}=await fixture(true);
+ const result=await request('POST',clients,{...draft,jwks:{keys:[{kid:'fixture'}]}});
+ assert.equal(result.status,201);
+ assert.equal(state.registrationCleanups,1);
+ assert.equal(state.locked,false);
+});
+
 test('URL preview only needs the identity and does not re-fetch or challenge the RP at save',async()=>{
  const f=await fixture(),{state,request}=f;
  const command={...await f.reviewed(),name:'Changed after preview'};
@@ -264,6 +286,7 @@ test('URL preview only needs the identity and does not re-fetch or challenge the
  assert.equal(done.body.client.jwks_uri,null);assert.equal(done.body.client.jwks,null);
  assert.equal((await request('POST',clients,command)).status,201);
  assert.equal(state.confirmed,1);assert.equal(state.reads,1);
+ assert.equal(state.registrationCleanups,1);
  assert.equal((await request('POST',reviewPath,f.preview)).status,409);
  state.ready=true;
  assert.equal((await request('POST',detail+'/directory/refresh')).body.peer.ready,true);
@@ -293,17 +316,20 @@ test('dynamic retirement requires explicit pending intent or a disabled client a
  assert.equal((await request('POST',detail+'/directory/refresh')).status,409);
  assert.equal((await request('DELETE',detail,{pending:true})).status,409);
  assert.equal(state.removals,0);
+ assert.ok(!state.records.includes('forget-recipient'));
  assert.equal((await request('POST',detail+'/enable')).status,204);
  assert.equal(state.client.disabled_at,null);assert.equal(state.resumed,1);assert.equal(state.peer.state,'active');
  assert.deepEqual(state.scheduled,[id,id]);
  await request('POST',detail+'/disable');
  assert.equal((await request('DELETE',detail)).status,204);
  assert.equal(state.removals,1);assert.equal(state.client,null);
+ assert.equal(state.records.filter(r=>r==='forget-recipient').length,1);
  assert.equal((await request('POST',clients,command)).status,409);
  const g=await fixture();g.state.failInsert=true;
  await g.request('POST',clients,await g.reviewed());
  assert.equal((await g.request('DELETE',detail,{pending:true})).status,204);
  assert.equal(g.state.removals,1);
+ assert.ok(!g.state.records.includes('forget-recipient'));
 });
 
 test('loss of current authorization or review during proof denies persistence',async()=>{
@@ -328,6 +354,7 @@ test('failed OAuth registration holds issuance on the pinned pending record, but
  const command=await f.reviewed();
  assert.ok((await request('POST',clients,command)).status>=400);
  assert.equal(state.holds,1);assert.equal(state.peer.ready,false);assert.equal(state.client,null);
+ assert.equal(state.registrationCleanups,0);
  assert.deepEqual(state.scheduled,[]);
  state.failInsert=false;state.loseReply=true;
  assert.ok((await request('POST',clients,draft)).status>=400);

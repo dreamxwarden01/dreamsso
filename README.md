@@ -186,6 +186,25 @@ Version 1 requires `204 No Content` for processed or duplicate batches.
 Version 2 requires a signed completion receipt. A signed rejection of a batch
 triggers individual retries to isolate the event that failed.
 
+During account creation only applications with an active grant receive a
+role event. An individual edit notifies only the applications whose
+effective role changes. Editing a role default affects only members
+who inherit it from that role. Any personal override, even an explicit
+denial, takes precedence. A missing previous notification for an unrelated
+application does not trigger an initial event during these edits.
+A role missing from the application catalog and an explicit denial both
+mean no access. Applications still receive revocations of prior grants.
+Initial catalog adoption, explicit reconciliation and account lifecycle
+events retain their own recipient rules. A denial can include a subject ID and authority version
+without a profile. Both event protocols send only to the registered URL.
+A redirect does not acknowledge delivery or change the recipient.
+
+Deleting a disabled application registration removes that application
+from the logout recipients of existing sessions. New registrations also
+discard stale references to their ID left by older removals. This does
+not end the sessions or affect other recipients. Re-enabling an existing
+registration is separate from creating a new one.
+
 Disabling a client or removing its events endpoint pauses delivery without
 consuming retry attempts. Re-enabling a configured client or changing the
 endpoint of an enabled client queues eligible sign-outs and current access

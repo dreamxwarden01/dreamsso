@@ -6,6 +6,17 @@ export type SessionSelection =
   | { expired: { idleBefore: Date; persistentBefore: Date; transientBefore: Date } };
 export interface RevokedSession { user_sub: string; sid: string; clients: string[] | null }
 
+/** A registration's foreign keys cascade, but its logout recipients are stored
+ * in an array. Forget just that client before its ID can be registered again.
+ * The caller owns a disabled row being deleted or a new, uncommitted row
+ * in the role-write transaction. Never detach on an ordinary update. */
+export async function forgetLogoutRecipient(db: pg.PoolClient, clientId: string): Promise<void> {
+  await db.query(`WITH participants AS MATERIALIZED (
+      SELECT sid FROM sessions WHERE $1=ANY(clients) ORDER BY sid FOR UPDATE)
+    UPDATE sessions s SET clients=array_remove(s.clients,$1)
+    FROM participants p WHERE s.sid=p.sid`, [clientId]);
+}
+
 /** Delete sessions and retain their exact logout recipients in the same transaction. */
 export async function revokeSessions(db: pg.PoolClient, selection: SessionSelection): Promise<number> {
   let where: string, values: unknown[];

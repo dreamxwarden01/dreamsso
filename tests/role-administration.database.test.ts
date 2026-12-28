@@ -124,6 +124,51 @@ test('role administration preserves authority ceilings and atomic delivery in is
       assert.equal((await database.query("SELECT app_role_id FROM user_app_role_overrides WHERE user_sub=$1 AND client_id='a'", [ids.personalNull])).rows[0].app_role_id, null);
     });
 
+    await t.test('unrelated applications get no first denial when only another application changes', async () => {
+      await reset();
+      // As with allowed-only registration, this user has never had a grant or snapshot at A.
+      await database.query("DELETE FROM app_role_effective WHERE client_id='a' AND user_sub=$1",[ids.personalNull]);
+      await user(ids.personalNull, { org_role: 'candidate' });
+      assert.deepEqual((await events()).rows.map(r=>[r.target_client_id,r.payload.role_id]),[['b',4]]);
+      await user(ids.personalNull, { app_roles:{a:null}, org_role:'candidate' });
+      assert.equal((await events()).rows.length,1);
+      assert.equal((await database.query("SELECT 1 FROM app_role_effective WHERE client_id='a' AND user_sub=$1",[ids.personalNull])).rowCount,0);
+      await user(ids.personalNull,{app_roles:{a:3}});
+      await user(ids.personalNull,{app_roles:{a:null}});
+      assert.deepEqual((await events()).rows.filter(r=>r.target_client_id==='a').map(r=>r.payload.role_id),[3,null]);
+    });
+
+    await t.test('a default edit only notifies inheritors, even with missing ledger rows',async()=>{
+      await reset();
+      await database.query("DELETE FROM app_role_effective WHERE client_id='a' AND user_sub=ANY($1::uuid[])",
+        [[ids.personalNull,ids.personalFixed,ids.outsider,ids.noOrg,ids.second]]);
+      await role('member',{app_defaults:{a:3}});
+      assert.equal((await events()).rows.length,0);
+      await role('member',{app_defaults:{a:null}});
+      const out=(await events()).rows;
+      assert.deepEqual(out.map(r=>r.payload.sub).sort(),[ids.target,ids.second].sort());
+      assert.ok(out.every(r=>r.target_client_id==='a'&&r.payload.role_id===null&&r.payload.profile===undefined));
+      assert.equal((await database.query("SELECT 1 FROM app_role_effective WHERE client_id='a' AND user_sub=ANY($1::uuid[])",
+        [[ids.personalNull,ids.personalFixed,ids.outsider,ids.noOrg]])).rowCount,0);
+    });
+
+    await t.test('dangling roles do not cause an initial denial, but an outstanding grant still gets revoked', async () => {
+      await reset();
+      await database.query("DELETE FROM app_role_effective WHERE client_id='a' AND user_sub=ANY($1::uuid[])",
+        [[ids.personalNull,ids.target]]);
+      await database.query("UPDATE user_app_role_overrides SET app_role_id=999 WHERE client_id='a' AND user_sub=$1", [ids.personalNull]);
+      await user(ids.personalNull,{app_roles:{a:null}});
+      assert.equal((await events()).rows.length,0);
+      // The old role is no longer in the catalog. Only the second member has
+      // a previously published grant; the target has never been provisioned.
+      await database.query("UPDATE org_role_app_defaults SET app_role_id=999 WHERE client_id='a' AND role_slug='member'");
+      await role('member',{app_defaults:{a:null}});
+      assert.deepEqual((await events()).rows.map(r=>[r.target_client_id,r.payload.sub,r.payload.role_id]),
+        [['a',ids.second,null]]);
+      await user(ids.target,{app_roles:{a:3}});
+      assert.equal((await events()).rows.at(-1)!.payload.role_id,3);
+    });
+
     await t.test('batch user save resolves inheritance against the final org role and emits the effective diff', async () => {
       await reset();
       await user(ids.target, { org_role: 'candidate', app_roles: { a: 3, b: null }, permissions: { 'profile.displayname.change': 'grant' } });
