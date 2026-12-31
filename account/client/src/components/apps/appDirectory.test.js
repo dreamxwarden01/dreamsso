@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
+import { getApps, getMe, getSessions, orgApi } from '../../api.js';
 import { appIconUrl, appLaunchUrl, appInitials, parseAppDirectory, filterApps, createAppDirectoryStore } from './appDirectory.js';
 
 const app = (id, name = id) => ({ client_id: id, name, launch_uri: `https://${id}.example.test/home`, icon_asset: null, description: 'Example purpose' });
@@ -102,3 +104,118 @@ test('disposed identity store ignores late GET/preference replies and aborts rea
   fetch.resolve(payload([app('old-user')])); save.resolve({ welcome_dismissed: true }); await Promise.all([get, put]);
   assert.equal(updates, before); assert.equal(store.getSnapshot().apps.length, 0);
 });
+
+// Exercise the real API wrapper too. A store-only stub misses failures that
+// happen while constructing the fetch options on older WebKit.
+function browser(t, fetch, native = false) {
+  if (!native) {
+    const original = AbortSignal.any;
+    t.after(() => { AbortSignal.any = original; });
+    AbortSignal.any = undefined;
+  }
+  return t.mock.method(globalThis, 'fetch', fetch);
+}
+
+for (const native of [false, true]) {
+  test(`directory loads after a grant, retry and revocation (native any: ${native})`, async t => {
+    let catalog = payload([]);
+    const requests = browser(t, async (url, init) => {
+      assert.equal(init.credentials, 'same-origin');
+      assert.ok(init.signal instanceof AbortSignal);
+      if (url === '/api/me') return Response.json({ profile: { display_name: 'Test' } });
+      assert.equal(url, '/api/apps');
+      return catalog ? Response.json(catalog) : Response.json({}, { status: 502 });
+    }, native);
+    const store = createAppDirectoryStore({ fetchCatalog: getApps });
+    t.after(() => store.stop());
+    assert.equal((await getMe()).profile.display_name, 'Test');
+    await store.refresh();
+    assert.equal(store.getSnapshot().status, 'ready');
+    assert.deepEqual(store.getSnapshot().apps, []);
+    catalog = payload();
+    await store.refresh();
+    assert.equal(store.getSnapshot().apps[0].client_id, 'one');
+    catalog = null;
+    await store.refresh();
+    assert.equal(store.getSnapshot().error, true);
+    catalog = payload([]);
+    await store.refresh();
+    assert.equal(store.getSnapshot().error, false);
+    assert.deepEqual(store.getSnapshot().apps, []);
+    assert.equal(requests.mock.callCount(), 5);
+  });
+}
+
+test('legacy signal composition forwards pre-cancellation and cancels a pending response body', async t => {
+  const body = deferred();
+  let aborted = false;
+  browser(t, async (path, { signal }) => {
+    if (signal.aborted) throw signal.reason;
+    return { status: 200, ok: true, json: () => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => { aborted = true; reject(signal.reason); }, { once: true });
+      body.resolve();
+    }) };
+  });
+  const first = new AbortController();
+  first.abort();
+  await assert.rejects(getSessions({ signal: first.signal }), { name: 'AbortError' });
+  const second = new AbortController();
+  const request = orgApi('GET', '/roles', undefined, { signal: second.signal });
+  await body.promise;
+  second.abort();
+  // Existing JSON reads normalize unreadable bodies to null. Cancellation
+  // must still reach the stream, and superseded loads are ignored by the store.
+  assert.equal(await request, null);
+  assert.equal(aborted, true);
+});
+
+test('legacy composition keeps deadlines and removes both listeners on completion or error', async t => {
+  const parent = new AbortController();
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  let mode = 'success';
+  browser(t, async (url, { signal }) => {
+    if (mode === 'success') return Response.json(payload());
+    if (mode === 'offline') throw new TypeError('network');
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  const options = { signal: parent.signal };
+  const clean = () => {
+    for (const s of [parent.signal, deadline.signal]) assert.equal(getEventListeners(s, 'abort').length, 0);
+  };
+  await getApps(options);
+  clean();
+  mode = 'offline';
+  await assert.rejects(getApps(options), { code: 'network_error' });
+  clean();
+  mode = 'timeout';
+  const request = getApps(options);
+  deadline.abort(new DOMException('Timed out', 'TimeoutError'));
+  await assert.rejects(request, { code: 'request_timeout', uncertain: true });
+  clean();
+});
+
+for (const native of [false, true]) {
+  test(`a 403 still clears a cached directory if its body times out (native any: ${native})`, async t => {
+    const deadline = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+    let denied = false;
+    browser(t, async () => {
+      if (!denied) return Response.json(payload());
+      return { status: 403, ok: false, async json() {
+        deadline.abort();
+        throw deadline.signal.reason;
+      } };
+    }, native);
+    const store = createAppDirectoryStore({ fetchCatalog: getApps });
+    t.after(() => store.stop());
+    await store.refresh();
+    assert.equal(store.getSnapshot().apps.length, 1);
+    denied = true;
+    await store.refresh();
+    assert.equal(store.getSnapshot().status, 'error');
+    assert.deepEqual(store.getSnapshot().apps, []);
+  });
+}

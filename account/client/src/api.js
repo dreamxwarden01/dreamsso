@@ -15,17 +15,39 @@ export function setStepUpRequiredHandler(fn) {
   onStepUpRequired = fn;
 }
 
+// Some WebKit versions provide timeout() but not any(). Only bridge
+// cancellation on those engines, and keep it wired through body consumption.
+async function req(path, opts = {}) {
+  const { timeoutMs = 15000, signal } = opts;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  if (!signal || typeof AbortSignal.any === 'function') {
+    return send(path, opts, deadline);
+  }
+
+  if (signal.aborted) return send(path, opts, deadline, signal);
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal.reason);
+  const expire = () => controller.abort(deadline.reason);
+  signal.addEventListener('abort', cancel, { once: true });
+  deadline.addEventListener('abort', expire, { once: true });
+  try {
+    return await send(path, opts, deadline, controller.signal);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    deadline.removeEventListener('abort', expire);
+  }
+}
+
 // Thin client for the BFF. A 401 means "no server session" -> bounce to the
 // BFF login (which round-trips the SSO and returns here).
-async function req(path, opts = {}) {
-  const {timeoutMs = 15000, signal, ...requestOptions} = opts;
-  const deadline = AbortSignal.timeout(timeoutMs);
+async function send(path, opts, deadline, fallback) {
+  const { timeoutMs, signal, ...requestOptions } = opts;
   let r;
   try { r = await fetch(path, {
     credentials: 'same-origin',
     headers: { accept: 'application/json', ...(opts.body ? { 'content-type': 'application/json' } : {}) },
     ...requestOptions,
-    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    signal: fallback ?? (signal ? AbortSignal.any([signal, deadline]) : deadline),
   }); } catch (cause) {
     if (signal?.aborted) throw cause;
     const code = deadline.aborted || cause?.name === 'TimeoutError' ? 'request_timeout' : 'network_error';
