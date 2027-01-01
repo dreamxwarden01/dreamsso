@@ -168,17 +168,17 @@ or restore old snapshots over new accounts to undo the rollout.
 
 ### Passkey account labels
 
-New passkeys prefer the verified email and use the username for accounts
-without a verified email. The display name is independent. The user handle is
-still the UTF-8 encoding of the subject, and the device label is managed
-separately. Existing rows start as `legacy`. The stored label source records
-the initial naming policy, not the current contents of a password manager.
+Passkey registration and account updates use the verified email when
+available, otherwise the username. If neither is available, registration
+requires a verified email and the browser receives no update. The display
+name is independent. The user handle stays the UTF-8 encoding of the subject.
+Device labels chosen in Account remain unchanged.
 
-On successful interactive sign-in and authenticated Account security reads,
-accounts with a new credential can request a WebAuthn user-details update.
-This can update older passkeys belonging to the same account. No signal is sent
-for legacy-only accounts. Providers and hardware keys can retain old labels.
-Availability of the Signal API is never a condition for login.
+After a successful interactive sign-in or an authenticated Account security
+read, the browser can request a WebAuthn user-details update for any account
+with at least one passkey, including accounts with only older passkeys.
+The signal applies to the account. Providers and hardware keys may retain
+their previous labels. Login does not depend on Signal API support.
 
 ### Invitation lifecycle
 

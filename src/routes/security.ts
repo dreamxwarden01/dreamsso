@@ -111,22 +111,17 @@ export function passwordComplexityOk(pw: string): boolean {
 securityRouter.get('/account/security', scoped, async (req: AuthedRequest, res) => {
   const sub = req.auth!.sub;
   const { rows: [id] } = await pool.query(
-    `SELECT email, email_verified, username, display_name, mfa_enabled, password_hash, password_changed_at,
-       EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_sub=i.sub
-               AND label_source IN ('email','username')) AS has_modern
-       FROM identities i WHERE sub = $1 AND status='active' AND deleted_at IS NULL`,
+    `SELECT email, email_verified, username, display_name, mfa_enabled, password_hash, password_changed_at
+       FROM identities WHERE sub = $1 AND status='active' AND deleted_at IS NULL`,
     [sub],
   );
   if (!id) return res.status(404).json({ error: 'not_found' });
 
   const authenticators = await mfa.listAuthenticators(sub);
-  const { rows: passkeys } = await pool.query(
-    `SELECT id, label, created_at, last_used_at FROM webauthn_credentials WHERE user_sub = $1 ORDER BY created_at`,
-    [sub],
-  );
+  const passkeys = await webauthn.listPasskeys(sub);
 
   res.json({
-    passkey_update: passkeyUpdate(sub, config.webauthnRpId, id),
+    passkey_update: passkeys.length ? passkeyUpdate(sub, config.webauthnRpId, id) : null,
     password: { is_set: !!id.password_hash, changed_at: id.password_changed_at },
     mfa: {
       enabled: id.mfa_enabled, // the account toggle — login challenges only when true

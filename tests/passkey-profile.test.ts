@@ -4,33 +4,31 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { passkeyProfile, passkeyUpdate, registrationRecord, parseRegistrationRecord } from '../src/passkeyProfile.js';
+import { passkeyProfile, passkeyUpdate } from '../src/passkeyProfile.js';
 import { renderKmsiPage } from '../src/views.js';
 
 const sub = randomUUID(), rpId = 'accounts.example.test';
 const identity = { username: 'alias', display_name: 'A. Member', email: 'member@example.test', email_verified: true };
-const details = passkeyUpdate(sub,rpId,{...identity,has_modern:true})!;
+const details = passkeyUpdate(sub,rpId,identity)!;
 
 test('registration prefers verified email, keeps username-only accounts and never labels with an unverified address', () => {
-  assert.deepEqual(passkeyProfile(identity), {source:'email',name:identity.email,displayName:identity.display_name});
+  assert.deepEqual(passkeyProfile(identity), {name:identity.email,displayName:identity.display_name});
   for (const patch of [{email:null},{email_verified:false},{email:'  '}]) {
     assert.equal(passkeyProfile({...identity,...patch})?.name,'alias');
     assert.equal(passkeyProfile({...identity,username:null,...patch}),null);
   }
-  assert.equal(passkeyUpdate(sub,rpId,{...identity,has_modern:false}),null);
   assert.equal(details.userId,Buffer.from(sub,'utf8').toString('base64url'));
   assert.equal(details.name,identity.email);
   assert.equal(details.displayName,identity.display_name);
-  assert.deepEqual(passkeyUpdate(sub,rpId,{...identity,username:'changed',has_modern:true}),details);
+  assert.deepEqual(passkeyUpdate(sub,rpId,{...identity,username:'changed'}),details);
 });
 
-test('source comes from the registration challenge, with a legacy reader for pre-upgrade requests', () => {
-  const challenge='synthetic-challenge_for-tests';
-  assert.deepEqual(parseRegistrationRecord(challenge), { challenge,source:'legacy' });
-  for (const source of ['email','username'] as const)
-    assert.deepEqual(parseRegistrationRecord(registrationRecord(challenge,source)),{challenge,source});
-  for (const bad of [null,'', '{}','{"challenge":"x","source":"unknown"}','{"source":"email"}'])
-    assert.equal(parseRegistrationRecord(bad),null);
+test('account updates use the current verified identifier and keep the same user handle', () => {
+  const fallback = { ...identity, email_verified:false, display_name:'  ' };
+  assert.deepEqual(passkeyUpdate(sub,rpId,fallback),{...details,name:'alias',displayName:'alias'});
+  assert.equal(passkeyUpdate(sub,rpId,{...fallback,username:null}),null);
+  assert.equal(passkeyUpdate(sub,rpId,{...identity,username:null,email:null}),null);
+  assert.deepEqual(passkeyUpdate(sub,rpId,{...identity,username:null}),details);
 });
 
 test('only the fresh signed-in response includes the escaped update and provider failure never blocks it',async()=>{

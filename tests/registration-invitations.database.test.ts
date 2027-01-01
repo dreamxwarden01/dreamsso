@@ -428,17 +428,37 @@ test('invitation mail and account creation share durable single-use state',async
     await db.query('BEGIN');
     await db.query(`DROP TRIGGER trg_identity_username ON identities;
      DROP FUNCTION prevent_username_removal();
-     ALTER TABLE identities DROP CONSTRAINT identities_login_identifier, ALTER COLUMN username SET NOT NULL;
-     ALTER TABLE webauthn_credentials DROP COLUMN label_source`);
-    await db.query('INSERT INTO webauthn_credentials(user_sub,credential_id,public_key) VALUES($1,$2,$3)',
-      [actor,randomBytes(32),randomBytes(32)]);
+     ALTER TABLE identities DROP CONSTRAINT identities_login_identifier, ALTER COLUMN username SET NOT NULL`);
+    const original=await db.query('INSERT INTO webauthn_credentials(user_sub,credential_id,public_key,label) VALUES($1,$2,$3,$4) RETURNING *',
+      [actor,randomBytes(32),randomBytes(32),'Earlier device']);
     await db.query(migration);await db.query(migration);
-    assert.equal((await db.query('SELECT label_source FROM webauthn_credentials WHERE user_sub=$1',[actor])).rows[0].label_source,'legacy');
+    assert.deepEqual((await db.query('SELECT * FROM webauthn_credentials WHERE user_sub=$1',[actor])).rows,original.rows);
     assert.equal((await db.query('SELECT username FROM identities WHERE sub=$1',[actor])).rows[0].username,'creator');
     await db.query('COMMIT');
    }catch(e){await db.query('ROLLBACK');throw e;}finally{db.release();}
-   await assert.rejects(pool.query("UPDATE webauthn_credentials SET label_source='invalid' WHERE user_sub=$1",[actor]),{code:'23514'});
    await assert.rejects(pool.query("INSERT INTO identities(sub,display_name) VALUES($1,'No login')",[randomUUID()]),{code:'23514'});
+  });
+
+  await t.test('the authenticated security summary signals only current account credentials, including pre-upgrade ones',async()=>{
+   const {securityRouter}=await import('../src/routes/security.js');
+   const {currentPasskeyDetails}=await import('../src/webauthn.js');
+   const path='/account/security';
+   const summary=async(headers:Record<string,string>)=>{
+    const result=await route(securityRouter,path,path,{},headers,{},'GET');
+    assert.equal(result.statusCode,200);
+    return result.body;
+   };
+   const existing=await summary(await adminHeaders());
+   assert.deepEqual(existing.passkey_update,await currentPasskeyDetails(actor));
+   assert.equal(existing.passkey_update.name,'creator');
+   assert.equal(existing.mfa.passkeys[0].label,'Earlier device');
+   const noKey=randomUUID();
+   await pool.query("INSERT INTO identities(sub,username,display_name) VALUES($1,'NoCredential','Other')",[noKey]);
+   const other=await memberSession(noKey);
+   const untouched=await summary(other.headers);
+   assert.deepEqual(untouched.mfa.passkeys,[]);
+   assert.equal(untouched.passkey_update,null);
+   assert.equal(await currentPasskeyDetails(noKey),null);
   });
 
   await t.test('verified registration, including retries, permits NULL usernames without inventing an alias',async()=>{

@@ -112,8 +112,7 @@ CREATE TABLE webauthn_credentials (              -- passkeys
     backup_state    boolean,
     label           text,
     created_at      timestamptz NOT NULL DEFAULT now(),
-    last_used_at    timestamptz,
-    label_source    text NOT NULL DEFAULT 'legacy' CHECK (label_source IN ('legacy','email','username'))
+    last_used_at    timestamptz
 );
 CREATE UNIQUE INDEX uq_webauthn_credential_id ON webauthn_credentials (credential_id);
 CREATE INDEX idx_webauthn_user ON webauthn_credentials (user_sub);

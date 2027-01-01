@@ -232,10 +232,9 @@ async function cluster(fresh) {
       await assert.rejects(app.query('UPDATE identities SET email=NULL WHERE sub=$1', [emailOnly]), {code:'23514'});
       await app.query("UPDATE identities SET username='member' WHERE sub=$1 AND username IS NULL", [emailOnly]);
       await assert.rejects(app.query('UPDATE identities SET username=NULL WHERE sub=$1', [emailOnly]), {code:'23514'});
-      const credential=await app.query(`INSERT INTO webauthn_credentials(user_sub,credential_id,public_key)
-        VALUES($1,$2,$3) RETURNING label_source`, [emailOnly,randomBytes(32),randomBytes(32)]);
-      assert.equal(credential.rows[0].label_source,'legacy');
-      await app.query("UPDATE webauthn_credentials SET label_source='email' WHERE user_sub=$1",[emailOnly]);
+      const credential=await app.query(`INSERT INTO webauthn_credentials(user_sub,credential_id,public_key,label)
+        VALUES($1,$2,$3,'Personal device') RETURNING label`, [emailOnly,randomBytes(32),randomBytes(32)]);
+      assert.equal(credential.rows[0].label,'Personal device');
 
       set('profile history and revision under runtime grants');
       assert.equal((await app.query('SELECT profile_revision::text FROM identities WHERE sub=$1',[emailOnly])).rows[0].profile_revision,'1');

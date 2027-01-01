@@ -26,6 +26,3 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER trg_identity_username BEFORE UPDATE OF username ON identities
     FOR EACH ROW EXECUTE FUNCTION prevent_username_removal();
-
-ALTER TABLE webauthn_credentials ADD COLUMN IF NOT EXISTS label_source text NOT NULL DEFAULT 'legacy'
-    CHECK (label_source IN ('legacy','email','username'));
