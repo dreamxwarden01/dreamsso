@@ -15,6 +15,18 @@ import {
 import { pool } from './db.js';
 import { redis } from './redis.js';
 import { config } from './config.js';
+import { parseRegistrationRecord, passkeyUpdate, registrationRecord, type LabelSource } from './passkeyProfile.js';
+
+// Only called for an authenticated account. Do not put this metadata on
+// a pre-authentication challenge, in OIDC claims or in the login transaction.
+export async function currentPasskeyDetails(sub: string) {
+  const { rows: [identity] } = await pool.query(
+    `SELECT username, display_name, email, email_verified,
+       EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_sub=i.sub
+               AND label_source IN ('email','username')) AS has_modern
+       FROM identities i WHERE sub=$1 AND status='active' AND deleted_at IS NULL`, [sub]);
+  return identity ? passkeyUpdate(sub, config.webauthnRpId, identity) : null;
+}
 
 const MAX_PASSKEYS = 10;
 const CHALLENGE_TTL = 300; // 5 min
@@ -38,8 +50,7 @@ export async function listPasskeys(sub: string): Promise<PasskeyRow[]> {
 // Generates creation options + stashes the challenge (keyed by sub) in Redis.
 export async function startRegistration(
   sub: string,
-  username: string,
-  displayName: string,
+  profile: { name: string; displayName: string; source: LabelSource },
 ): Promise<PublicKeyCredentialCreationOptionsJSON | { error: string }> {
   const { rows: [{ count }] } = await pool.query(
     `SELECT COUNT(*)::int AS count FROM webauthn_credentials WHERE user_sub = $1`,
@@ -60,8 +71,8 @@ export async function startRegistration(
     rpName: config.webauthnRpName,
     rpID: config.webauthnRpId,
     userID: new TextEncoder().encode(sub),
-    userName: username,
-    userDisplayName: displayName,
+    userName: profile.name,
+    userDisplayName: profile.displayName,
     attestationType: 'none',
     excludeCredentials,
     // residentKey 'required' → discoverable credential (for usernameless sign-in
@@ -74,7 +85,7 @@ export async function startRegistration(
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
   });
 
-  await redis.set(regKey(sub), options.challenge, 'EX', CHALLENGE_TTL);
+  await redis.set(regKey(sub), registrationRecord(options.challenge, profile.source), 'EX', CHALLENGE_TTL);
   return options;
 }
 
@@ -93,14 +104,15 @@ export async function finishRegistration(
   response: RegistrationResponseJSON,
   label: string | null,
 ): Promise<{ ok: boolean; reason?: string; id?: string; label?: string }> {
-  const expectedChallenge = await redis.get(regKey(sub));
-  if (!expectedChallenge) return { ok: false, reason: 'challenge_expired' };
+  const stored = await redis.get(regKey(sub));
+  const pending = parseRegistrationRecord(stored);
+  if (!pending) return { ok: false, reason: 'challenge_expired' };
 
   let verification;
   try {
     verification = await verifyRegistrationResponse({
       response,
-      expectedChallenge,
+      expectedChallenge: pending.challenge,
       expectedOrigin: config.webauthnOrigins,
       expectedRPID: config.webauthnRpId,
       // Pairs with userVerification:'required' in the options — accept only
@@ -111,7 +123,12 @@ export async function finishRegistration(
     return { ok: false, reason: 'verify_failed' };
   }
   if (!verification.verified || !verification.registrationInfo) return { ok: false, reason: 'not_verified' };
-  await redis.del(regKey(sub));
+  // A parallel registration can supersede this one while we verify.
+  const consumed = await redis.eval(
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+    1, regKey(sub), stored!,
+  );
+  if (consumed !== 1) return { ok: false, reason: 'challenge_expired' };
 
   const info = verification.registrationInfo;
   const cred = info.credential;
@@ -121,8 +138,8 @@ export async function finishRegistration(
   try {
     const { rows: [row] } = await pool.query(
       `INSERT INTO webauthn_credentials
-         (user_sub, credential_id, public_key, sign_count, transports, aaguid, backup_eligible, backup_state, label)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id, label`,
+         (user_sub, credential_id, public_key, sign_count, transports, aaguid, backup_eligible, backup_state, label, label_source)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id, label`,
       [
         sub,
         Buffer.from(cred.id, 'base64url'),
@@ -133,6 +150,7 @@ export async function finishRegistration(
         info.credentialDeviceType === 'multiDevice',
         info.credentialBackedUp,
         finalLabel,
+        pending.source,
       ],
     );
     return { ok: true, id: row.id, label: row.label };

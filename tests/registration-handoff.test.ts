@@ -69,6 +69,7 @@ function routeFixture(options: any = {}) {
   const receipt = options.receipt === undefined ? { sid, sub } : options.receipt;
   const live = options.session === undefined ? { sid, userSub: sub } : options.session;
   load('src/routes/register.ts', {
+    '../rbac/provisioningProfile.js': {},
     express: { Router: () => Object.fromEntries(['get', 'post', 'head'].map(method => [method, (path: string, handler: Function) => routes.set(method + ':' + path, handler)])) },
     'node:crypto': crypto, argon2: {}, uuidv7: {}, '../db.js': { pool: {} },
     '../config.js': { config: { issuer: 'https://sso.example.test', accountPortalUrl: 'https://account.example.test' } },

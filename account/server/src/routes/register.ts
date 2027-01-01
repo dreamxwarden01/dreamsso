@@ -102,7 +102,7 @@ registerRouter.post('/api/register/validate', async (req: Request, res: Response
   }
 });
 
-// POST /api/register/check-username {email, token, username} — on-blur
+// Legacy POST /api/register/check-username {email, token, username} — on-blur
 // availability (token-gated upstream; not a public oracle).
 registerRouter.post('/api/register/check-username', async (req: Request, res: Response) => {
   try {
@@ -118,7 +118,7 @@ registerRouter.post('/api/register/check-username', async (req: Request, res: Re
   }
 });
 
-// POST /api/register/complete {email, token, username, display_name, password,
+// POST /api/register/complete {email, token, username?, display_name, password,
 // confirm_password, turnstile_token?} — fresh Turnstile, then forward; the SSO
 // answers {complete_url} for the /welcome sign-in hop.
 registerRouter.post('/api/register/complete', async (req: Request, res: Response) => {
@@ -136,10 +136,14 @@ registerRouter.post('/api/register/complete', async (req: Request, res: Response
     if (password !== qstr(body.confirm_password)) {
       return res.status(422).json({ errors: { confirm: 'mismatch' } });
     }
+    if (body.username != null && typeof body.username !== 'string') {
+      return res.status(422).json({ errors: { username: 'invalid_username' } });
+    }
     await mirror(res, await s2sPost('/internal/register/complete', {
       email: qstr(body.email).trim(),
       token: qstr(body.token),
-      username: qstr(body.username).trim(),
+      // Only a cached, older registration form supplies a login alias.
+      ...(body.username == null ? {} : { username: qstr(body.username).trim() }),
       display_name: qstr(body.display_name).trim(),
       password,
     }));

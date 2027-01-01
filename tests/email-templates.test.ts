@@ -57,3 +57,19 @@ test('all mail families share mobile-readable inline fallbacks and preserve plai
   const mails=[renderRegistrationEmail({siteName:'Example',link:'https://example.test/register',minutes:30}),renderOtpEmail({siteName:'Example',code:'123456',minutes:5}),renderPasswordResetEmail({siteName:'Example',username:'learner',link:'https://example.test/reset',minutes:10}),renderPasswordChangedEmail({siteName:'Example',username:'learner',portalUrl:'https://example.test'}),renderEmailVerifyEmail({siteName:'Example',link:'https://example.test/verify',minutes:30,kind:'confirm'}),renderEmailChangedEmail({siteName:'Example',username:'learner',newEmailMasked:'p***@example.test',portalUrl:'https://example.test'}),renderTestEmail({siteName:'Example'})];
   for(const m of mails){assert.match(m.html,/max-width:480px/);assert.match(m.html,/font-size:16px/);assert.match(m.html,/role="presentation"/);assert.match(m.html,/prefers-color-scheme:dark/);assert.ok(m.text.startsWith('Example\n'));assert.doesNotMatch(m.text,/<table|<style/);}
 });
+
+test('email-only users receive actionable mail with no invented username', () => {
+  const params = { siteName: 'Example', username: null, portalUrl: 'https://account.example.test' };
+  for (const mail of [
+    renderPasswordChangedEmail(params),
+    renderEmailChangedEmail({ ...params, newEmailMasked: 'm***@example.test' }),
+    renderPasswordResetEmail({ ...params, link: params.portalUrl + '/reset', minutes: 30 }),
+  ]) {
+    for (const part of [mail.html, mail.text]) {
+      assert.doesNotMatch(part, /null|undefined/);
+      assert.match(part, /your account/);
+    }
+  }
+  const signup = renderRegistrationEmail({ siteName: params.siteName, link: params.portalUrl + '/register' });
+  assert.doesNotMatch(signup.html + signup.text, /username/i);
+});

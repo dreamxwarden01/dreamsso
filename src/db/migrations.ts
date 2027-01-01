@@ -201,7 +201,7 @@ async function checkKekAdmission(client:pg.PoolClient, enrolled:boolean, migrati
 function manifest(split: boolean) {
   const dir = split ? path.resolve('db/migrations') : legacyDir;
   const files = fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
-  requireDb([...BASELINE, '011-rp-retired-sessions.sql'].every(name => files.includes(name)), 'migration_manifest_incomplete');
+  requireDb([...BASELINE, '011-rp-retired-sessions.sql', '012-optional-username.sql', '013-profile-changes.sql'].every(name => files.includes(name)), 'migration_manifest_incomplete');
   return files.map(name => {
     const sql = fs.readFileSync(path.join(dir,name),'utf8');
     requireDb(sql.trim(), 'migration_file_empty');

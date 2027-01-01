@@ -44,6 +44,24 @@ test('ordinary RP access token remains valid at userinfo but cannot cross Accoun
   assert.equal(res.statusCode, 200);assert.deepEqual(res.body, { sub, name: 'Fixture', preferred_username: 'fixture', email: 'fixture@example.invalid', email_verified: true });
 });
 
+test('userinfo keeps scoped claims for an account with no login alias', async () => {
+  const picture = sub + '-0123456789abcdef.webp';
+  const profile = createUserinfoHandler({ verifyAccessToken: auth.verifyAccessToken, profile: async () => ({
+    sub, username: null, display_name: 'Fixture', email: 'fixture@example.invalid', email_verified: true, avatar: picture,
+  }) });
+  for (const [scope, expected] of [
+    ['openid profile', { sub, name: 'Fixture', picture }],
+    ['openid email', { sub, email: 'fixture@example.invalid', email_verified: true }],
+    ['openid', { sub }],
+  ] as const) {
+    const token = await sign('ordinary-rp', { scope });
+    const res = response();
+    await profile({ headers: { authorization: 'Bearer ' + token } } as Request, res as unknown as Response);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, expected);
+  }
+});
+
 test('current Account token shape remains compatible; missing grant and scope are authorization denials', async () => {
   const admitted = await account(await sign('account'));assert.equal(admitted.next, true);assert.equal(admitted.req.auth?.clientId, 'account');
   // Current tokens retain the resource client grant and now bind their original SID.

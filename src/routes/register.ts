@@ -21,6 +21,7 @@ import {
   registrationLinkValidityMinutes, CODE_RE,
 } from '../registration.js';
 
+import { validDisplayName, validIdentityEmail } from '../rbac/provisioningProfile.js';
 import { withRoleTransaction } from '../rbac/roleChanges.js';
 import { lockInvitation, validateLockedInvitation, readInvitationPreview, InvitationError } from '../invitations.js';
 import { queueInvitationMail, dispatchInvitationMailJob, trackInvitationMailWork, readInvitationProof, invitationProofHash } from '../invitationMail.js';
@@ -33,7 +34,6 @@ export const registerRouter = Router();
 const siteName = async () => (await getSetting('site_name', 'DreamSSO'))!;
 const portalUrl = async () => (await getSetting('account_portal_url', config.accountPortalUrl))!;
 const qstr = (v: unknown): string => typeof v === 'string' ? v : '';
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const USERNAME_RE = /^[A-Za-z0-9_-]{3,20}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const registrationEnabled = async () => (await getSetting('enable_registration','false')) === 'true';
@@ -92,7 +92,7 @@ registerRouter.post('/internal/register/start',async(req:Request,res:Response)=>
           await db.query("SET LOCAL lock_timeout='3s'");
           const row=await lockInvitation(db,code);if(!row)throw new InvitationError(422,'invalid_invitation');
           await validateLockedInvitation(db,row,email,false);
-          if(!EMAIL_RE.test(email)||email.length>254)throw new InvitationError(422,'invalid_email');
+          if(!validIdentityEmail(email))throw new InvitationError(422,'invalid_email');
           if((await db.query('SELECT 1 FROM identities WHERE email=$1 AND deleted_at IS NULL',[email])).rowCount)
             throw new InvitationError(422,'email_taken');
           await validateLockedInvitation(db,row,email,true);
@@ -121,7 +121,7 @@ registerRouter.post('/internal/register/start',async(req:Request,res:Response)=>
   }
 
   // Open registration retains its short email-verification flow; invitations use the durable queue above.
-  if(!EMAIL_RE.test(email)||email.length>254)return res.status(422).json({errors:{email:'invalid_email'}});
+  if(!validIdentityEmail(email))return res.status(422).json({errors:{email:'invalid_email'}});
   if((await pool.query('SELECT 1 FROM identities WHERE email=$1 AND deleted_at IS NULL',[email])).rowCount)
     return res.status(422).json({errors:{email:'email_taken'}});
   const [from,account,configured]=await Promise.all([getSetting('mail_from'),getSetting('cf_account_id'),hasSetting('cf_api_token')]);
@@ -184,10 +184,16 @@ registerRouter.post('/internal/register/complete',async(req:Request,res:Response
   const body=req.body??{};
   if(!(await isPortalAssertion(body,{method:req.method,path:req.path})))return res.status(401).json({error:'invalid_client'});
   if(!(await registrationEnabled()))return res.status(403).json({error:'registration_closed'});
-  const email=qstr(body.email).trim().toLowerCase(),token=qstr(body.token),username=qstr(body.username).trim(),displayName=qstr(body.display_name).trim(),password=qstr(body.password);
+  const email=qstr(body.email).trim().toLowerCase(),token=qstr(body.token),displayName=qstr(body.display_name).trim(),password=qstr(body.password);
+  // Older forms can still send a chosen name. Preserve their exact receipt
+  // input while all representations of an absent name map to the same NULL.
+  const username=qstr(body.username).trim() || null;
   const errors:Record<string,string>={};
-  if(!USERNAME_RE.test(username))errors.username='invalid_username';
-  if(!displayName||displayName.length>100)errors.display_name='invalid_display_name';
+  if ((body.username != null && typeof body.username !== 'string') || (username !== null && !USERNAME_RE.test(username))) {
+    errors.username='invalid_username';
+  }
+  if(!validDisplayName(displayName))errors.display_name='invalid_display_name';
+  if(!validIdentityEmail(email))errors.email='invalid_email';
   if(/\s/.test(password)||!passwordComplexityOk(password))errors.password='weak_password';
   if(Object.keys(errors).length)return res.status(422).json({errors});
   if(!/^[0-9a-f]{96}$/.test(token))return res.status(422).json({error:'invalid_token'});
@@ -220,9 +226,9 @@ registerRouter.post('/internal/register/complete',async(req:Request,res:Response
   if(result.replayed)return res.json({already_completed:true,complete_url:`${await portalUrl()}/auth/login`});
   // Post-commit Redis/ticket failures must not turn an existing account into an unexplained error.
   await dropPending(email).catch(()=>{});
-  audit({actorSub:sub,actorLabel:`${displayName} (${username})`,action:'user.register',detail:{invite:proof.code??undefined,role:result.role}});
+  audit({actorSub:sub,actorLabel:username ? `${displayName} (${username})` : displayName,action:'user.register',detail:{invite:proof.code??undefined,role:result.role}});
   try{
-    const ticket=await mintLoginTicket({sub,amr:['email'],acr:'urn:dreamsso:1fa',userLabel:displayName||username,loginFlowGeneration:loginFlowGeneration!});
+    const ticket=await mintLoginTicket({sub,amr:['email'],acr:'urn:dreamsso:1fa',userLabel:displayName,loginFlowGeneration:loginFlowGeneration!});
     return res.json({complete_url:`${config.issuer}/welcome?ticket=${ticket}`});
   }catch{return res.json({already_completed:true,complete_url:`${await portalUrl()}/auth/login`});}
 });

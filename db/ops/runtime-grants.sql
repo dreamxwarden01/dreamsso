@@ -9,7 +9,7 @@ DECLARE
     'email_otps','settings','event_outbox','app_roles','processed_events','email_change_operations'
   ];
   upserts constant text[] := ARRAY[
-    'identities','signing_keys','user_org_roles','role_permissions','email_otp_limits',
+    'identities','rp_login_history','signing_keys','user_org_roles','role_permissions','email_otp_limits',
     'event_destinations','app_role_catalogs','app_role_sync_state','app_role_effective',
     'invitation_codes','invitation_mail_jobs','app_icon_operations','app_icon_jobs'
   ];
@@ -70,9 +70,11 @@ BEGIN
     EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM PUBLIC, dreamsso_runtime, dreamsso_migrator', sequence_oid);
   END LOOP;
   REVOKE ALL ON FUNCTION public.set_updated_at(), public.invalidate_login_flows(),
-    public.invalidate_email_change_operation() FROM PUBLIC, dreamsso_runtime, dreamsso_migrator;
+    public.invalidate_email_change_operation(), public.prevent_username_removal(),
+    public.advance_profile_revision() FROM PUBLIC, dreamsso_runtime, dreamsso_migrator;
   GRANT EXECUTE ON FUNCTION public.set_updated_at(), public.invalidate_login_flows(),
-    public.invalidate_email_change_operation() TO dreamsso_runtime;
+    public.invalidate_email_change_operation(), public.prevent_username_removal(),
+    public.advance_profile_revision() TO dreamsso_runtime;
 
   FOREACH metadata IN ARRAY ARRAY['public.schema_migrations','public.dreamsso_role_profile','public.sso_kek_epochs']
   LOOP

@@ -74,7 +74,7 @@ function textMail(site: string, title: string, parts: string[]): string {
 export function renderRegistrationEmail(p: { siteName: string; link: string; minutes?: number; expiresAt?: string; origin?: 'admin' | 'public' }): RenderedEmail {
   const invited = p.origin === 'admin';
   const title = invited ? "You're invited" : 'Create your account';
-  const lead = invited ? `An administrator has invited you to join ${p.siteName}.` : 'Choose a username and password to finish signing up.';
+  const lead = invited ? `An administrator has invited you to join ${p.siteName}.` : 'Choose a display name and password to finish signing up.';
   const action = invited ? 'Accept invitation' : 'Create account';
   const footer = invited ? "If you weren't expecting this invitation, you can ignore this email." : "If you didn't start signing up, you can ignore this email.";
   const expiry = expiryLine(p);
@@ -94,21 +94,23 @@ export function renderOtpEmail(p: { siteName: string; code: string; minutes: num
     text:textMail(p.siteName,title,[lead,p.code,expiry,footer]) };
 }
 
-export function renderPasswordResetEmail(p: { siteName: string; username: string; link: string; minutes: number }): RenderedEmail {
-  const title='Reset your password', lead=`We received a password reset request for ${p.username}.`;
+export function renderPasswordResetEmail(p: { siteName: string; username: string | null; link: string; minutes: number }): RenderedEmail {
+  const account = p.username || 'your account';
+  const title='Reset your password', lead=`We received a password reset request for ${account}.`;
   const expiry=expiryLine(p), footer="If you didn't request this, you can ignore this email. Your password won't change.";
   return {subject:`Reset your ${p.siteName} password`,
-    html:emailShell({siteName:p.siteName,title,preheader:'Choose a new password for your account.',bodyHtml:paragraph(`We received a password reset request for <strong>${esc(p.username)}</strong>.`)+button(p.link,'Choose new password')+quiet(expiry),footerNote:footer}),
+    html:emailShell({siteName:p.siteName,title,preheader:'Choose a new password for your account.',bodyHtml:paragraph(`We received a password reset request for <strong>${esc(account)}</strong>.`)+button(p.link,'Choose new password')+quiet(expiry),footerNote:footer}),
     text:textMail(p.siteName,title,[lead,`Choose new password: ${p.link}`,expiry,footer])};
 }
 
-export function renderPasswordChangedEmail(p: { siteName: string; username: string; portalUrl: string }): RenderedEmail {
-  const title='Your password was changed', lead=`The password for ${p.username} was changed.`;
+export function renderPasswordChangedEmail(p: { siteName: string; username: string | null; portalUrl: string }): RenderedEmail {
+  const account = p.username || 'your account';
+  const title='Your password was changed', lead=`The password for ${account} was changed.`;
   const advice="If this wasn't you, secure your email and review your account.";
   const footer="If you can't sign in, contact your administrator.";
   const link=p.portalUrl+'/security';
   return {subject:`Your ${p.siteName} password was changed`,
-    html:emailShell({siteName:p.siteName,title,preheader:'Review your account if you didn’t make this change.',bodyHtml:paragraph(`The password for <strong>${esc(p.username)}</strong> was changed.`)+paragraph(advice)+button(link,'Review account security'),footerNote:footer}),
+    html:emailShell({siteName:p.siteName,title,preheader:'Review your account if you didn’t make this change.',bodyHtml:paragraph(`The password for <strong>${esc(account)}</strong> was changed.`)+paragraph(advice)+button(link,'Review account security'),footerNote:footer}),
     text:textMail(p.siteName,title,[lead,advice,`Review account security: ${link}`,footer])};
 }
 
@@ -123,13 +125,14 @@ export function renderEmailVerifyEmail(p: { siteName: string; link: string; minu
     text:textMail(p.siteName,title,[lead,`${action}: ${p.link}`,expiry,footer])};
 }
 
-export function renderEmailChangedEmail(p: { siteName: string; username: string; newEmailMasked: string; portalUrl: string }): RenderedEmail {
-  const title='Your email address was changed',lead=`The email for ${p.username} is now ${p.newEmailMasked}.`;
+export function renderEmailChangedEmail(p: { siteName: string; username: string | null; newEmailMasked: string; portalUrl: string }): RenderedEmail {
+  const account = p.username || 'your account';
+  const title='Your email address was changed',lead=`The email for ${account} is now ${p.newEmailMasked}.`;
   const advice="If this wasn't you, review your account security.";
   const footer="If you can't sign in, contact your administrator.";
   const link=p.portalUrl+'/security';
   return {subject:`Your ${p.siteName} email address was changed`,
-    html:emailShell({siteName:p.siteName,title,preheader:'Review your account if you didn’t make this change.',bodyHtml:paragraph(`The email for <strong>${esc(p.username)}</strong> is now <strong>${esc(p.newEmailMasked)}</strong>.`)+paragraph(advice)+button(link,'Review account security'),footerNote:footer}),
+    html:emailShell({siteName:p.siteName,title,preheader:'Review your account if you didn’t make this change.',bodyHtml:paragraph(`The email for <strong>${esc(account)}</strong> is now <strong>${esc(p.newEmailMasked)}</strong>.`)+paragraph(advice)+button(link,'Review account security'),footerNote:footer}),
     text:textMail(p.siteName,title,[lead,advice,`Review account security: ${link}`,footer])};
 }
 

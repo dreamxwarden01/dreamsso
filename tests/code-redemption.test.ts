@@ -10,7 +10,7 @@ const verifier = 'synthetic-pkce-verifier', redirectUri = 'https://rp.example.in
 const payload: AuthCode = { clientId: 'ordinary-rp', redirectUri, userSub: sub, sid,
   codeChallenge: createHash('sha256').update(verifier).digest('base64url'), codeChallengeMethod: 'S256',
   scope: 'openid profile email', amr: ['pwd'], authTime: 1_000_000, nonce: 'synthetic-nonce' };
-interface Options { identityActive?: boolean; session?: 'missing' | 'foreign' | 'idle' | 'absolute' | 'prior_generation';
+interface Options { malformedProfile?: boolean; scope?: string; emailOnly?: boolean; identityActive?: boolean; session?: 'missing' | 'foreign' | 'idle' | 'absolute' | 'prior_generation';
   allowedScopes?: string[]; accessAllowed?: boolean; authority?: boolean; managed?: boolean; signingFails?: boolean; clientEnabled?: boolean; retired?: boolean }
 async function fixture(options: Options = {}) {
   const values = new Map<string, string>();let gets = 0, connects = 0, releases = 0, prepared = false, locked = false;
@@ -19,7 +19,8 @@ async function fixture(options: Options = {}) {
     save: async (key, value, ttl) => { assert.equal(ttl, 60);values.set(key, value); },
     getdel: async key => { gets++;const value = values.get(key) ?? null;values.delete(key);return value; },
   });
-  const code = await store.createCode(payload);
+  const scope = options.scope ?? (options.emailOnly ? 'openid profile' : payload.scope);
+  const code = await store.createCode({ ...payload, scope });
   const db = {
     async query(sql: string, parameters?: unknown[]) {
       order.push(sql);
@@ -42,8 +43,14 @@ async function fixture(options: Options = {}) {
         return { rows: options.clientEnabled === false ? [] :
           [{ allowed_scopes: options.allowedScopes ?? ['openid', 'profile', 'email'], retired: !!options.retired }] };
       }
-      if (sql.startsWith('SELECT username, display_name')) return { rows: [{ username: 'fixture', display_name: 'Fixture', email: 'fixture@example.invalid', email_verified: true, avatar: null }] };
+      if (sql.startsWith('SELECT username, display_name')) return { rows: [{ profile_revision: '9007199254740993', username: options.emailOnly ? null : 'fixture', display_name: options.malformedProfile ? '' : 'Fixture', email: 'fixture@example.invalid', email_verified: true, avatar: options.emailOnly ? sub + '-0123456789abcdef.webp' : null }] };
       if (sql.startsWith('UPDATE sessions SET clients=')) { assert.equal(locked, true);assert.deepEqual(parameters, [sid, 'ordinary-rp']);return { rows: [], rowCount: 1 }; }
+      if (sql.startsWith('INSERT INTO rp_login_history')) {
+        assert.equal(locked, true);
+        assert.equal(minted.length, 2);
+        assert.deepEqual(parameters, [sub, 'ordinary-rp', ['profile','email'].filter(s => scope.split(' ').includes(s))]);
+        return { rows: [], rowCount: 1 };
+      }
       throw Error('Unexpected synthetic SQL');
     },
     release() { releases++; },
@@ -78,11 +85,49 @@ test('ordinary RP login keeps profile, session durability, role-authority and or
   assert.deepEqual(result, { access_token: 'synthetic-access', token_type: 'Bearer', expires_in: 900, id_token: 'synthetic-id', scope: 'openid profile email' });
   const id = f.minted[0] as { sid: string; clientId: string; extra: Record<string, unknown> };
   assert.equal(id.sid, sid);assert.equal(id.clientId, 'ordinary-rp');assert.equal(id.extra.name, 'Fixture');
+  assert.equal(id.extra.profile_revision, '9007199254740993');
+  assert.equal(id.extra.preferred_username, 'fixture');
+  assert.equal(id.extra.picture, null);
   assert.equal(id.extra.sess_persistent, true);assert.equal(id.extra.sess_exp, 1_000_000 + 720 * 3600);
   assert.equal(id.extra.app_role, 7);assert.equal(id.extra.app_role_revision, '42');
   const identityLock = f.order.findIndex(sql => sql.includes('FOR SHARE'));
   const sessionLock = f.order.findIndex(sql => sql.includes('FOR UPDATE'));
   assert.ok(identityLock >= 0 && sessionLock > identityLock);assert.equal(f.order.at(-1), 'COMMIT');
+});
+
+test('profile tokens omit an unassigned username and never substitute an unscoped email', async () => {
+  const f = await fixture({ emailOnly: true });
+  await redeemAuthorizationCode(f.input, f.deps);
+  const { extra } = f.minted[0] as { extra: Record<string, unknown> };
+  assert.equal(extra.name, 'Fixture');
+  assert.equal(extra.picture, sub + '-0123456789abcdef.webp');
+  assert.equal(extra.profile_revision, '9007199254740993');
+  for (const key of ['preferred_username', 'email', 'email_verified']) assert.equal(Object.hasOwn(extra, key), false);
+});
+
+test('an incomplete historical profile cannot break login or turn into a partial name group', async () => {
+  const f = await fixture({ malformedProfile:true, scope:'openid profile email' });
+  await redeemAuthorizationCode(f.input, f.deps);
+  const { extra } = f.minted[0] as { extra: Record<string, unknown> };
+  assert.equal(extra.email,'fixture@example.invalid');
+  assert.equal(extra.profile_revision,'9007199254740993');
+  for (const k of ['preferred_username','name','picture']) assert.equal(Object.hasOwn(extra,k),false);
+});
+
+test('email-only and subject-only logins carry exactly the scoped snapshot', async () => {
+  for (const scope of ['openid email', 'openid']) {
+    const f = await fixture({ scope });
+    await redeemAuthorizationCode(f.input, f.deps);
+    const { extra } = f.minted[0] as { extra: Record<string, unknown> };
+    for (const key of ['name','picture','preferred_username']) assert.equal(Object.hasOwn(extra, key), false);
+    if (scope === 'openid email') {
+      assert.equal(extra.profile_revision, '9007199254740993');
+      assert.equal(extra.email, 'fixture@example.invalid');
+      assert.equal(extra.email_verified, true);
+    } else {
+      for (const key of ['profile_revision','email','email_verified']) assert.equal(Object.hasOwn(extra, key), false);
+    }
+  }
 });
 
 test('deleted/foreign/expired original session cannot issue tokens; active identity is required', async () => {

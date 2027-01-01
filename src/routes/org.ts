@@ -31,8 +31,9 @@ import { identityConflict } from '../identityConflicts.js';
 import { InvitationError, invalidateIneligibleInvitations, createInvitation, requestInvitationResend, revokeInvitation, readInvitation, listInvitations, lockInvitation, serializeInvitation } from '../invitations.js';
 import { queueInvitationMail } from '../invitationMail.js';
 import { passwordComplexityOk } from './security.js';
-import { pushAvatarChange } from './avatar.js';
-import { deleteAvatarFile } from '../avatars.js';
+import { replaceAvatar } from './avatar.js';
+import { validDisplayName, validIdentityEmail } from '../rbac/provisioningProfile.js';
+import { editProfile } from '../profileWrites.js';
 import { config } from '../config.js';
 
 // Organization management resource API (/account/org/*) — access-token
@@ -216,7 +217,7 @@ async function actorCtx(req: AuthedRequest): Promise<ActorCtx> {
 }
 
 interface TargetRow {
-  sub: string; username: string; display_name: string; email: string | null;
+  sub: string; username: string | null; display_name: string; email: string | null;
   status: string; mfa_enabled: boolean; created_at: string;
   password_changed_at: string | null; avatar: string | null;
   role_slug: string | null; role_label: string | null; role_level: number | null;
@@ -235,7 +236,7 @@ async function loadTarget(sub: string): Promise<TargetRow | null> {
   return (t as TargetRow) ?? null;
 }
 const levelOf = (t: TargetRow): number => t.role_level ?? INF_LEVEL;
-const targetLabel = (t: TargetRow): string => t.display_name || t.username;
+const targetLabel = (t: TargetRow): string => t.display_name || t.username || t.sub;
 
 // Detail/edit authority: strictly lower target, never self. 404 hides users
 // the actor may not even know details about.
@@ -271,7 +272,9 @@ orgRouter.get('/account/org/users', scoped, requirePerm('org.users.view'), requi
   const params: unknown[] = [a.level];
   let filter = '';
   if (q) {
-    params.push(`%${q}%`);
+    // PostgreSQL's default LIKE escape is a backslash. Only the two
+    // surrounding wildcards are intentional, even in names like "a_b".
+    params.push(`%${q.replace(/[\\%_]/g, '\\$&')}%`);
     filter = ` AND (i.username ILIKE $2 OR i.display_name ILIKE $2 OR i.email ILIKE $2)`;
   }
   const { rows } = await pool.query(
@@ -312,8 +315,8 @@ orgRouter.post('/account/org/users', scoped, requirePerm('org.users.create'), re
 
     const errors: Record<string, string> = {};
     if (!/^[A-Za-z0-9_-]{3,20}$/.test(username)) errors.username = '3-20 characters: letters, digits, - and _';
-    if (!displayName || displayName.length > 100) errors.display_name = 'Required, max 100 chars';
-    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) errors.email = 'Enter a valid email address';
+    if (!validDisplayName(displayName)) errors.display_name = 'Required, max 100 chars';
+    if (email && !validIdentityEmail(email)) errors.email = 'Enter a valid email address';
     if (/\s/.test(password) || !passwordComplexityOk(password)) {
       errors.password = 'At least 8 characters, no spaces, and 3 of: uppercase, lowercase, digits, special characters';
     }
@@ -425,13 +428,13 @@ orgRouter.patch('/account/org/users/:sub', scoped, requireFreshStepup, async (re
   if (typeof b.display_name === 'string') {
     if (!a.granted.has('org.users.edit.displayname')) return permissionDenied(res, 'org.users.edit.displayname');
     const v = b.display_name.trim();
-    if (!v || v.length > 100) return res.status(422).json({ errors: { display_name: 'Required, max 100 chars' } });
+    if (!validDisplayName(v)) return res.status(422).json({ errors: { display_name: 'Required, max 100 chars' } });
     changes.display_name = v;
   }
   if (typeof b.email === 'string') {
     if (!a.granted.has('org.users.edit.email')) return permissionDenied(res, 'org.users.edit.email');
     const v = b.email.trim();
-    if (v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return res.status(422).json({ errors: { email: 'Enter a valid email address' } });
+    if (v && !validIdentityEmail(v)) return res.status(422).json({ errors: { email: 'Enter a valid email address' } });
     if (v) {
       const { rows } = await pool.query(
         'SELECT 1 FROM identities WHERE email = $1 AND sub <> $2 AND deleted_at IS NULL', [v, t.sub]);
@@ -441,9 +444,9 @@ orgRouter.patch('/account/org/users/:sub', scoped, requireFreshStepup, async (re
     }
     changes.email = v;
   }
-  if (typeof b.username === 'string') {
+  if (b.username !== undefined) {
     if (!a.granted.has('org.users.edit.username')) return permissionDenied(res, 'org.users.edit.username');
-    const v = b.username.trim();
+    const v = qstr(b.username).trim();
     if (!/^[A-Za-z0-9_-]{3,20}$/.test(v)) return res.status(422).json({ errors: { username: '3-20 characters: letters, digits, - and _' } });
     const { rows } = await pool.query(
       'SELECT 1 FROM identities WHERE username = $1 AND sub <> $2 AND deleted_at IS NULL', [v, t.sub]);
@@ -451,6 +454,9 @@ orgRouter.patch('/account/org/users/:sub', scoped, requireFreshStepup, async (re
     changes.username = v;
   }
   if (!Object.keys(changes).length) return res.status(400).json({ error: 'no_fields' });
+  if (changes.email === '' && !changes.username && !t.username) {
+    return res.status(422).json({ errors: { email: 'Set a username before removing the email address.' } });
+  }
 
   // Admin-set email stays verified (the admin is the authority here).
   const sets: string[] = [];
@@ -465,8 +471,8 @@ orgRouter.patch('/account/org/users/:sub', scoped, requireFreshStepup, async (re
     }
   }
   try {
-    const updated=await pool.query(`UPDATE identities SET ${sets.join(', ')} WHERE sub = $1 AND deleted_at IS NULL`, vals);
-    if(!updated.rowCount)return res.status(404).json({error:'not_found'});
+    const updated=await editProfile(t.sub, db => db.query(`UPDATE identities SET ${sets.join(', ')} WHERE sub = $1 AND deleted_at IS NULL`, vals));
+    if(!updated?.rowCount)return res.status(404).json({error:'not_found'});
   } catch (e) {
     // TOCTOU: concurrent duplicate past the SELECT — same 409 shape, not a 500.
     if ((e as { code?: string; constraint?: string }).code === '23505') {
@@ -475,6 +481,7 @@ orgRouter.patch('/account/org/users/:sub', scoped, requireFreshStepup, async (re
     }
     throw e;
   }
+  kickDrain();
   audit({ actorSub: a.sub, actorLabel: a.label, targetSub: t.sub, targetLabel: targetLabel(t),
           action: 'user.profile_edit', detail: { fields: Object.keys(changes) } });
   res.status(204).end();
@@ -489,9 +496,7 @@ orgRouter.delete('/account/org/users/:sub/avatar', scoped, requirePerm('org.user
     if (!ctx) return;
     const { a, t } = ctx;
     if (t.avatar) {
-      await pool.query('UPDATE identities SET avatar = NULL WHERE sub = $1', [t.sub]);
-      await deleteAvatarFile(t.avatar);
-      pushAvatarChange(t.sub, null);
+      if (!await replaceAvatar(t.sub,null)) return res.status(404).json({ error: 'not_found' });
       audit({ actorSub: a.sub, actorLabel: a.label, targetSub: t.sub, targetLabel: targetLabel(t),
               action: 'user.avatar_remove' });
     }

@@ -1,9 +1,9 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import { validIdentityEmail } from './rbac/provisioningProfile.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const CODE = /^[A-Z0-9]{12}$/;
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const INF = 2147483647;
 export class InvitationError extends Error {
   readonly body: Record<string, unknown>;
@@ -43,7 +43,7 @@ export function normalizeInvitationEmail(value: unknown, optional = false): stri
   if ((value === undefined || value === null || value === '') && optional) return null;
   if (typeof value !== 'string') return fail(422, 'invalid_email');
   const email = value.trim().toLowerCase();
-  if (email.length > 254 || !EMAIL.test(email)) return fail(422, 'invalid_email');
+  if (!validIdentityEmail(email)) return fail(422, 'invalid_email');
   return email;
 }
 function createInput(value: unknown): CreateInput {

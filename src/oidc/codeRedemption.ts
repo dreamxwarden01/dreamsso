@@ -4,6 +4,8 @@ import type { AuthCode } from './codeStore.js';
 import type { AccessStateSnapshot } from '../backchannel/accessState.js';
 import type { mintIdToken, mintAccessToken } from './tokens.js';
 import { scopesAllowed } from './scopes.js';
+import { provisioningProfile } from '../rbac/provisioningProfile.js';
+import { recordRpLogin } from '../rbac/profileChanges.js';
 
 type IdClaims = Parameters<typeof mintIdToken>[0];
 type AccessClaims = Parameters<typeof mintAccessToken>[0];
@@ -75,14 +77,13 @@ export async function redeemAuthorizationCode(input: CodeRedemptionInput, deps: 
     const scopes = ac.scope.split(' ');
     if (scopes.includes('profile') || scopes.includes('email')) {
       const { rows: [profile] } = await db.query(
-        'SELECT username, display_name, email, email_verified, avatar FROM identities WHERE sub = $1', [ac.userSub]);
-      if (profile) {
-        if (scopes.includes('profile')) {
-          extra.name = profile.display_name;extra.preferred_username = profile.username;
-          if (profile.avatar) extra.picture = profile.avatar;
-        }
-        if (scopes.includes('email')) { extra.email = profile.email;extra.email_verified = profile.email_verified; }
-      }
+        'SELECT username, display_name, email, email_verified, avatar, profile_revision::text FROM identities WHERE sub = $1', [ac.userSub]);
+      if (!profile) throw new CodeRedemptionError(403, 'access_denied');
+      // Use the same scoped projection as the event channel. Malformed
+      // optional historical metadata cannot block an otherwise valid login.
+      const claims = provisioningProfile({...profile,user_sub:ac.userSub},scopes);
+      Object.assign(extra,claims);
+      if (Object.keys(claims).length) extra.profile_revision = profile.profile_revision;
     }
     const snapshot = await deps.readAccessStateSnapshot(db, input.clientId, [ac.userSub]);
     const state = snapshot.states[0];
@@ -95,6 +96,7 @@ export async function redeemAuthorizationCode(input: CodeRedemptionInput, deps: 
     const id_token = await prepared.mintIdToken({ sub: ac.userSub, clientId: input.clientId, nonce: ac.nonce,
       acr: ac.acr, amr: ac.amr, authTime: ac.authTime, sid: ac.sid, extra });
     const access_token = await prepared.mintAccessToken({ sub: ac.userSub, clientId: input.clientId, scope: ac.scope, sid: ac.sid });
+    await recordRpLogin(db, ac.userSub, input.clientId, scopes);
     await db.query('COMMIT');
     return { access_token, token_type: 'Bearer', expires_in: 900, id_token, scope: ac.scope };
   } catch (error) {

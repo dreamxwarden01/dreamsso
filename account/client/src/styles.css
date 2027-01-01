@@ -226,6 +226,21 @@ img.pmenu-av { object-fit: cover; display: block; }
 .input.bad { border-color: #dc2626; }
 .input.bad:focus { border-color: #dc2626; outline: 2px solid rgba(220,38,38,.12); }
 .form-actions { display: flex; gap: 10px; margin-top: 2px; }
+.username-control { position: relative; min-width: 0; }
+.username-control .input.fit { width: 100%; min-width: 0; padding-inline-end: 34px; }
+.username-status {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.username-indicator {
+  position: absolute; inset-inline-end: 10px; top: 50%; transform: translateY(-50%);
+  width: 16px; height: 16px; display: grid; place-items: center; pointer-events: none;
+}
+.username-indicator .spinner { width: 14px; height: 14px; border-width: 2px; }
+.username-indicator svg { color: #15803d; stroke-width: 3; }
+@media (prefers-reduced-motion: reduce) {
+  .username-indicator .spinner { animation: none; }
+}
+
 .notice-ok { display: flex; align-items: center; gap: 8px; color: var(--ok-tx); background: var(--ok-bg); border-color: #a7f3d0; }
 
 /* authenticator setup */
@@ -454,6 +469,10 @@ img.pmenu-av { object-fit: cover; display: block; }
 .ch-body { animation: ch-pop .16s ease-out; }
 @keyframes ch-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes ch-fade-out { to { opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  .modal-overlay.modal-fade { animation: ch-fade .16s ease-out; }
+  .modal-overlay.modal-fade[inert] { animation: ch-fade-out .15s ease-in forwards; }
+}
 @keyframes ch-pop { from { opacity: 0; transform: scale(.965); } to { opacity: 1; transform: scale(1); } }
 @keyframes ch-pop-out { to { opacity: 0; transform: scale(.97); } }
 @media (prefers-reduced-motion: reduce) {

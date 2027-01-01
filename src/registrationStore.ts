@@ -6,7 +6,7 @@ import { registrationHeld } from './ops/kekAdmission.js';
 export { registrationHeld };
 
 export interface RegistrationCommit {
-  sub: string; username: string; displayName: string; email: string; passwordHash: string;
+  sub: string; username: string | null; displayName: string; email: string; passwordHash: string;
   proofHash: Buffer; requestHash: Buffer; code: string | null; proofExpiresAt: Date;
   /** Modern proofs are checked inside the transaction; legacy pending links have a fixed Redis deadline. */
   modernProof: boolean;

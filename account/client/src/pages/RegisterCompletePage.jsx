@@ -5,15 +5,12 @@ import AuthCard from '../components/AuthCard.jsx';
 import Turnstile from '../components/Turnstile.jsx';
 import Icon from '../components/Icon.jsx';
 import PasswordRules, { passwordValid } from '../components/PasswordRules.jsx';
-import { registerValidate, registerCheckUsername, registerComplete } from '../api.js';
+import { registerValidate, registerComplete } from '../api.js';
 import { invitationStatus, invitationErrorStatus, registrationMessage } from '../components/registration/invitation.js';
 import { InvitationMeta, LockedEmail, RecipientButton, RecipientError, RecipientNotice, useRecipientFeedback } from '../components/registration/RecipientUi.jsx';
 
-// Registration step 2 (from the emailed link): username + display name +
-// password. Same blur-validation contract as /reset, plus an on-blur username
-// AVAILABILITY check (token-gated upstream — not a public oracle). Success
-// navigates through the SSO's /welcome ticket hop: session -> KMSI -> portal.
-const USERNAME_RE = /^[A-Za-z0-9_-]{3,20}$/;
+// The link proves the email address used to sign in. The display name is
+// independent of the optional login alias a member can set later.
 
 export default function RegisterCompletePage() {
   const { turnstileSiteKey, refreshSite } = useSite();
@@ -34,11 +31,9 @@ export default function RegisterCompletePage() {
   proofContextRef.current = proofContext;
 
   const [phase, setPhase] = useState('loading'); // loading | invalid | closed | form | redirect
-  const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [pw, setPw] = useState('');
   const [confirm, setConfirm] = useState('');
-  const [userErr, setUserErr] = useState(null); // string | null
   const [nameErr, setNameErr] = useState(null);
   const [pwBad, setPwBad] = useState(false);
   const [cfErr, setCfErr] = useState(null);
@@ -46,17 +41,15 @@ export default function RegisterCompletePage() {
   const busy = feedback.held;
   const [turnstileToken, setTurnstileToken] = useState(null);
   const resetRef = useRef(null);
-  const checkSeq = useRef(0); // stale availability responses must not land
-
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
   const [validationAttempt, setValidationAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
-    checkSeq.current++; feedback.reset();
+    feedback.reset();
     setPhase('loading'); setNotice(null); setRegistration(null); setAccountCreated(false); setHandoff(null);
-    setUsername(''); setDisplayName(''); setPw(''); setConfirm('');
-    setUserErr(null); setNameErr(null); setPwBad(false); setCfErr(null); setFormErr(null);
+    setDisplayName(''); setPw(''); setConfirm('');
+    setNameErr(null); setPwBad(false); setCfErr(null); setFormErr(null);
     if (!queryEmail || !token) { setNotice('link'); setPhase('invalid'); return undefined; }
     (async () => {
       try {
@@ -74,7 +67,7 @@ export default function RegisterCompletePage() {
         setPhase('invalid');
       }
     })();
-    return () => { alive = false; checkSeq.current++; };
+    return () => { alive = false; };
   }, [queryEmail, token, validationAttempt]);
 
   // Commit the successful screen before navigating. The one-use welcome URL
@@ -88,19 +81,8 @@ export default function RegisterCompletePage() {
   const nameOk = displayName.trim().length > 0 && displayName.trim().length <= 100;
   const pwOk = passwordValid(pw) && !/\s/.test(pw);
   const canSubmit =
-    phase === 'form' && !accountCreated && !busy && USERNAME_RE.test(username) && !userErr && nameOk && pwOk &&
+    phase === 'form' && !accountCreated && !busy && nameOk && pwOk &&
     confirm.length > 0 && confirm === pw && (!turnstileSiteKey || turnstileToken);
-
-  const checkAvailability = async () => {
-    if (!USERNAME_RE.test(username)) return;
-    const seq = ++checkSeq.current;
-    try {
-      const d = await registerCheckUsername(email, token, username);
-      if (seq === checkSeq.current && d && d.available === false) {
-        setUserErr('This username is already taken.');
-      }
-    } catch { /* availability is best-effort — submit re-checks server-side */ }
-  };
 
   const submit = async (e) => {
     e.preventDefault();
@@ -111,7 +93,7 @@ export default function RegisterCompletePage() {
     try {
       const d = await registerComplete({
         email, token,
-        username, display_name: displayName.trim(),
+        display_name: displayName.trim(),
         password: pw, confirm_password: confirm,
         turnstile_token: turnstileToken ?? undefined,
       });
@@ -142,7 +124,6 @@ export default function RegisterCompletePage() {
         setFormErr({ msg: 'Your invitation was withdrawn — contact the person who invited you.', code: err.code });
       } else if (Object.keys(errs).length) {
         setFormErr({ msg: 'Check the highlighted fields and try again.' });
-        if (errs.username) setUserErr(errs.username === 'username_taken' ? 'This username is already taken.' : 'Usernames are 3–20 characters: letters, digits, - and _.');
         if (errs.display_name) setNameErr('Display names are 1–100 characters.');
         if (errs.password) setPwBad(true);
         if (errs.email) setFormErr({ msg: 'This email address is already registered.', code: 'email_taken' });
@@ -182,33 +163,20 @@ export default function RegisterCompletePage() {
     );
   }
 
+  const invitation = registration?.invitation;
+  const intro = invitation ? (invitation.role?.name ? `You are invited as a ${invitation.role.name}. ` : 'You are invited. ') : '';
   return (
     <AuthCard motionKey={notice || phase}
       docTitle="Create account"
       title="Choose your details"
-      sub={registration?.invitation ? `${registration.invitation.role?.name ? `You are invited as a ${registration.invitation.role.name}.` : 'You are invited.'} Choose how you will sign in.` : 'Almost done — choose a username and password'}
+      sub={`${intro}Choose a display name and password. You’ll sign in with your email address.`}
     >
       <form className="recipient-form" onSubmit={submit} noValidate>
         <LockedEmail email={email} hint={registration?.invitation ? 'This invitation is for this address and cannot be changed.' : 'This address was verified by your registration link.'} />
-        <div className={'auth-grp' + (userErr ? ' bad' : '')}>
-          <label htmlFor="reg-username">Username</label>
-          <input
-            id="reg-username" className="auth-input" autoFocus
-            autoCapitalize="none" autoCorrect="off" spellCheck="false" autoComplete="username"
-            value={username} readOnly={busy} maxLength={20}
-            onChange={(e) => { checkSeq.current++; setUsername(e.target.value.replace(/\s/g, '')); setUserErr(null); }}
-            onBlur={() => {
-              if (!username) return;
-              if (!USERNAME_RE.test(username)) setUserErr('Usernames are 3–20 characters: letters, digits, - and _.');
-              else checkAvailability();
-            }}
-          />
-          <span className="auth-ferr">{userErr || 'Usernames are 3–20 characters: letters, digits, - and _.'}</span>
-        </div>
         <div className={'auth-grp' + (nameErr ? ' bad' : '')}>
           <label htmlFor="reg-name">Display Name</label>
           <input
-            id="reg-name" className="auth-input"
+            id="reg-name" className="auth-input" autoFocus
             autoCorrect="off" autoComplete="name" maxLength={100}
             value={displayName} readOnly={busy}
             onChange={(e) => { setDisplayName(e.target.value); setNameErr(null); }}

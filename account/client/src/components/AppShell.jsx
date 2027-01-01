@@ -34,7 +34,7 @@ function ShellContents() {
         <div className="topbar-user">
           <AppsTrigger mobile />
           <ProfileMenu
-            name={p.display_name || p.username}
+            name={p.display_name || p.username || 'Your account'}
             email={p.email}
             picture={p.picture ? avatarUrl(p.picture) : null}
             orgName={siteName || ''}

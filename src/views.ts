@@ -554,6 +554,7 @@ export function chipHtml(userLabel: string, avatar?: string | null): string {
 }
 
 export function renderKmsiPage(opts: {
+  passkeyUpdate?: { rpId: string; userId: string; name: string; displayName: string } | null;
   txn: string;
   csrf: string;
   nonce: string;
@@ -563,10 +564,20 @@ export function renderKmsiPage(opts: {
 }): string {
   const { txn, csrf, nonce, userLabel } = opts;
   const siteName = opts.siteName || 'DreamSSO';
+  // Metadata is a best-effort update. Never await a credential provider on
+  // the login path. Escape as HTML data rather than interpolating script.
+  const update = opts.passkeyUpdate ? `<script nonce="${esc(nonce)}" data-user="${esc(JSON.stringify(opts.passkeyUpdate))}">
+    try {
+      const pk = window.PublicKeyCredential;
+      if (pk && typeof pk.signalCurrentUserDetails === 'function') {
+        void pk.signalCurrentUserDetails(JSON.parse(document.currentScript.dataset.user)).catch(() => {});
+      }
+    } catch {}
+  </script>` : '';
   return `<!DOCTYPE html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stay signed in? · ${esc(siteName)}</title>
-${baseStyle(nonce)}</head>
+${baseStyle(nonce)}${update}</head>
 <body>
 ${AUTH_BACKGROUND}
 <div class="wrap">

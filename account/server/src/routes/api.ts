@@ -179,7 +179,7 @@ apiRouter.get('/api/me', requireSession, async (req: AuthedRequest, res) => {
 
 // PATCH /api/profile — edit identity. The account console is the source of truth
 // for display_name/email; the call is proxied to the SSO resource API with the
-// session's access token. (username is immutable; never forwarded.)
+// session's access token. (Username changes use the dedicated step-up route.)
 apiRouter.patch('/api/profile', requireSession, async (req: AuthedRequest, res) => {
   const s = req.session!;
   if (s.accessExpiresAt <= Math.floor(Date.now() / 1000)) {
@@ -333,13 +333,17 @@ apiRouter.post('/api/email/verify/send', requireSession, (req: AuthedRequest, re
   }),
 );
 apiRouter.post('/api/username-change', requireSession, (req: AuthedRequest, res) =>
-  forwardOrg(req, res, 'POST', '/account/username-change', req.body ?? {}),
+  forwardOrg(req, res, 'POST', '/account/username-change', {
+    new_username: req.body?.new_username, expected_username: req.body?.expected_username,
+  }),
 );
 apiRouter.post('/api/email-change/check', requireSession, (req: AuthedRequest, res) =>
   forwardOrg(req, res, 'POST', '/account/email-change/check', req.body ?? {}),
 );
 apiRouter.post('/api/username-change/check', requireSession, (req: AuthedRequest, res) =>
-  forwardOrg(req, res, 'POST', '/account/username-change/check', req.body ?? {}),
+  forwardOrg(req, res, 'POST', '/account/username-change/check', {
+    new_username: req.body?.new_username, expected_username: req.body?.expected_username,
+  }),
 );
 // Change password rides forwardOrg so the caller's own sid travels along —
 // the SSO keeps THAT session and signs out every other one.

@@ -13,7 +13,7 @@ function deferred() { let resolve!: (value?: any) => void, reject!: (error: any)
 
 // Exercise actual component handlers with synthetic transport and deterministic
 // hook/DOM adapters. Browser modality, layout and animation are checked separately.
-function fixture(component: 'dialog' | 'profile' | 'page' = 'dialog', options: any = {}) {
+function fixture(component: 'dialog' | 'profile' | 'page' | 'users' = 'dialog', options: any = {}) {
   let index = 0, dirty = true, tree: any, sub = A, closed = 0, updates = 0, uncertain = 0, shown = 0, focus: any;
   const slots: any[] = [], effects: Function[] = [], calls: any[] = [], notices: string[] = [], committed: string[] = [], readbacks: any[] = [];
   const timers = new Map<number, Function>(); let timerId = 0;
@@ -36,7 +36,8 @@ function fixture(component: 'dialog' | 'profile' | 'page' = 'dialog', options: a
   const leaf = (name: string) => ({ __esModule: true, default: name });
   const deps: any = { react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
     '../../api.js': api, '../../components/Toast.jsx': { toast: { success: (text: string) => notices.push(text) } }, './UserStatusDialog.css': {},
-    'react-router-dom': { Link: 'link', useParams: () => ({ sub }) },
+    'react-router-dom': { Link: 'link', useParams: () => ({ sub }), useNavigate: () => () => {} },
+    '../../components/Pager.jsx': leaf('pager'),
     '../../context/AuthContext.jsx': { useAuth: () => ({ can: () => true }) },
     '../../components/Icon.jsx': leaf('icon'), '../../components/Modal.jsx': leaf('modal'), '../../components/ActionChallengeModal.jsx': leaf('challenge'),
     '../../components/PasswordRules.jsx': { ...leaf('password-rules'), passwordValid: () => true }, '../../format.js': { fmtLocation: () => 'Somewhere' },
@@ -46,12 +47,13 @@ function fixture(component: 'dialog' | 'profile' | 'page' = 'dialog', options: a
     ? { target: detail().profile, action: 'suspend', onClose: () => { closed++; }, onCommitted: (s: string) => committed.push(s), onReadback: (d: any) => readbacks.push(d), onUncertain: () => { uncertain++; }, returnFocus: { current: opener } }
     : { d: detail(), can: () => true, act: async (fn: Function) => fn(), onStatusCommitted() {}, onStatusReadback() {}, onStatusUncertain() {}, statusCheckRequired: false };
   props = { ...props, ...options.props };
-  const path = 'account/client/src/pages/org/' + (component === 'dialog' ? 'UserStatusDialog.jsx' : 'OrgUserDetailPage.jsx');
+  const path = 'account/client/src/pages/org/' + (component === 'dialog' ? 'UserStatusDialog.jsx' : component === 'users' ? 'OrgUsersPage.jsx' : 'OrgUserDetailPage.jsx');
   const source = readFileSync(new URL(path, root), 'utf8') + (component === 'profile' ? '\nexport { ProfileSection };' : '');
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true } }).outputText;
   const exports: any = {};
   vm.runInNewContext(js, { exports, require: (name: string) => { assert.ok(Object.hasOwn(deps, name), name); return deps[name]; },
     document: { activeElement: opener, body }, matchMedia: () => ({ matches: false }),
+    URLSearchParams, window: Object.assign(new EventTarget(), { innerHeight: 720 }),
     setTimeout: (fn: Function) => { const id = ++timerId; timers.set(id, fn); return id; }, clearTimeout: (id: number) => timers.delete(id), console });
   const Component = component === 'profile' ? exports.ProfileSection : exports.default;
   function walk(n: any, predicate: Function): any[] {
@@ -65,6 +67,9 @@ function fixture(component: 'dialog' | 'profile' | 'page' = 'dialog', options: a
     nodes: (predicate: Function) => walk(tree, predicate), text: () => text(tree),
     button(label: string) { const n = walk(tree, (n: any) => n.type === 'button' && text(n).trim() === label)[0]; assert.ok(n, label); return n; },
     async flush() { for (let i = 0; i < 30; i++) { if (dirty) { dirty = false; index = 0; tree = Component(props);
+      walk(tree, (n: any) => n.props.cardRef).forEach(n => {
+        n.props.cardRef.current = { querySelector: () => null, getBoundingClientRect: () => ({ top: 100 }) };
+      });
       walk(tree, (n: any) => n.props.ref).forEach(n => { n.props.ref.current = node; }); effects.splice(0).forEach(fn => fn()); }
       await new Promise(resolve => setImmediate(resolve)); if (!dirty && !effects.length) return; } throw new Error('render did not settle'); },
     async click(label: string) { await this.button(label).props.onClick(); await this.flush(); },
@@ -227,4 +232,48 @@ test('closing and reopening the profile confirmation carries the parent recovery
   dialog.props.onClose(); await h.flush(); assert.equal(h.nodes((n: any) => n.type === 'status-dialog').length, 0);
   await h.click('Suspend'); dialog = h.nodes((n: any) => n.type === 'status-dialog')[0]; assert.equal(dialog.props.initialCheckRequired, true);
   assert.equal(h.calls.length, 0); h.unmount();
+});
+
+test('a null username does not block unrelated edits or leak into the profile patch', async () => {
+  const d = { profile: { ...detail().profile, username: null } };
+  const h = fixture('profile', { props: { d, can: (key: string) => key !== 'org.users.edit.username' } });
+  await h.flush(); const inputs = h.nodes((n: any) => n.type === 'input');
+  assert.equal(inputs[2].props.value, ''); assert.equal(inputs[2].props.disabled, true);
+  assert.equal(h.button('Save changes').props.disabled, true);
+  inputs[0].props.onChange({ target: { value: 'Updated member' } }); await h.flush();
+  assert.equal(h.button('Save changes').props.disabled, false); await h.click('Save changes');
+  assert.deepEqual(Object.keys(h.calls[0][2]), ['display_name']); h.unmount();
+});
+
+test('profile editing blocks clearing the only address or an assigned name', async () => {
+  const h = fixture('profile', { props: { d: { profile: { ...detail().profile, username: null } } } });
+  const edit = async (n: number, value: string) => {
+    h.nodes((node: any) => node.type === 'input')[n].props.onChange({ target: { value } }); await h.flush();
+  };
+  await h.flush(); await edit(1, ''); assert.match(h.text(), /Set a username/); await h.click('Save changes');
+  assert.equal(h.calls.length, 0); await edit(2, 'new-name'); await h.click('Save changes');
+  assert.deepEqual(JSON.parse(JSON.stringify(h.calls[0][2])), { email: '', username: 'new-name' });
+  await h.render({ d: detail() }); await edit(2, ''); assert.equal(h.button('Save changes').props.disabled, true);
+  assert.match(h.text(), /cannot be removed/); h.unmount();
+});
+
+test('account details and status confirmation omit username punctuation without an alias', async () => {
+  const target = { ...detail().profile, username: null };
+  const page = fixture('page', { api: () => ({ profile: target }) });
+  await page.flush(); assert.match(page.text(), /Sample member/); assert.doesNotMatch(page.text(), /·\s*member@example|@null/); page.unmount();
+  const dialog = fixture('dialog', { props: { target } });
+  await dialog.flush(); assert.match(dialog.text(), /member@example.test/); assert.doesNotMatch(dialog.text(), /@\s|@null/); dialog.unmount();
+});
+
+test('directory omits absent aliases and sends literal search terms, omitting whitespace-only filters', async () => {
+  const user = { ...detail().profile, username: null, role: { label: 'Member' } };
+  const h = fixture('users', { api: async () => ({ users: [user], total: 1 }) });
+  await h.flush(); h.runTimers(); await h.flush();
+  assert.match(h.text(), /Sample member/); assert.doesNotMatch(h.text(), /·\s*Member|@null/);
+  for (const [entered, expected] of [[' a_b ', 'a_b'], ['a%b', 'a%b'], [' \t\u3000', null]]) {
+    h.nodes((n: any) => n.type === 'input')[0].props.onChange({ target: { value: entered } });
+    await h.flush(); h.runTimers(); await h.flush();
+    assert.equal(new URL(h.calls.at(-1)[1], 'https://example.test').searchParams.get('query'), expected);
+  }
+  h.unmount();
 });

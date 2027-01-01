@@ -65,6 +65,7 @@ export async function ensureRoleSyncState(db: pg.PoolClient, clientId: string): 
 }
 
 interface EffectiveRow extends ProvisioningIdentity {
+  profile_revision: string;
   role_id: number | null;
   managed: boolean;
   known: boolean;
@@ -91,7 +92,7 @@ export async function publishRoleChanges(db: pg.PoolClient, clientIds: string[],
     // in the ledger and genuine revocations even without a prior snapshot.
     const previousRole = options.previousRoles?.get(clientId);
     const { rows } = await db.query<EffectiveRow>(`WITH effective AS(
-      SELECT i.sub AS user_sub,i.username::text,i.display_name,i.avatar,i.email::text,i.email_verified,
+      SELECT i.sub AS user_sub,i.username::text,i.display_name,i.avatar,i.email::text,i.email_verified,i.profile_revision::text,
         CASE WHEN ov.user_sub IS NOT NULL THEN ov.app_role_id
         WHEN od.role_slug IS NOT NULL THEN od.app_role_id ELSE cat.default_role_id END AS raw_role,
         cat.client_id IS NOT NULL AS managed,
@@ -104,7 +105,7 @@ export async function publishRoleChanges(db: pg.PoolClient, clientIds: string[],
         AND ($3::text IS NULL OR (ur.org_role_slug=$3 AND ov.user_sub IS NULL))
         AND (i.deleted_at IS NULL OR $2::uuid[] IS NOT NULL OR EXISTS(
           SELECT 1 FROM app_role_effective prior WHERE prior.client_id=$1 AND prior.user_sub=i.sub)))
-      SELECT e.user_sub,e.username,e.display_name,e.avatar,e.email,e.email_verified,
+      SELECT e.user_sub,e.username,e.display_name,e.avatar,e.email,e.email_verified,e.profile_revision,
         r.role_id,e.managed,e.account_status,p.user_sub IS NOT NULL AS known,
         p.role_id AS previous_role,p.managed AS previous_managed,p.account_status AS previous_account_status
       FROM effective e LEFT JOIN app_roles r ON r.client_id=$1 AND r.role_id=e.raw_role
@@ -132,7 +133,8 @@ export async function publishRoleChanges(db: pg.PoolClient, clientIds: string[],
         return { type: 'account.roles_change', version: advanced.revision,
           payload: { sub: row.user_sub, role_id: row.role_id, account_status: row.account_status,
             authority_epoch: state.authority_epoch, authority_revision: advanced.revision,
-            ...(profile ? { profile } : {}) } };
+            ...(profile ? { profile } : {}),
+            ...(profile && Object.keys(profile).length ? { profile_revision: row.profile_revision } : {}) } };
       }));
       await db.query(`INSERT INTO app_role_effective(client_id,user_sub,role_id,managed,account_status,authority_revision)
         SELECT $1,v.user_sub,v.role_id,v.managed,v.account_status,$2::bigint

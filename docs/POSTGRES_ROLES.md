@@ -67,6 +67,14 @@ database. A normal deployment must never execute bootstrap-kek.sql.
    normal updates. The old single-role image may require original connection
    settings during a controlled fallback.
 
+## Profile synchronization
+
+Migration 013 adds a managed profile revision and the per-application login
+history table. It requires an attended migration after upgrading the receiving
+applications. The optional [prior login import](PROFILE_SYNC.md#optional-one-time-import)
+uses the runtime identity in a separate, held maintenance job. Never attach
+its inputs or runtime environment to the schema migration job.
+
 ## Automatic releases
 
 CI tests both upgrade and fresh provisioning in isolated clusters before

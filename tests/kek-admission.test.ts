@@ -272,6 +272,7 @@ test('registration drain responds before proof consumption and expensive passwor
   let complete!: (req: unknown, res: unknown) => Promise<unknown>;
   let checks = 0;
   load('routes/register', {
+    '../rbac/provisioningProfile.js': load('rbac/provisioningProfile', {}),
     express: { Router: () => ({ get() {}, head() {}, post(route: string, handler: typeof complete) {
       if (route === '/internal/register/complete') complete = handler;
     } }) },

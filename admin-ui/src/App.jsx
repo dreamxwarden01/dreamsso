@@ -64,7 +64,7 @@ const NAV = [
 ];
 
 function Shell({ me, siteName, refreshSite }) {
-  const who = me.display_name || me.username;
+  const who = me.display_name || me.username || 'Administrator';
   return (
     <div className="app">
       <header className="topbar">

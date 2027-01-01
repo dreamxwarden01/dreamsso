@@ -20,7 +20,7 @@ DECLARE
   role_names constant text[] := ARRAY['dreamsso_owner','dreamsso_migrator','dreamsso_runtime'];
   application_tables constant text[] := ARRAY[
     'identities','webauthn_credentials','totp_credentials','app_icon_assets','oauth_clients',
-    'signing_keys','devices','sessions','rp_retired_sessions','refresh_tokens','org_roles',
+    'signing_keys','devices','sessions','rp_retired_sessions','rp_login_history','refresh_tokens','org_roles',
     'app_role_catalog','org_role_app_defaults','user_org_roles','user_app_role_overrides',
     'org_audit_log','role_permissions','user_permission_overrides','user_app_roles','user_app_denials',
     'email_otps','email_otp_limits','settings','event_outbox','event_destinations','event_recoveries',
@@ -146,7 +146,7 @@ BEGIN
         CASE WHEN obj.relkind='S' THEN 'SEQUENCE' ELSE 'TABLE' END, obj.relname);
     END IF;
   END LOOP;
-  FOREACH name_in_scope IN ARRAY ARRAY['set_updated_at','invalidate_login_flows','invalidate_email_change_operation']
+  FOREACH name_in_scope IN ARRAY ARRAY['set_updated_at','invalidate_login_flows','invalidate_email_change_operation','prevent_username_removal','advance_profile_revision']
   LOOP
     SELECT p.oid, p.proowner, p.prorettype, p.prosecdef, p.prokind INTO obj
       FROM pg_proc p WHERE p.oid=to_regprocedure(format('public.%I()',name_in_scope));

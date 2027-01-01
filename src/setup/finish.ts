@@ -1,6 +1,7 @@
 import argon2 from 'argon2';
 import { uuidv7 } from 'uuidv7';
 import { pool } from '../db.js';
+import { validDisplayName, validIdentityEmail } from '../rbac/provisioningProfile.js';
 import { SYSTEM_ROLES, PERMISSIONS } from '../rbac/catalog.js';
 import { sealSecret } from '../secretbox.js';
 import { passwordComplexityOk } from '../routes/security.js';
@@ -37,8 +38,8 @@ export function validateFinish(input: FinishInput): Record<string, string> {
   const portal = str(input.accountPortalUrl);
 
   if (!USERNAME_RE.test(username)) e.username = 'Usernames are 3-20 characters: letters, digits, - and _.';
-  if (!displayName || displayName.length > 100) e.displayName = 'Display names are 1-100 characters.';
-  if (!EMAIL_RE.test(email)) e.email = 'Enter a valid email address.';
+  if (!validDisplayName(displayName)) e.displayName = 'Display names are 1-100 characters.';
+  if (!validIdentityEmail(email)) e.email = 'Enter a valid email address.';
   if (/\s/.test(password) || !passwordComplexityOk(password)) {
     e.password = 'Use at least 8 characters with 3 of: uppercase, lowercase, digit, symbol.';
   }

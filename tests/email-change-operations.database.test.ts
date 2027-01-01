@@ -51,6 +51,28 @@ test('SQL email operations fence stale proofs and preserve final identity unique
   await database.query("INSERT INTO org_roles(slug,label,level) VALUES('email-member','Fixture member',100)");
   for(const permission of ['profile.email.add','profile.email.change'])await database.query("INSERT INTO role_permissions(role_slug,perm_key,effect) VALUES('email-member',$1,'grant')",[permission]);
 
+  await t.test('verification commits one email update for a previous email RP, without leaking it to a profile-only RP',async()=>{
+   const member=await user(),address=mailbox();
+   for(const scope of ['profile','email']){
+    const name='history-'+scope;
+    await database.query("INSERT INTO oauth_clients(client_id,name,redirect_uris,events_uri) VALUES($1,$1,'{}','https://rp.example.test/events')",[name]);
+    await database.query("INSERT INTO rp_login_history(user_sub,client_id,granted_scopes) VALUES($1,$2,$3)",[member.sub,name,[scope]]);
+   }
+   const rows=async()=>(await database.query("SELECT target_client_id,payload FROM event_outbox WHERE kind='account.identity_change' AND payload->>'sub'=$1",[member.sub])).rows;
+   const ticket=await issue(member.sub,address);
+   assert.deepEqual(await rows(),[]);
+   assert.equal((await completeEmailChange(ticket.token,database)).replayed,false);
+   assert.equal((await completeEmailChange(ticket.token,database)).replayed,true);
+   assert.deepEqual(await rows(),[{target_client_id:'history-email',payload:{sub:member.sub,profile_revision:'1',profile:{email:address,email_verified:true}}}]);
+  });
+
+  await t.test('a pending change from an older writer cannot commit an unpublishable address',async()=>{
+   const member=await user(),ticket=await issue(member.sub),before=await identity(member.sub);
+   await database.query('UPDATE email_change_operations SET new_email=$2 WHERE user_sub=$1',[member.sub,'a\u007fb@example.invalid']);
+   await assert.rejects(completeEmailChange(ticket.token,database),denied('invalid_email',422));
+   assert.deepEqual(await identity(member.sub),before);
+   assert.equal(await auditCount(member.sub),0);
+  });
   await t.test('real citext uniqueness reports exact email/username index names for case variants',async()=>{
    const original=await user(),username=(await database.query('SELECT username FROM identities WHERE sub=$1',[original.sub])).rows[0].username;
    for(const [field,constraint] of [['email','uq_identities_email'],['username','uq_identities_username']] as const){

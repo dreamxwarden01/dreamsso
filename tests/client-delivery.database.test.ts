@@ -76,7 +76,12 @@ test('delivery pause and reconciliation preserve logout facts without replaying 
       const snapshots=rows.filter(r=>r.kind==='account.roles_change'&&r.status==='pending');assert.equal(snapshots.length,3);assert.ok(snapshots.every(r=>r.payload.role_id===2&&r.payload.account_status==='active'));
       const truth=await readAccessStateSnapshot(db,'managed',[subject]);assert.equal(snapshots.find(r=>r.payload.sub===subject).payload.authority_revision,truth.authority?.revision);
       assert.equal(rows.filter(r=>r.kind==='roles.sync_request'&&r.status==='pending').length,1);
-      const profile=rows.find(r=>r.kind==='account.profile_change'&&r.status==='pending');assert.deepEqual(profile.payload,{sub:subject,avatar:null});
+      // The refreshed grant already carries the new profile, without a duplicate notification.
+      const profile=snapshots.find(r=>r.payload.sub===subject);
+      assert.equal(profile.payload.sub,subject);
+      assert.equal(profile.payload.profile.picture,null);
+      assert.equal(profile.payload.profile.preferred_username,'member');
+      assert.ok(!rows.some(r=>['account.profile_change','account.identity_change'].includes(r.kind)&&r.status==='pending'));
       const summary=await readClientDelivery(db,'managed');assert.equal(summary.counts.dead,1);assert.equal(summary.last_outcome?.code,'recovered');
       await tx(c=>setClientEnabled(c,'managed',true));assert.equal((await db.query("SELECT count(*)::int AS n FROM event_outbox WHERE target_client_id='managed'")).rows[0].n,rows.length);
     });
@@ -201,7 +206,8 @@ test('delivery pause and reconciliation preserve logout facts without replaying 
       const result=await tx(c=>recoverClientDelivery(c,'metadata',actor,randomUUID()));
       assert.equal(result.logout_requeued,0);assert.equal(result.other_retained,1);
       const queued=(await db.query("SELECT kind,payload FROM event_outbox WHERE target_client_id='metadata' AND status='pending' ORDER BY sequence")).rows;
-      assert.deepEqual(queued,[{kind:'account.profile_change',payload:{sub:subject,avatar:'current.webp'}},{kind:'org.settings',payload:{site_name:'Current name'}},{kind:'roles.sync_request',payload:{}}]);
+      // A historical avatar broadcast alone is not evidence of RP access.
+      assert.deepEqual(queued,[{kind:'org.settings',payload:{site_name:'Current name'}},{kind:'roles.sync_request',payload:{}}]);
       assert.equal((await db.query('SELECT status FROM event_outbox WHERE id=$1',[invalid])).rows[0].status,'dead');
       assert.deepEqual((await readClientDelivery(db,'metadata')).logout_failures,{total:1,manual:0,invalid:1});
     });

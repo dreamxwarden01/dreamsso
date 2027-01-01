@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { provisioningProfile, type ProvisioningIdentity } from '../src/rbac/provisioningProfile.js';
+import { provisioningProfile, validDisplayName, validIdentityEmail, type ProvisioningIdentity } from '../src/rbac/provisioningProfile.js';
 
 const sub = '12345678-1234-1234-1234-123456789abc';
 const identity: ProvisioningIdentity = { user_sub: sub, username: 'sample', display_name: 'Sample User',
@@ -21,9 +21,21 @@ test('explicitly absent avatar and email are retained, not invented or omitted',
     { preferred_username: 'sample', name: 'Sample User', picture: null, email: null, email_verified: false });
 });
 
+test('no assigned username keeps the name and avatar seed without exposing an email alias', () => {
+  const account = { ...identity, username: null };
+  for (const avatar of [identity.avatar, null]) {
+    const reports: unknown[] = [];
+    assert.deepEqual(provisioningProfile({ ...account, avatar }, ['profile'], () => reports.push('unexpected')),
+      { name: identity.display_name, picture: avatar });
+    assert.deepEqual(reports, []);
+  }
+  assert.deepEqual(provisioningProfile(account, ['email']), { email: identity.email, email_verified: true });
+  assert.deepEqual(provisioningProfile(account, ['openid']), {});
+});
+
 test('invalid historical metadata drops only its group without leaking values or truncating identifiers', () => {
   const invalid: Partial<ProvisioningIdentity>[] = [
-    { username: '' }, { username: 'x'.repeat(21) }, { username: null }, { username: '   ' },
+    { username: '' }, { username: 'x'.repeat(21) }, { username: '   ' },
     { display_name: '' }, { display_name: 'x'.repeat(101) },
     { display_name: 'name\u0000' }, { display_name: 'name\n' }, { display_name: 'name\u007f' },
     { display_name: 'name\ud800' }, { display_name: 'name\udfff' },
@@ -64,6 +76,21 @@ test('unpermitted claims are not consulted, validated or exposed', () => {
   assert.deepEqual(provisioningProfile({ ...identity, email: 'x'.repeat(255), email_verified: null }, ['profile'], () => { reports++; }),
     { preferred_username: identity.username, name: identity.display_name, picture: identity.avatar });
   assert.equal(reports, 0);
+});
+
+test('new profile fields fit the wire without loosening the existing input limits', () => {
+  const name = '😀'.repeat(50), email = 'a'.repeat(238) + '@example.invalid';
+  assert.equal(email.length, 254);
+  assert.ok(validDisplayName(name) && validIdentityEmail(email));
+  assert.deepEqual(provisioningProfile({ ...identity, display_name: name, email }, ['profile','email']),
+    { preferred_username: identity.username, name, picture: identity.avatar, email, email_verified: true });
+  for (const value of ['', '   ', name + '!', 'x'.repeat(101)]) assert.equal(validDisplayName(value), false);
+  for (const value of ['', 'missing-at', 'a@b', 'a b@example.invalid', 'a' + email]) assert.equal(validIdentityEmail(value), false);
+  for (const code of [...Array.from({ length: 32 }, (_, n) => n), 127, 0xd800, 0xdfff]) {
+    const c = String.fromCharCode(code);
+    assert.equal(validDisplayName('a' + c + 'b'), false);
+    assert.equal(validIdentityEmail('a' + c + 'b@example.invalid'), false);
+  }
 });
 
 test('wire upper bounds are inclusive', () => {

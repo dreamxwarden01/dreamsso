@@ -47,7 +47,7 @@ paths:
     post:
       operationId: ssoInboundEvents
       tags: [events]
-      summary: SSO -> videosite event channel (logout, roles.sync_request, account.roles_change, org.settings, account.profile_change)
+      summary: SSO -> videosite event channel (logout, roles.sync_request, account.roles_change, org.settings, account.profile_change, account.identity_change)
       description: >
         event_token is a JWT signed with the SSO signing key, verified against
         the SSO JWKS (iss=SSO issuer, aud=videosite client_id, maxTokenAge 5m).

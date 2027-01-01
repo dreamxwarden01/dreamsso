@@ -6,6 +6,8 @@ import { requireScope, type AuthedRequest } from '../resourceAuth.js';
 import { requirePerm, hasPerm, permissionDenied } from '../rbac/index.js';
 import * as mfa from '../mfa.js';
 import * as webauthn from '../webauthn.js';
+import { passkeyProfile, passkeyUpdate } from '../passkeyProfile.js';
+import { config } from '../config.js';
 import { revokeSessions, withSessionRevocation } from '../oidc/backchannel.js';
 import { isStepupFresh } from '../oidc/sessions.js';
 import { acceptedStepupMethods, stepupSatisfies } from '../oidc/stepupPolicy.js';
@@ -109,20 +111,22 @@ export function passwordComplexityOk(pw: string): boolean {
 securityRouter.get('/account/security', scoped, async (req: AuthedRequest, res) => {
   const sub = req.auth!.sub;
   const { rows: [id] } = await pool.query(
-    `SELECT email, email_verified, mfa_enabled, password_hash, password_changed_at
-       FROM identities WHERE sub = $1 AND deleted_at IS NULL`,
+    `SELECT email, email_verified, username, display_name, mfa_enabled, password_hash, password_changed_at,
+       EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_sub=i.sub
+               AND label_source IN ('email','username')) AS has_modern
+       FROM identities i WHERE sub = $1 AND status='active' AND deleted_at IS NULL`,
     [sub],
   );
   if (!id) return res.status(404).json({ error: 'not_found' });
 
   const authenticators = await mfa.listAuthenticators(sub);
-  // Passkeys land next turn; return the list so the pane can show a count today.
   const { rows: passkeys } = await pool.query(
     `SELECT id, label, created_at, last_used_at FROM webauthn_credentials WHERE user_sub = $1 ORDER BY created_at`,
     [sub],
   );
 
   res.json({
+    passkey_update: passkeyUpdate(sub, config.webauthnRpId, id),
     password: { is_set: !!id.password_hash, changed_at: id.password_changed_at },
     mfa: {
       enabled: id.mfa_enabled, // the account toggle — login challenges only when true
@@ -187,14 +191,16 @@ securityRouter.post('/account/mfa/disable', scoped, requirePerm('profile.securit
 securityRouter.post('/account/mfa/authenticator/setup', scoped, requirePerm('profile.security.mfa.totp.add'), requireSecurityStepup(FACTOR_STEPUP_MAX_S), async (req: AuthedRequest, res) => {
   const sub = req.auth!.sub;
   const { rows: [id] } = await pool.query(
-    `SELECT username FROM identities WHERE sub = $1 AND deleted_at IS NULL`,
+    `SELECT username, email, email_verified FROM identities WHERE sub = $1 AND status='active' AND deleted_at IS NULL`,
     [sub],
   );
   if (!id) return res.status(404).json({ error: 'not_found' });
   if ((await confirmedTotpCount(sub)) >= MAX_AUTHENTICATORS) {
     return res.status(422).json({ error: 'limit_reached', limit: MAX_AUTHENTICATORS });
   }
-  const r = await mfa.startAuthenticatorSetup(sub, id.username, trimLabel(req.body?.label));
+  const account = id.username || (id.email_verified && id.email);
+  if (!account) return res.status(422).json({ error: 'verified_email_required' });
+  const r = await mfa.startAuthenticatorSetup(sub, account, trimLabel(req.body?.label));
   if ('error' in r) return res.status(422).json(r);
   res.json(r);
 });
@@ -233,14 +239,16 @@ securityRouter.delete('/account/mfa/authenticator/:id', scoped, requirePerm('pro
 securityRouter.post('/account/mfa/passkey/register-options', scoped, requirePerm('profile.security.mfa.passkey.add'), requireSecurityStepup(FACTOR_STEPUP_MAX_S), async (req: AuthedRequest, res) => {
   const sub = req.auth!.sub;
   const { rows: [id] } = await pool.query(
-    `SELECT username, display_name FROM identities WHERE sub = $1 AND deleted_at IS NULL`,
+    `SELECT username, display_name, email, email_verified FROM identities WHERE sub = $1 AND status='active' AND deleted_at IS NULL`,
     [sub],
   );
   if (!id) return res.status(404).json({ error: 'not_found' });
   if ((await passkeyCount(sub)) >= MAX_PASSKEYS) {
     return res.status(422).json({ error: 'limit_reached', limit: MAX_PASSKEYS });
   }
-  const r = await webauthn.startRegistration(sub, id.username, id.display_name || id.username);
+  const profile = passkeyProfile(id);
+  if (!profile) return res.status(422).json({ error: 'verified_email_required' });
+  const r = await webauthn.startRegistration(sub, profile);
   if ('error' in r) return res.status(422).json(r);
   res.json(r);
 });

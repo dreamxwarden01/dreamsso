@@ -79,7 +79,7 @@ function clientFixture(page: 'start' | 'complete' = 'start', options: Record<str
     registerStart: async (_email: string, _code: string, _proof: string, requestId: string) => sendBody(requestId),
     registerValidate: async () => ({ email: 'alex@example.test', bound_email: 'alex@example.test', expires_at: new Date(time + 3600000).toISOString(),
       invitation: invitation({ bound_email: 'alex@example.test' }) }),
-    registerCheckUsername: async () => ({ available: true }), registerComplete: async () => ({ complete_url: '/welcome?ticket=synthetic-ticket' }),
+    registerComplete: async () => ({ complete_url: '/welcome?ticket=synthetic-ticket' }),
   };
   const api = Object.fromEntries(Object.keys(defaults).map(name => [name, async (...args: any[]) => {
     calls.push({ name, args }); return (options.api?.[name] || defaults[name])(...args);
@@ -612,9 +612,10 @@ test('two immediate form submits share the one in-flight operation', async () =>
 test('registration link validates without Turnstile and success immediately renders its one-time welcome handoff', async () => {
   const h = clientFixture('complete'); await h.flush();
   assert.deepEqual(h.calls.map(call => call.name), ['registerValidate']); assert.equal(h.field('recipient-email').props.readOnly, true);
-  await h.input('reg-username', 'alex_demo'); await h.input('reg-name', 'Alex Demo'); await h.input('reg-pw', 'Synthetic1!'); await h.input('reg-cf', 'Synthetic1!');
+  await h.input('reg-name', 'Alex Demo'); await h.input('reg-pw', 'Synthetic1!'); await h.input('reg-cf', 'Synthetic1!');
   await h.submit(); const call = h.calls.find(call => call.name === 'registerComplete');
   assert.equal(call.args[0].email, 'alex@example.test'); assert.equal(call.args[0].token, 'synthetic-proof');
+  assert.equal(Object.hasOwn(call.args[0], 'username'), false); assert.equal(call.args[0].display_name, 'Alex Demo');
   assert.equal(call.args[0].password, 'Synthetic1!'); assert.equal(call.args[0].confirm_password, 'Synthetic1!');
   assert.deepEqual(h.redirects, ['/welcome?ticket=synthetic-ticket']);
   assert.match(h.text(), /Account created/); assert.match(h.text(), /Signing you in/);
@@ -623,11 +624,16 @@ test('registration link validates without Turnstile and success immediately rend
   await h.advance(2000); assert.deepEqual(h.redirects, ['/welcome?ticket=synthetic-ticket']); h.unmount();
 });
 
-test('stale username availability responses cannot reject a newer username', async () => {
-  const check = deferred(); const h = clientFixture('complete', { api: { registerCheckUsername: () => check.promise } });
-  await h.flush(); await h.input('reg-username', 'old_name'); h.field('reg-username').props.onBlur();
-  await h.input('reg-username', 'new_name'); check.resolve({ available: false }); await h.flush();
-  assert.doesNotMatch(h.text(), /already taken/); h.unmount();
+for (const invited of [true, false]) test('registration with invitation=' + invited + ' never asks for or probes a username', async () => {
+  const h = clientFixture('complete', { api: { registerValidate: async () => ({
+    email: 'alex@example.test', invitation: invited ? invitation({ bound_email: 'alex@example.test' }) : undefined,
+  }) } });
+  await h.flush(); assert.doesNotMatch(h.text(), /username/i);
+  assert.match(h.text(), /sign in with your email address/i);
+  assert.equal(h.nodes(node => node.props.id === 'reg-username').length, 0);
+  assert.equal(h.field('reg-name').props.autoFocus, true);
+  await h.input('reg-name', 'Sam'); await h.blur('reg-name'); await h.advance(1000);
+  assert.deepEqual(h.calls.map(c => c.name), ['registerValidate']); h.unmount();
 });
 
 for (const status of ['used', 'expired', 'revoked', 'unavailable']) test('emailed proof retains the full ' + status + ' terminal notice', async () => {
@@ -655,7 +661,7 @@ test('exact deadline and unknown metadata fail closed in the actual shared helpe
 
 test('final account submit requires its own current human proof when configured', async () => {
   const h = clientFixture('complete', { site: { turnstileSiteKey: 'synthetic-key' } });
-  await h.flush(); await h.input('reg-username', 'alex_demo'); await h.input('reg-name', 'Alex Demo');
+  await h.flush(); await h.input('reg-name', 'Alex Demo');
   await h.input('reg-pw', 'Synthetic1!'); await h.input('reg-cf', 'Synthetic1!'); await h.submit();
   assert.equal(h.calls.filter(call => call.name === 'registerComplete').length, 0);
   h.nodes(node => node.type === 'turnstile')[0].props.onToken('synthetic-final-human-proof'); await h.flush(); await h.submit();
@@ -665,7 +671,7 @@ test('final account submit requires its own current human proof when configured'
 test('completed account remains successful through its old proof deadline while navigation is pending', async () => {
   const h = clientFixture('complete', { api: { registerValidate: async () => ({ email: 'alex@example.test', bound_email: 'alex@example.test',
     expires_at: new Date(now + 1000).toISOString(), invitation: invitation({ bound_email: 'alex@example.test', expires_at: new Date(now + 1000).toISOString() }) }) } });
-  await h.flush(); await h.input('reg-username', 'alex_demo'); await h.input('reg-name', 'Alex Demo');
+  await h.flush(); await h.input('reg-name', 'Alex Demo');
   await h.input('reg-pw', 'Synthetic1!'); await h.input('reg-cf', 'Synthetic1!'); await h.submit();
   await h.advance(1000); assert.doesNotMatch(h.text(), /has expired/); await h.advance(1000);
   assert.deepEqual(h.redirects, ['/welcome?ticket=synthetic-ticket']); h.unmount();
@@ -673,7 +679,7 @@ test('completed account remains successful through its old proof deadline while 
 
 test('repeated submit events produce only one completed-account navigation', async () => {
   const result = deferred(); const h = clientFixture('complete', { api: { registerComplete: () => result.promise } });
-  await h.flush(); await h.input('reg-username', 'alex_demo'); await h.input('reg-name', 'Alex Demo');
+  await h.flush(); await h.input('reg-name', 'Alex Demo');
   await h.input('reg-pw', 'Synthetic1!'); await h.input('reg-cf', 'Synthetic1!');
   const form = h.form();
   const first = form.props.onSubmit({ preventDefault() {} }), second = form.props.onSubmit({ preventDefault() {} });
@@ -687,7 +693,7 @@ test('repeated submit events produce only one completed-account navigation', asy
 
 for (const leave of ['new proof', 'unmount']) test('late completion cannot navigate after ' + leave, async () => {
   const result = deferred(); const h = clientFixture('complete', { api: { registerComplete: () => result.promise } });
-  await h.flush(); await h.input('reg-username', 'alex_demo'); await h.input('reg-name', 'Alex Demo');
+  await h.flush(); await h.input('reg-name', 'Alex Demo');
   await h.input('reg-pw', 'Synthetic1!'); await h.input('reg-cf', 'Synthetic1!');
   const pending = h.form().props.onSubmit({ preventDefault() {} }); await h.flush();
   if (leave === 'new proof') await h.setQuery('email=alex%40example.test&token=different-proof');
@@ -702,11 +708,11 @@ for (const leave of ['new proof', 'unmount']) test('late completion cannot navig
 });
 
 test('failed final validation preserves all signup fields and a persistent below-button error', async () => {
-  const h = clientFixture('complete', { api: { registerComplete: async () => { throw { status: 422, data: { errors: { username: 'username_taken' } } }; } } });
-  await h.flush(); await h.input('reg-username', 'alex_demo'); await h.input('reg-name', 'Alex Demo');
+  const h = clientFixture('complete', { api: { registerComplete: async () => { throw { status: 422, data: { errors: { display_name: 'invalid_display_name' } } }; } } });
+  await h.flush(); await h.input('reg-name', 'Alex Demo');
   await h.input('reg-pw', 'Synthetic1!'); await h.input('reg-cf', 'Synthetic1!'); await h.submit(); await h.advance(2000);
   assert.equal(h.field('reg-pw').props.value, 'Synthetic1!'); assert.equal(h.field('reg-name').props.value, 'Alex Demo');
-  assert.match(h.text(), /already taken/); assert.match(h.text(), /Check the highlighted fields/); assert.equal(h.redirects.length, 0); h.unmount();
+  assert.match(h.text(), /Display names are/); assert.match(h.text(), /Check the highlighted fields/); assert.equal(h.redirects.length, 0); h.unmount();
 });
 
 function bffFixture(options: Record<string, any> = {}) {
@@ -784,4 +790,18 @@ test('actual client API exposes only the send action and performs no detail/stat
   await api.registerStart('alex@example.test', 'ABCD1234EFGH', 'synthetic-proof', id);
   assert.equal(api.registerRequestStatus, undefined); assert.equal(api.registerInvitation, undefined);
   assert.deepEqual(calls, [['/api/register/start', { email: 'alex@example.test', code: 'ABCD1234EFGH', request_id: id, turnstile_token: 'synthetic-proof' }]]);
+});
+
+test('BFF omits a missing username and preserves legacy forms through the same gates', async () => {
+  const fields = { email: 'alex@example.test', token: 'synthetic-proof', display_name: 'Alex', password: 'Synthetic1!' };
+  for (const extra of [{}, { username: null }, { username: ' legacy_name ' }]) {
+    const h = bffFixture();
+    await h.request('/api/register/complete', { ...fields, ...extra, confirm_password: fields.password, role: 'ignored' });
+    assert.deepEqual(h.calls.map(c => c[0]), ['turnstile', 'session', '/internal/register/complete']);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.calls[2][1])), extra.username ? { ...fields, username: 'legacy_name' } : fields);
+  }
+  const malformed = bffFixture();
+  const res = await malformed.request('/api/register/complete', { ...fields, confirm_password: fields.password, username: [] });
+  assert.equal(res.code, 422); assert.equal(res.body.errors.username, 'invalid_username');
+  assert.deepEqual(malformed.calls, [['turnstile'], ['session']]);
 });

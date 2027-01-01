@@ -3,6 +3,8 @@ import type pg from 'pg';
 import { pool } from './db.js';
 import { sealSecret, openSecret } from './secretbox.js';
 import { lockRoleWrites } from './rbac/roleChanges.js';
+import { validIdentityEmail } from './rbac/provisioningProfile.js';
+import { enqueueProfileChanges } from './rbac/profileChanges.js';
 import { resolveAuthz } from './rbac/index.js';
 import { identityConflict } from './identityConflicts.js';
 import { maskEmail } from './emailOtp.js';
@@ -18,7 +20,7 @@ export class EmailChangeError extends Error {
   constructor(readonly status: number, readonly code: string, readonly details: Record<string,unknown> = {}) { super(code); }
 }
 function fail(status: number, code: string): never { throw new EmailChangeError(status,code); }
-interface Identity { sub: string; email: string | null; email_verified: boolean; username: string; display_name: string; email_change_revision: string }
+interface Identity { sub: string; email: string | null; email_verified: boolean; username: string | null; display_name: string; email_change_revision: string }
 interface Operation {
   user_sub: string; request_id: string; revision: string; kind: 'change' | 'confirm'; new_email: string;
   token_hash: Buffer; token_enc: Buffer | null; created_at: Date; expires_at: Date; last_sent_at: Date;
@@ -87,6 +89,22 @@ function tokenFor(row:Operation):string{
   const token=openSecret(row.token_enc);
   if(!TOKEN.test(token)||!hashToken(token).equals(row.token_hash))throw Error('invalid_email_operation');
   return token;
+}
+
+// Share the identity and role locks with email changes. A stale request that
+// passed the first-assignment check must never turn into a rename after waiting.
+export async function changeUsername(sub: string, previous: string | null, next: string, database: pg.Pool = pool) {
+  return transaction(sub, async (db, id) => {
+    if (id.username !== previous) fail(409, 'username_changed');
+    if (id.username !== null && !(await resolveAuthz(sub, db)).granted.has('profile.username.change')) {
+      fail(403, 'permission_denied');
+    }
+    const changed = await db.query(`UPDATE identities SET username=$2
+      WHERE sub=$1 AND username::text IS NOT DISTINCT FROM $3::text AND deleted_at IS NULL AND status='active'`,
+      [sub, next, previous]);
+    if (!changed.rowCount) fail(409, 'username_changed');
+    await enqueueProfileChanges(db,sub,undefined,['profile']);
+  }, database);
 }
 
 export async function getEmailChangeState(sub:string,database:pg.Pool=pool){
@@ -173,8 +191,11 @@ export async function completeEmailChange(token:string,database:pg.Pool=pool){
     if(row.completed_at){if(!row.receipt_valid)fail(422,'invalid_token');return {kind:row.kind,replayed:true,oldEmail:null,identity:id,newEmail:row.new_email};}
     if(!row.pending_valid)fail(422,'invalid_token');
     await authorize(db,id,row.kind);
-    if(row.kind==='change')await available(db,row.new_email,id.sub);
-    else if(!id.email||id.email.toLowerCase()!==row.new_email.toLowerCase())fail(422,'invalid_token');
+    if(row.kind==='change'){
+      // The proof may predate the current input checks.
+      if(!validIdentityEmail(row.new_email))fail(422,'invalid_email');
+      await available(db,row.new_email,id.sub);
+    }else if(!id.email||id.email.toLowerCase()!==row.new_email.toLowerCase())fail(422,'invalid_token');
     const changed=await db.query<{revision:string}>(`UPDATE identities SET email=$2,email_verified=true WHERE sub=$1 AND deleted_at IS NULL AND status='active'
       RETURNING email_change_revision::text AS revision`,[id.sub,row.new_email]);
     if(changed.rowCount!==1)fail(422,'invalid_token');
@@ -186,7 +207,8 @@ export async function completeEmailChange(token:string,database:pg.Pool=pool){
       VALUES($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,clock_timestamp())`,
       [id.sub,row.request_id,changed.rows[0].revision,row.kind,row.new_email,hash,row.created_at,row.expires_at,row.last_sent_at]);
     await db.query(`INSERT INTO org_audit_log(actor_sub,actor_label,action,detail) VALUES($1,$2,$3,$4::jsonb)`,
-      [id.sub,id.display_name||id.username,row.kind==='confirm'?'email.verify':'email.change',JSON.stringify(row.kind==='change'?{to:maskEmail(row.new_email)}:{})]);
+      [id.sub,id.display_name||id.username||'your account',row.kind==='confirm'?'email.verify':'email.change',JSON.stringify(row.kind==='change'?{to:maskEmail(row.new_email)}:{})]);
+    if (id.email !== row.new_email || !id.email_verified) await enqueueProfileChanges(db,id.sub,undefined,['email']);
     return {kind:row.kind,replayed:false,oldEmail:row.kind==='change'?id.email:null,identity:id,newEmail:row.new_email};
   },database);}catch(error){
     if(identityConflict(error)==='email')fail(409,'email_taken');

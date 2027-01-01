@@ -146,8 +146,8 @@ export default function UserStatusDialog({ target, action, onClose, onCommitted,
     aria-labelledby={titleId} aria-describedby={descriptionId} aria-busy={busy || undefined} inert={leaving}
     onCancel={event => { event.preventDefault(); close(); }} onClose={nativeClosed}>
     <h3 id={titleId} className="modal-title">{policy.title}</h3>
-    <p className="user-status-target"><strong>{target.display_name || target.username}</strong>
-      <span>@{target.username}</span></p>
+    <p className="user-status-target"><strong>{target.display_name || target.username || 'User'}</strong>
+      {target.username ? <span>@{target.username}</span> : target.email ? <span>{target.email}</span> : null}</p>
     <p id={descriptionId} className="modal-msg">{policy.consequence}</p>
     {error && <p className="user-status-error" role="alert">{error}</p>}
     <div className="modal-actions">

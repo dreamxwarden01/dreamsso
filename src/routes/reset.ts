@@ -65,7 +65,7 @@ async function challengeFor(identity: Identity): Promise<{ methods: string[]; la
   const methods: string[] = [];
   if (passkeys > 0) methods.push('passkey');
   if (totp > 0) methods.push('totp');
-  return methods.length ? { methods, label: identity.display_name || identity.username } : null;
+  return methods.length ? { methods, label: identity.display_name || identity.username || 'your account' } : null;
 }
 
 async function liveIdentity(sub: string, loginFlowGeneration: string): Promise<Identity | null> {
@@ -277,7 +277,7 @@ resetRouter.post('/internal/reset/confirm', async (req: Request, res: Response) 
     const acr = challengeAmr ? 'urn:dreamsso:2fa' : 'urn:dreamsso:1fa';
     const ticket = await mintLoginTicket({
       sub: identity.sub, amr, acr,
-      userLabel: identity.display_name || identity.username,
+      userLabel: identity.display_name || identity.username || 'your account',
       loginFlowGeneration: rec.loginFlowGeneration,
     });
     res.json({ complete_url: `${config.issuer}/reset/complete?ticket=${ticket}` });

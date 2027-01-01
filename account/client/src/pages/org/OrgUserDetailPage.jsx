@@ -134,8 +134,8 @@ export default function OrgUserDetailPage() {
           <span className="av-sm" style={{ width: 40, height: 40, fontSize: 14 }}>{initials(p.display_name || p.username)}</span>
         )}
         <div style={{ flex: 1, minWidth: 0 }}>
-          <h1 style={{ margin: 0 }}>{p.display_name || p.username}</h1>
-          <p className="sub" style={{ margin: 0 }}>{p.username}{p.email ? ` · ${p.email}` : ''}</p>
+          <h1 style={{ margin: 0 }}>{p.display_name || p.username || 'User'}</h1>
+          {(p.username || p.email) && <p className="sub" style={{ margin: 0 }}>{[p.username, p.email].filter(Boolean).join(' · ')}</p>}
         </div>
         {p.status !== 'active' && <span className="pill pill-warn">suspended</span>}
         <span className="pill">{d.org_role ? d.org_role.label : 'no role'}</span>
@@ -177,26 +177,28 @@ export default function OrgUserDetailPage() {
 
 function ProfileSection({ d, can, act, onStatusCommitted, onStatusReadback, statusCheckRequired, onStatusUncertain }) {
   const p = d.profile;
-  const [f, setF] = useState({ display_name: p.display_name ?? '', email: p.email ?? '', username: p.username });
+  const username = p.username ?? '';
+  const [f, setF] = useState({ display_name: p.display_name ?? '', email: p.email ?? '', username });
   const [errs, setErrs] = useState({});
   const [busy, setBusy] = useState(false);
   const [confirmAvatar, setConfirmAvatar] = useState(false);
   const [statusIntent, setStatusIntent] = useState(null);
   const statusButton = useRef(null);
-  useEffect(() => setF({ display_name: p.display_name ?? '', email: p.email ?? '', username: p.username }), [p.display_name, p.email, p.username]);
+  useEffect(() => setF({ display_name: p.display_name ?? '', email: p.email ?? '', username }), [p.display_name, p.email, username]);
 
   const dirty =
     (can('org.users.edit.displayname') && f.display_name !== (p.display_name ?? '')) ||
     (can('org.users.edit.email') && f.email !== (p.email ?? '')) ||
-    (can('org.users.edit.username') && f.username !== p.username);
+    (can('org.users.edit.username') && f.username !== username);
 
   const save = async () => {
+    if (!dirty || busy || !formatOk) return;
     setBusy(true);
     setErrs({});
     const body = {};
     if (can('org.users.edit.displayname') && f.display_name !== (p.display_name ?? '')) body.display_name = f.display_name;
     if (can('org.users.edit.email') && f.email !== (p.email ?? '')) body.email = f.email;
-    if (can('org.users.edit.username') && f.username !== p.username) body.username = f.username;
+    if (can('org.users.edit.username') && f.username !== username) body.username = f.username;
     try {
       await act(() => orgApi('PATCH', '/users/' + p.sub, body), 'Profile saved.');
     } catch (e) {
@@ -211,8 +213,10 @@ function ProfileSection({ d, can, act, onStatusCommitted, onStatusReadback, stat
   // a malformed value greys Save and shows the hint without a round trip.
   const fmtErrs = {
     display_name: f.display_name.trim() && f.display_name.trim().length <= 100 ? null : 'Required, max 100 chars',
-    email: !f.email || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email) ? null : 'Enter a valid email address',
-    username: /^[A-Za-z0-9_-]{3,20}$/.test(f.username) ? null : '3-20 characters: letters, digits, - and _',
+    email: !f.email && !f.username ? 'Set a username before removing the email address.'
+      : !f.email || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f.email) ? null : 'Enter a valid email address',
+    username: !f.username && username ? 'An existing username cannot be removed.'
+      : !f.username || /^[A-Za-z0-9_-]{3,20}$/.test(f.username) ? null : '3-20 characters: letters, digits, - and _',
   };
   const formatOk = !fmtErrs.display_name && !fmtErrs.email && !fmtErrs.username;
 
@@ -244,10 +248,11 @@ function ProfileSection({ d, can, act, onStatusCommitted, onStatusReadback, stat
             onChange={(e) => { setF({ ...f, email: e.target.value.replace(/\s/g, '') }); setErrs((c) => ({ ...c, email: null })); }} />
           {(errs.email || fmtErrs.email) && <span className="fhint bad">{errs.email || fmtErrs.email}</span>}
         </label>
-        <label className="field"><span>Username</span>
+        <label className="field"><span>Username{!username && ' (not set)'}</span>
           <input className={'input wide' + ((errs.username || fmtErrs.username) ? ' bad' : '')}
             value={f.username} disabled={!can('org.users.edit.username')}
-            onChange={(e) => { setF({ ...f, username: e.target.value.replace(/\s/g, '') }); setErrs((c) => ({ ...c, username: null })); }} />
+            autoCapitalize="none" autoCorrect="off" spellCheck="false"
+            onChange={(e) => { setF({ ...f, username: e.target.value }); setErrs((c) => ({ ...c, username: null })); }} />
           {(errs.username || fmtErrs.username) && <span className="fhint bad">{errs.username || fmtErrs.username}</span>}
         </label>
         <p className="k" style={{ fontSize: 12, margin: 0 }}>Created {fmtDate(p.created_at)} · {p.sub}</p>

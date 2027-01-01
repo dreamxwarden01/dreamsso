@@ -115,10 +115,21 @@ export class PostgresOutboxStore implements DeliveryStore {
          RETURNING failures`, [clientId, token, LEASE_MS]);
       if (!destination) { if((await db.query('COMMIT')).command!=='COMMIT')throw new OutboxError('transaction_commit_unavailable'); return null; }
       const { rows: [client] } = await db.query('SELECT events_uri,disabled_at FROM oauth_clients WHERE client_id=$1', [clientId]);
-      const { rows } = await db.query(
+      const pending = () => db.query<PendingRow>(
         `SELECT id,kind AS type,payload,attempts,next_attempt_at<=now() AS due
          FROM event_outbox WHERE target_client_id=$1 AND status='pending'
          ORDER BY sequence LIMIT $2`, [clientId, BATCH_MAX]);
+      let { rows } = await pending();
+      if (client?.events_uri && !client.disabled_at && rows[0]?.due) {
+        const { refreshQueuedProfiles } = await import('./profileDelivery.js');
+        const inspected = await refreshQueuedProfiles(db,clientId,rows);
+        if (inspected !== null) {
+          // A removed recipient can expose another row beyond the original
+          // page. Only claim the portion already inspected this time.
+          const { rows: updated } = await pending();
+          rows = updated.slice(0,inspected);
+        }
+      }
       if (!rows.length || !rows[0].due) {
         await this.release(db, clientId, token, Number(destination.failures));
         if((await db.query('COMMIT')).command!=='COMMIT')throw new OutboxError('transaction_commit_unavailable');
@@ -132,6 +143,11 @@ export class PostgresOutboxStore implements DeliveryStore {
   }
 
   async renew(claim: DestinationClaim): Promise<boolean> {
+    const { stillCurrent } = await import('./profileDelivery.js');
+    if (!await stillCurrent(this.database,claim.clientId,boundedBatch(claim.events))) {
+      await this.settle(claim,[],{kind:'awaiting_activation'});
+      return false;
+    }
     // Changed endpoints wait for a fresh claim. An expired lease cannot revive.
     const { rowCount } = await this.database.query(
       `UPDATE event_destinations d SET lease_until=clock_timestamp()+($3::int*interval '1 millisecond')

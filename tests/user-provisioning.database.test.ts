@@ -120,6 +120,18 @@ test('user provisioning shares registration and role authority transactions', as
       assert.equal(replay.replayed, true);assert.equal(replay.sub, input.sub);assert.deepEqual(await events(input.sub), out);
     });
 
+    await t.test('registration without an alias publishes only the scoped profile and email groups', async () => {
+      const input = { ...registration(), username: null };
+      await tx(c => commitRegistration(c, input));
+      const profile = { name: input.displayName, picture: null };
+      const email = { email: input.email, email_verified: true };
+      assert.deepEqual((await events(input.sub))[0].payload.profile, { ...profile, ...email });
+      assert.deepEqual((await events(input.sub, 'profile'))[0].payload.profile, profile);
+      assert.deepEqual((await events(input.sub, 'email'))[0].payload.profile, email);
+      assert.deepEqual((await events(input.sub, 'none'))[0].payload.profile, {});
+      assert.equal((await events(input.sub, 'denied')).length, 0);
+    });
+
     await t.test('outbox failure rolls back registration and administrator creation completely', async () => {
       const input = registration(), adminInput = { sub: randomUUID(), username: 'created_' + (++sequence),
         displayName: 'Created User', email: '', passwordHash: 'synthetic-test-hash', roleSlug: 'member' };

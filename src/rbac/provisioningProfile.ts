@@ -1,4 +1,4 @@
-/** Creation-only metadata for an RP that has not seen this subject yet. */
+/** OIDC profile groups shared by role seeds and versioned profile updates. */
 export interface ProvisioningProfile {
   preferred_username?: string;
   name?: string;
@@ -15,16 +15,25 @@ export interface ProvisioningIdentity {
   email_verified: unknown;
 }
 
+const profileText = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0 && !/[\u0000-\u001f\u007f\ud800-\udfff]/u.test(value);
+
 const bounded = (value: unknown, max: number): value is string =>
-  typeof value === 'string' && Array.from(value).length >= 1 && Array.from(value).length <= max
-  && value.trim().length > 0 && !/[\u0000-\u001f\u007f\ud800-\udfff]/u.test(value);
+  profileText(value) && Array.from(value).length <= max;
+
+// Keep the existing, stricter UTF-16 limits on new identity inputs. Historical
+// claims above use Unicode code points. Both reject the same unsafe characters.
+export const validDisplayName = (value: string): boolean =>
+  value.length <= 100 && profileText(value);
+export const validIdentityEmail = (value: string): boolean =>
+  value.length <= 254 && profileText(value) && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 
 /**
  * Match the destination's registered OIDC claim scopes. Historical malformed
  * display metadata must not prevent an authority mutation from committing.
  * Omit only an invalid claim group rather than truncating an identity or
  * exposing values in diagnostics. Even an empty seed preserves the intent to
- * create a subject-only RP entry. Existing RP users are never updated here.
+ * create a subject-only RP entry. An empty profile is never sent on its own.
  */
 export function provisioningProfile(identity: ProvisioningIdentity, scopes: unknown,
   report: () => void = () => console.warn('provisioning_profile_omitted')): ProvisioningProfile {
@@ -35,12 +44,12 @@ export function provisioningProfile(identity: ProvisioningIdentity, scopes: unkn
     return profile;
   }
   if (scopes.includes('profile')) {
-    if (!bounded(identity.username, 20) || !bounded(identity.display_name, 100)
+    if (!(identity.username === null || bounded(identity.username, 20)) || !bounded(identity.display_name, 100)
       || !(identity.avatar === null || typeof identity.avatar === 'string'
         && identity.avatar.startsWith(identity.user_sub + '-')
         && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}-[0-9a-f]{16}\.webp$/.test(identity.avatar))) invalid();
     else {
-      profile.preferred_username = identity.username;
+      if (identity.username !== null) profile.preferred_username = identity.username;
       profile.name = identity.display_name;
       profile.picture = identity.avatar;
     }

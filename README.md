@@ -141,7 +141,46 @@ optional recipient email and a short note. Choose **Email invitation** or **Copy
 invitation code**. Invitations default to 72 hours; the portal offers 24-hour, 3-day,
 and 7-day presets. A shared link still requires mailbox verification. New invitations to already
 registered addresses are rejected. Multiple invitations to an unregistered
-address can coexist; accounts retain unique email addresses and usernames.
+address can coexist. Self-service registration creates a verified email login with
+a display name. The optional username stays NULL until the member sets one.
+Existing usernames and active email addresses retain case-insensitive uniqueness.
+
+A member without a username can choose one in Profile after the usual identity
+check. Only an authorized user can subsequently rename it. A username cannot
+be removed, and an email-only account must keep its login address. Admin-created
+and initial setup accounts still require a username. Existing clients with
+a previously opened registration form can submit a valid chosen name.
+
+### Optional username rollout
+
+Before enabling this release, upgrade consumers of role events to accept
+a profile with `name` and `picture` but no `preferred_username`. If present,
+the username must be valid. Neither a null claim nor an email substituted for
+a missing username is sent. Continue using the issuer and subject for identity.
+
+Use the maintenance migration path for 012 and 013 after backing up the database.
+See [Profile synchronization and prior login evidence](docs/PROFILE_SYNC.md)
+for receiver compatibility, version ordering and the optional history import.
+Keep an application build that understands the new migration and nullable
+identities available for recovery. Once accounts have been created without
+names, do not roll back to readers that require names. Do not synthesize aliases
+or restore old snapshots over new accounts to undo the rollout.
+
+### Passkey account labels
+
+New passkeys prefer the verified email and use the username for accounts
+without a verified email. The display name is independent. The user handle is
+still the UTF-8 encoding of the subject, and the device label is managed
+separately. Existing rows start as `legacy`. The stored label source records
+the initial naming policy, not the current contents of a password manager.
+
+On successful interactive sign-in and authenticated Account security reads,
+accounts with a new credential can request a WebAuthn user-details update.
+This can update older passkeys belonging to the same account. No signal is sent
+for legacy-only accounts. Providers and hardware keys can retain old labels.
+Availability of the Signal API is never a condition for login.
+
+### Invitation lifecycle
 
 An email supplied at creation is fixed. Otherwise, the first accepted registration-email
 request binds the invitation to that address; changing it requires a new invitation.

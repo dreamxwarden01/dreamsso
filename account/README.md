@@ -208,7 +208,9 @@ ignored. After human verification, the SSO checks the invitation before validati
 the email. There is no separate code-preflight screen.
 
 The BFF gates anonymous email requests/resends and final sign-up with Turnstile.
-Email-proof validation and token-gated username checks do not require an extra challenge.
+The registration link fixes the verified email address. The form asks for a display
+name and password. It omits the username and sends no availability checks. Older
+cached forms can still check and submit a username with their registration proof.
 The SSO atomically creates the account, assigns its role and consumes the invitation.
 After completion, the browser follows the returned sign-in URL; a confirmed retry
 can use normal sign-in without creating another account.
@@ -216,6 +218,23 @@ The success screen no longer holds a button for two seconds before navigating.
 SSO tolerates a repeated welcome hop only with the same already-authenticated
 session and a short-lived, session-bound receipt; genuinely unusable links are
 still rejected.
+
+Active members can choose **Set username** in Profile when their live account
+has no username. Unsupported characters are flagged immediately. A short name shows an error
+only on blur. A spinner appears immediately for a valid new name. The client
+checks availability after one second without edits. Continue and Enter wait for
+the result, including during the initial delay and retries. A green check means
+the name was available at that moment. The format hint stays visible during
+the check and on success. A failed request or a four-second request timeout
+shows a warning and allows retrying or continuing. A known conflict blocks
+submission. If the name is taken at the final
+write, the dialog explains the conflict and returns to the same editable value.
+Everyone confirms the spelling on first setup. Only members without rename permission see the warning
+that they cannot later change their username. Both the check and the write
+include the current username (null on first setup) so a concurrent change
+requires a fresh review. The write uses the existing identity verification
+flow. Subsequent edits require `profile.username.change`. Assigned usernames
+cannot be cleared. Administrator-created accounts still require a username.
 
 Invitation and registration emails use distinct subjects and actions. Their short
 validity hint is relative to sending time, with the remaining lifetime recalculated

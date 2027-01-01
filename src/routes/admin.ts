@@ -35,7 +35,7 @@ import {
 import { getSetting, setSetting, setSecretSetting, hasSetting } from '../settings.js';
 import { enqueueEvents, kickDrain } from '../events.js';
 import { withRoleTransaction } from '../rbac/roleChanges.js';
-import { FAILED_LOGOUT, readClientDelivery, recoverClientDelivery, setClientEnabled, reconcileChangedEndpoint, ClientDeliveryError } from '../events/clientDelivery.js';
+import { FAILED_LOGOUT, readClientDelivery, recoverClientDelivery, setClientEnabled, reconcileChangedEndpoint, reconcileProfileScopes, ClientDeliveryError } from '../events/clientDelivery.js';
 import { normalizeAppDisplay, ICON_ASSET_RE } from '../appDisplay.js';
 import { appIcons, AppIconOperationError, invalidateIconFetch, sameIconSource } from '../appIconStore.js';
 import { sendEmail } from '../email.js';
@@ -749,7 +749,7 @@ adminRouter.patch('/admin/api/clients/:id', requireCsrf, directoryWrite, async (
   try {
     await withRoleTransaction(async db => {
       const id = String(req.params.id);
-      const { rows: [previous] } = await db.query('SELECT client_id,name,events_uri,app_icon_url,launch_uri,redirect_uris FROM oauth_clients WHERE client_id=$1 FOR NO KEY UPDATE', [id]);
+      const { rows: [previous] } = await db.query('SELECT client_id,name,events_uri,app_icon_url,launch_uri,redirect_uris,allowed_scopes FROM oauth_clients WHERE client_id=$1 FOR NO KEY UPDATE', [id]);
       if (!previous) throw new ClientDeliveryError(404, 'not_found');
       const endpoint = value.events_path ? composeUrl(value.hostname, value.events_path) : null;
       await db.query(`UPDATE oauth_clients SET name=$2,is_first_party=$3,entry_policy=$4,redirect_uris=$5,
@@ -758,7 +758,10 @@ adminRouter.patch('/admin/api/clients/:id', requireCsrf, directoryWrite, async (
           value.redirect_paths.map(path => composeUrl(value.hostname, path)), endpoint,
           value.jwks_uri, value.jwks, value.allowed_scopes, value.launch_uri, value.description, value.app_icon_url]);
       if(!sameIconSource(previous,{client_id:id,name:value.name,app_icon_url:value.app_icon_url,launch_uri:value.launch_uri,redirect_uris:value.redirect_paths.map(path=>composeUrl(value.hostname,path))}))await invalidateIconFetch(db,id);
+      const profileScopeChanged = ['openid','email','profile'].some(scope =>
+        previous.allowed_scopes.includes(scope) !== value.allowed_scopes.includes(scope));
       if (previous.events_uri !== endpoint) await reconcileChangedEndpoint(db, id);
+      else if (profileScopeChanged) await reconcileProfileScopes(db, id);
     });
     kickDrain();res.status(204).end();
   } catch (error) { deliveryFailure(res, error); }

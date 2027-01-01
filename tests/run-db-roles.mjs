@@ -225,6 +225,41 @@ async function cluster(fresh) {
       await deny(owner,'DELETE FROM dreamsso_role_profile');
       await owner.query('RESET ROLE');
 
+      set('optional identity fields under runtime grants');
+      const emailOnly = randomUUID();
+      await app.query(`INSERT INTO identities(sub,display_name,email,email_verified)
+        VALUES($1,'Email member','member@example.invalid',true)`, [emailOnly]);
+      await assert.rejects(app.query('UPDATE identities SET email=NULL WHERE sub=$1', [emailOnly]), {code:'23514'});
+      await app.query("UPDATE identities SET username='member' WHERE sub=$1 AND username IS NULL", [emailOnly]);
+      await assert.rejects(app.query('UPDATE identities SET username=NULL WHERE sub=$1', [emailOnly]), {code:'23514'});
+      const credential=await app.query(`INSERT INTO webauthn_credentials(user_sub,credential_id,public_key)
+        VALUES($1,$2,$3) RETURNING label_source`, [emailOnly,randomBytes(32),randomBytes(32)]);
+      assert.equal(credential.rows[0].label_source,'legacy');
+      await app.query("UPDATE webauthn_credentials SET label_source='email' WHERE user_sub=$1",[emailOnly]);
+
+      set('profile history and revision under runtime grants');
+      assert.equal((await app.query('SELECT profile_revision::text FROM identities WHERE sub=$1',[emailOnly])).rows[0].profile_revision,'1');
+      await assert.rejects(app.query('UPDATE identities SET profile_revision=0 WHERE sub=$1',[emailOnly]),{code:'23514'});
+      await app.query("INSERT INTO oauth_clients(client_id,name,redirect_uris) VALUES ('history-rp','History','{}')");
+      await app.query("INSERT INTO rp_login_history(user_sub,client_id) VALUES($1,'history-rp')",[emailOnly]);
+      await app.query("UPDATE rp_login_history SET granted_scopes='{email}' WHERE user_sub=$1",[emailOnly]);
+      assert.deepEqual((await app.query('SELECT granted_scopes FROM rp_login_history WHERE user_sub=$1',[emailOnly])).rows[0].granted_scopes,['email']);
+      await deny(app,'DELETE FROM rp_login_history');
+      set('profile projection requeue under runtime grants');
+      const {insertEvents,PostgresOutboxStore}=await import('../dist/events/outboxStore.js');
+      await app.query("UPDATE oauth_clients SET events_uri='https://example.invalid/events' WHERE client_id='history-rp'");
+      const [old]=await insertEvents(app,'history-rp',[{type:'account.identity_change',payload:{sub:emailOnly,
+        profile_revision:'0',profile:{name:'Old',picture:null,email:'old@example.invalid',email_verified:false}}}]);
+      const store=new PostgresOutboxStore(app);
+      const claim=await store.claim('history-rp');
+      assert.ok(claim && claim.events.length===1);
+      assert.notEqual(claim.events[0].id,old);
+      assert.equal(claim.events[0].type,'account.identity_change');
+      assert.deepEqual(claim.events[0].payload.profile,{email:'member@example.invalid',email_verified:true});
+      assert.equal(await store.renew(claim),true);
+      assert.equal(await store.settle(claim,[claim.events[0].id],{kind:'delivered'}),true);
+
+
       set('runtime CRUD and session ordering');
       await app.query("INSERT INTO settings(key,value) VALUES ('sample','one')");
       const changed=await app.query("UPDATE settings SET value='two' WHERE key='sample' RETURNING value");

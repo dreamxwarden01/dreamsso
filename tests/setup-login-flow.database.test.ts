@@ -71,6 +71,7 @@ test('bootstrap completion binds its original login marker before commit', async
   }
   const finish = await load('setup/finish.ts', {
     argon2: { argon2id: 2, hash: async () => 'synthetic-password-hash' }, uuidv7: { uuidv7 },
+    '../rbac/provisioningProfile.js': await import('../src/rbac/provisioningProfile.js'),
     '../db.js': { pool: database }, '../rbac/catalog.js': { SYSTEM_ROLES, PERMISSIONS },
     '../secretbox.js': { sealSecret() { assert.fail('Email is not configured in this fixture'); } },
     '../routes/security.js': { passwordComplexityOk: () => true },
@@ -105,6 +106,17 @@ test('bootstrap completion binds its original login marker before commit', async
     await admin.query(`CREATE SCHEMA ${schema}`); created = true;
     const schemaSql = (await readFile(new URL('../db/schema.sql', import.meta.url), 'utf8')).replace(/^CREATE EXTENSION[^\n]*$/gm, '');
     await pool.query(schemaSql);
+
+    await t.test('bootstrap rejects unpublishable administrator details before inserting the owner', () => {
+      const email = 'a'.repeat(238) + '@example.invalid';
+      assert.deepEqual(Object.keys(finish.validateFinish({ ...input(), displayName: '😀'.repeat(50), email })), []);
+      for (const displayName of ['A\nB', 'A\u007fB', 'A\ud800B', '😀'.repeat(51)]) {
+        assert.deepEqual(Object.keys(finish.validateFinish({ ...input(), displayName })), ['displayName']);
+      }
+      for (const value of ['a' + email, 'a\u0001b@example.invalid']) {
+        assert.deepEqual(Object.keys(finish.validateFinish({ ...input(), email: value })), ['email']);
+      }
+    });
 
     await t.test('directory-only registration requires verified Account, no legacy key and an empty installation', async () => {
       const registration = input();

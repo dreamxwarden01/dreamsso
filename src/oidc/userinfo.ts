@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import type { ResourceAuth } from '../accountResourceAuth.js';
 
-export interface UserinfoProfile { sub: string; username: string; display_name: string;
+export interface UserinfoProfile { sub: string; username: string | null; display_name: string;
   email: string | null; email_verified: boolean; avatar: string | null }
 export interface UserinfoDependencies {
   verifyAccessToken(req: Request): Promise<ResourceAuth | null>;
@@ -21,7 +21,8 @@ export function createUserinfoHandler(deps: UserinfoDependencies) {
       const scopes = auth.scopes;
       const out: Record<string, unknown> = { sub: profile.sub };
       if (scopes.includes('profile')) {
-        out.name = profile.display_name;out.preferred_username = profile.username;
+        out.name = profile.display_name;
+        if (profile.username) out.preferred_username = profile.username;
         if (profile.avatar) out.picture = profile.avatar;
       }
       if (scopes.includes('email')) { out.email = profile.email;out.email_verified = profile.email_verified; }

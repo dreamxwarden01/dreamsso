@@ -7,7 +7,7 @@ import { createCode } from '../oidc/codes.js';
 import { createSession, loadSession, stampStepup, persistSession, methodFromAmr, clientGeo } from '../oidc/sessions.js';
 import { findByUsernameOrEmail, verifyPassword } from '../oidc/identities.js';
 import { countAuthenticators, verifyLoginTotp } from '../mfa.js';
-import { countPasskeys, loginAuthOptions, verifyLoginAssertion } from '../webauthn.js';
+import { countPasskeys, currentPasskeyDetails, loginAuthOptions, verifyLoginAssertion } from '../webauthn.js';
 import { issueEmailOtp, verifyEmailOtp, maskEmail, otpValidityMinutes, EmailOtpUnavailableError, EmailOtpRecipientUnavailableError } from '../emailOtp.js';
 import { sendEmail } from '../email.js';
 import { renderOtpEmail } from '../emailTemplates.js';
@@ -129,7 +129,10 @@ async function finishLogin(
   }
   txn.kmsi = { sid, sub, userLabel, amr, acr, authTime: Math.floor(Date.now() / 1000) };
   await updateTxn(txnId, txn);
-  return renderKmsi(res, txnId, txn);
+  // Only the response to a newly authenticated session can carry a label.
+  // Reloads by transaction ID and pre-authentication pages never receive it.
+  const details = await currentPasskeyDetails(sub).catch(() => null);
+  return renderKmsi(res, txnId, txn, details);
 }
 
 // Profile picture for the identity chip — fetched fresh by sub at render time
@@ -142,12 +145,13 @@ async function avatarOf(sub: string): Promise<string | null> {
   return rows[0]?.avatar ?? null;
 }
 
-async function renderKmsi(res: Response, txnId: string, txn: LoginTxn): Promise<void> {
+async function renderKmsi(res: Response, txnId: string, txn: LoginTxn,
+  details?: Awaited<ReturnType<typeof currentPasskeyDetails>>): Promise<void> {
   const nonce = htmlPage(res, txn.redirectUri);
   res.status(200).send(
     renderKmsiPage({
       txn: txnId, csrf: txn.csrf, nonce, userLabel: txn.kmsi!.userLabel,
-      avatar: await avatarOf(txn.kmsi!.sub), siteName: await siteName(),
+      avatar: await avatarOf(txn.kmsi!.sub), siteName: await siteName(), passkeyUpdate: details,
     }),
   );
 }
@@ -490,7 +494,7 @@ authorizeRouter.post('/login', async (req: Request, res: Response) => {
       txn.mfa = {
         sub: identity.sub,
         userLabel: qstr(username).trim(), // the identifier the user just typed (username or email)
-        kmsiLabel: identity.display_name || identity.username, // display name for the KMSI step after MFA
+        kmsiLabel: identity.display_name || identity.username || 'your account', // display name for the KMSI step after MFA
         methods,
         attempts: 0,
         maskedEmail: methods.includes('email') && identity.email ? maskEmail(identity.email) : undefined,
@@ -502,7 +506,7 @@ authorizeRouter.post('/login', async (req: Request, res: Response) => {
 
   // No MFA: straight to KMSI, which shows the authenticated identity (display name).
   return finishLogin(req, res, qstr(txnId), txn, identity.sub, ['pwd'], 'urn:dreamsso:1fa',
-    identity.display_name || identity.username);
+    identity.display_name || identity.username || 'your account');
 });
 
 // POST /login/stay — the "Stay signed in?" answer. Yes upgrades the (already
@@ -626,7 +630,7 @@ authorizeRouter.post('/login/passkey', async (req: Request, res: Response) => {
 
   // Passkey = full auth, no MFA step — straight to KMSI with the display name.
   return finishLogin(req, res, qstr(txnId), txn, v.sub, ['passkey'], 'urn:dreamsso:2fa',
-    id.display_name || id.username);
+    id.display_name || id.username || 'your account');
 });
 
 // POST /login/challenge/send-email — the email offer's explicit send (and resend).

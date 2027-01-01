@@ -39,7 +39,9 @@ function PageChrome({ nav, children }) {
       </button>
       <h1>Passkeys and security keys</h1>
       <p className="sub">
-        Sign in with Touch ID, Windows Hello, or a hardware security key — no password needed.
+        Sign in with Touch ID, Windows Hello, or a hardware security key.
+        New passkeys use your verified email, or your username if you have no verified email.
+        Your password manager may update the account name on older passkeys too.
       </p>
       {children}
     </>
@@ -138,6 +140,10 @@ export default function PasskeysPage() {
     } catch (e) {
       if (e.message === 'unauthenticated') return;
       if (e.code === 'step_up_required') return demandStepup(() => startAdd());
+      if (e.data?.error === 'verified_email_required') {
+        setFailure({ title: 'Verify your email first', message: 'Verify your email in Profile before adding a passkey.', code: 'verified_email_required' });
+        return;
+      }
       if (e.data?.error === 'limit_reached' || String(e.data?.error || '').startsWith('maximum')) {
         setMaxErr(`You've reached the maximum of ${MAX_PASSKEYS} passkeys.`);
       } else {

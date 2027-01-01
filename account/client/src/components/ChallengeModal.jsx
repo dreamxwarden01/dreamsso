@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { avatarUrl } from '../api.js';
 import Icon from './Icon.jsx';
 import OtpBoxes from './OtpBoxes.jsx';
+import { lockBodyScroll } from './bodyScrollLock.js';
 
 // The unified step-up / action challenge — the modal twin of the SSO's
 // login-challenge card (shield badge, wordmark from site settings, identity
@@ -214,19 +215,15 @@ export default function ChallengeModal({
 
   const dismiss = useCallback(() => finish(() => onCancel?.()), [finish, onCancel]);
 
-  // Esc dismisses (except mid-passkey-wait, where the OS dialog owns focus); body
-  // scroll locked while open.
+  useEffect(lockBodyScroll, []);
+
+  // Esc dismisses except mid-passkey-wait, where the OS dialog owns focus.
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape' && !(method === 'passkey' && phase === 'waiting') && !busy) dismiss();
     };
     document.addEventListener('keydown', onKey, true);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKey, true);
-      document.body.style.overflow = prev;
-    };
+    return () => document.removeEventListener('keydown', onKey, true);
   }, [dismiss, method, phase, busy]);
 
   const switchLinks = accepted

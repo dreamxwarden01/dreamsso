@@ -26,27 +26,31 @@ test('invitation mail and account creation share durable single-use state',async
  process.env.DATABASE_URL=url.href;process.env.REDIS_URL=redisSource;
  process.env.DOTENV_CONFIG_PATH='/dev/null';process.env.KEY_ENCRYPTION_KEY=randomBytes(32).toString('hex');
  const {pool}=await import('../src/db.js'),{redis}=await import('../src/redis.js');
- const {createInvitation,lockInvitation,validateLockedInvitation,revokeInvitation,readInvitationPreview}=await import('../src/invitations.js');
+ const {createInvitation,lockInvitation,validateLockedInvitation,revokeInvitation,readInvitationPreview,serializeInvitation}=await import('../src/invitations.js');
  const {withRoleTransaction}=await import('../src/rbac/roleChanges.js');
  const {queueInvitationMail,drainInvitationMail,dispatchInvitationMailJob,settleInvitationMail,readInvitationProof,invitationProofHash}=await import('../src/invitationMail.js');
  const {commitRegistration}=await import('../src/registrationStore.js');
  const {registerRouter}=await import('../src/routes/register.js');
  const {setSetting,setSecretSetting}=await import('../src/settings.js');
  const {orgRouter}=await import('../src/routes/org.js');
+ const {emailChangeRouter}=await import('../src/routes/emailChangeRoutes.js');
+ const {accountRouter}=await import('../src/routes/account.js');
+ const {findByUsernameOrEmail,verifyPassword}=await import('../src/oidc/identities.js');
+ const {stopEventPump,settleEventPump}=await import('../src/events.js');
  // Execute the actual Express route's complete middleware stack. Only the HTTP
  // transport is replaced: auth, signed operation checks, SQL and Redis are real.
  const route=async(router:Router,pattern:string,path:string,body:Record<string,unknown>,
-  headers:Record<string,string>={},params:Record<string,string>={})=>{
-  const layer=(router as unknown as {stack:any[]}).stack.find(l=>l.route?.path===pattern&&l.route.methods.post);
-  assert.ok(layer,`Missing POST route ${pattern}`);
-  const req:any={method:'POST',path,body,headers,params,query:{}};
+  headers:Record<string,string>={},params:Record<string,string>={},method='POST',query:Record<string,string>={})=>{
+  const layer=(router as unknown as {stack:any[]}).stack.find(l=>l.route?.path===pattern&&l.route.methods[method.toLowerCase()]);
+  assert.ok(layer,`Missing ${method} route ${pattern}`);
+  const req:any={method,path,body,headers,params,query};
   const res:any={statusCode:200,body:undefined,headers:{} as Record<string,string>,status(code:number){this.statusCode=code;return this;},
    set(name:string,value:string){this.headers[name]=value;return this;},setHeader(name:string,value:string){this.headers[name]=value;},json(value:unknown){this.body=value;return this;},end(){return this;}};
   for(const middleware of layer.route.stack){
    let advanced=false,problem:unknown;
    await middleware.handle(req,res,(error?:unknown)=>{advanced=true;problem=error;});
    if(problem)throw problem;
-   if(!advanced){assert.notEqual(res.body,undefined,'Handler did not produce JSON');return res;}
+   if(!advanced){if(res.statusCode!==204)assert.notEqual(res.body,undefined,'Handler did not produce JSON');return res;}
   }
   throw Error('Route exhausted without a response.');
  };
@@ -61,13 +65,22 @@ test('invitation mail and account creation share durable single-use state',async
     .setIssuer('account').setSubject('account').setAudience(issuer).setIssuedAt(now).setExpirationTime(now+60).setJti(randomUUID()).sign(accountKeys.privateKey)};
  };
  const sid=randomUUID();
- const adminHeaders=async()=>{
+ const authHeaders=async(subject:string,sid:string)=>{
   const now=Math.floor(Date.now()/1000);
   const token=await new SignJWT({scope:'profile',client_id:'account',sid}).setProtectedHeader({alg:'EdDSA',typ:'at+jwt',kid:tokenJwk.kid})
-   .setIssuer(issuer).setAudience(issuer).setSubject(actor).setIssuedAt(now).setExpirationTime(now+600).sign(tokenKeys.privateKey);
+   .setIssuer(issuer).setAudience(issuer).setSubject(subject).setIssuedAt(now).setExpirationTime(now+600).sign(tokenKeys.privateKey);
   return {authorization:'Bearer '+token,'x-stepup-sid':sid};
  };
+ const adminHeaders=()=>authHeaders(actor,sid);
  const actor=randomUUID();let seq=0;const mailbox=()=>`fixture-${++seq}-${randomUUID()}@example.invalid`;
+ const memberSession=async(sub:string)=>{
+  const session=randomUUID();
+  await pool.query("INSERT INTO sessions(sid,user_sub,token_hash,expires_at) VALUES($1,$2,$3,now()+interval '1 day')",[session,sub,randomBytes(32)]);
+  const headers=await authHeaders(sub,session),path='/account/username-change';
+  return {headers,stepup:()=>pool.query("UPDATE sessions SET stepup_at=now(),stepup_method='email' WHERE sid=$1",[session]),
+   check:(body:Record<string,unknown>)=>route(emailChangeRouter,path+'/check',path+'/check',body,headers),
+   change:(body:Record<string,unknown>)=>route(emailChangeRouter,path,path,body,headers)};
+ };
  const tx=<T>(work:(db:pg.PoolClient)=>Promise<T>)=>withRoleTransaction(work,pool);
  const make=async(email=mailbox())=>tx(async db=>{
   const result=await createInvitation(db,actor,{request_id:randomUUID(),role_slug:'member',email,delivery:'email',validity_hours:72,note:'Test invite'});
@@ -408,5 +421,201 @@ test('invitation mail and account creation share durable single-use state',async
     const sql=await readFile(new URL('../db/migrations/'+name,import.meta.url),'utf8');await pool.query(sql);await pool.query(sql);
    }
   });
- }finally{provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));await settleInvitationMail();await pool.end();await redis.quit();await admin.query(`DROP SCHEMA ${schema} CASCADE`);await admin.end();}
+  await t.test('012 upgrades the old schema, retains names and existing passkeys, and can run again',async()=>{
+   const migration=await readFile(new URL('../db/migrations/012-optional-username.sql',import.meta.url),'utf8');
+   const db=await pool.connect();
+   try{
+    await db.query('BEGIN');
+    await db.query(`DROP TRIGGER trg_identity_username ON identities;
+     DROP FUNCTION prevent_username_removal();
+     ALTER TABLE identities DROP CONSTRAINT identities_login_identifier, ALTER COLUMN username SET NOT NULL;
+     ALTER TABLE webauthn_credentials DROP COLUMN label_source`);
+    await db.query('INSERT INTO webauthn_credentials(user_sub,credential_id,public_key) VALUES($1,$2,$3)',
+      [actor,randomBytes(32),randomBytes(32)]);
+    await db.query(migration);await db.query(migration);
+    assert.equal((await db.query('SELECT label_source FROM webauthn_credentials WHERE user_sub=$1',[actor])).rows[0].label_source,'legacy');
+    assert.equal((await db.query('SELECT username FROM identities WHERE sub=$1',[actor])).rows[0].username,'creator');
+    await db.query('COMMIT');
+   }catch(e){await db.query('ROLLBACK');throw e;}finally{db.release();}
+   await assert.rejects(pool.query("UPDATE webauthn_credentials SET label_source='invalid' WHERE user_sub=$1",[actor]),{code:'23514'});
+   await assert.rejects(pool.query("INSERT INTO identities(sub,display_name) VALUES($1,'No login')",[randomUUID()]),{code:'23514'});
+  });
+
+  await t.test('verified registration, including retries, permits NULL usernames without inventing an alias',async()=>{
+   const register=async(fields:Record<string,unknown>)=>{
+    const inv=await make();await drainInvitationMail({database:pool,send});
+    const path='/internal/register/complete',email=inv.bound_email!,password='Synthetic!9password';
+    const submit=async(extra:Record<string,unknown>={})=>route(registerRouter,path,path,{
+      ...await assertion(path),email,token:delivered.get(email),display_name:'New Member',password,...fields,...extra});
+    for(const bad of [123,[],{},'x','bad name']){
+     assert.deepEqual((await submit({username:bad})).body.errors,{username:'invalid_username'});
+    }
+    for (const display_name of ['First\nLast','First\u007fLast','a\udfff','😀'.repeat(51)]) {
+     const rejected=await submit({display_name});
+     assert.equal(rejected.statusCode,422);
+     assert.deepEqual(rejected.body.errors,{display_name:'invalid_display_name'});
+    }
+    assert.deepEqual((await submit({email:'bad\u0001@example.invalid'})).body.errors,{email:'invalid_email'});
+    assert.equal((await pool.query('SELECT 1 FROM identities WHERE email=$1',[email])).rowCount,0);
+    const first=await submit();
+    assert.equal(first.statusCode,200);assert.ok(first.body.complete_url);
+    assert.equal((await submit()).body.already_completed,true);
+    assert.equal((await submit({username:'OtherName'})).body.error,'registration_completed');
+    const user=await findByUsernameOrEmail(email.toUpperCase());
+    assert.ok(user);assert.equal(await verifyPassword(user,password),true);
+    const snapshot=async()=>serializeInvitation((await pool.query('SELECT * FROM invitation_codes WHERE id=$1',[inv.id])).rows[0]).used_by;
+    return {user,submit,snapshot};
+   };
+   const {user,submit,snapshot}=await register({});
+   assert.equal(user.username,null);
+   assert.equal((await submit({username:'  '})).body.already_completed,true);
+   assert.equal((await submit({username:null})).body.already_completed,true);
+   assert.deepEqual(await snapshot(),{username:null,display_name:'New Member'});
+   const other=await register({username:' \t '});
+   assert.equal(other.user.username,null);
+   assert.equal((await register({username:' Old_Form '})).user.username,'Old_Form');
+   assert.equal((await findByUsernameOrEmail('OLD_FORM'))?.username,'Old_Form');
+   for(const missing of ['', '  ', '\t', 'null', 'New Member'])assert.equal(await findByUsernameOrEmail(missing),null);
+
+   const adminEdit=async(body:Record<string,unknown>)=>route(orgRouter,'/account/org/users/:sub','/account/org/users/'+user.sub,
+    body,await adminHeaders(),{sub:user.sub},'PATCH');
+   await pool.query("INSERT INTO role_permissions VALUES('admin','org.users.edit.email','grant'),('admin','org.users.edit.username','grant')");
+   assert.equal((await adminEdit({email:''})).statusCode,422);
+   await assert.rejects(pool.query('UPDATE identities SET email=NULL WHERE sub=$1',[user.sub]),{code:'23514'});
+   await assert.rejects(pool.query("UPDATE identities SET email='   ' WHERE sub=$1",[user.sub]),{code:'23514'});
+
+   const first=await memberSession(user.sub),second=await memberSession(other.user.sub);
+   const request={new_username:'NewHandle',expected_username:null};
+   assert.equal((await first.check(request)).statusCode,204);
+   assert.equal((await first.change(request)).body.error,'step_up_required');
+   assert.equal((await first.check({new_username:'creator'})).body.errors.new_username,'username_taken');
+   await first.stepup();await second.stepup();
+   const results=await Promise.all([first.change(request),first.change({...request,new_username:'Alternate'})]);
+   assert.deepEqual(results.map(r=>r.statusCode).sort(),[200,409]);
+   const name=results.find(r=>r.statusCode===200)!.body.username;
+   assert.equal(results.find(r=>r.statusCode===409)!.body.errors.new_username,'username_changed');
+   assert.equal((await findByUsernameOrEmail(name.toLowerCase()))?.sub,user.sub);
+   assert.equal((await first.change({new_username:'NextAlias'})).body.error,'permission_denied');
+   assert.equal((await first.check({new_username:'NextAlias'})).body.error,'permission_denied');
+   assert.equal((await second.change({new_username:name.toUpperCase()})).body.errors.new_username,'username_taken');
+   await pool.query("INSERT INTO user_permission_overrides VALUES($1,'profile.username.change','grant')",[user.sub]);
+   assert.equal((await first.change(request)).body.errors.new_username,'username_changed');
+   assert.equal((await first.change({new_username:name.toLowerCase()})).body.errors.new_username,'same_username');
+   assert.equal((await first.change({new_username:'Renamed',expected_username:name})).statusCode,200);
+   for(const blank of [null,'',' \t ']){
+    assert.equal((await first.change({new_username:blank})).statusCode,422);
+    assert.equal((await adminEdit({username:blank})).statusCode,422);
+    await assert.rejects(pool.query('UPDATE identities SET username=$2 WHERE sub=$1',[user.sub,blank]),{code:'23514'});
+   }
+   const profile='/account/profile';
+   assert.equal((await route(accountRouter,profile,profile,{username:null,display_name:'New'},first.headers,{},'PATCH')).statusCode,400);
+   assert.equal((await adminEdit({email:''})).statusCode,204);
+   assert.equal((await findByUsernameOrEmail('renamed'))?.sub,user.sub);
+   assert.deepEqual(await snapshot(),{username:null,display_name:'New Member'});
+   await pool.query("UPDATE identities SET status='disabled' WHERE sub=$1",[other.user.sub]);
+   assert.equal((await second.change({new_username:'Disabled'})).statusCode,403);
+   await pool.query('UPDATE identities SET deleted_at=now() WHERE sub=$1',[user.sub]);
+   assert.equal(await findByUsernameOrEmail('renamed'),null);
+  });
+  await t.test('profile, administrator and email inputs reject unsafe snapshots before a write',async()=>{
+   const validName='😀'.repeat(50),validEmail='a'.repeat(238)+'@example.invalid';
+   const badName='First\nLast',badEmail='b'+validEmail;
+   const path='/account/org/users',headers=await adminHeaders();
+   await pool.query(`INSERT INTO role_permissions VALUES
+    ('admin','org.users.create','grant'),('admin','org.users.edit.displayname','grant'),
+    ('admin','org.users.edit.email','grant') ON CONFLICT DO NOTHING`);
+   const proposed={username:'CreateExample',org_role:'member',password:'Example!9Password'};
+   const rejected=await route(orgRouter,path,path,{...proposed,display_name:badName,email:badEmail},headers);
+   assert.equal(rejected.statusCode,422);
+   assert.deepEqual(Object.keys(rejected.body.errors).sort(),['display_name','email']);
+   assert.equal((await pool.query('SELECT 1 FROM identities WHERE username=$1',[proposed.username])).rowCount,0);
+   const added=await route(orgRouter,path,path,{...proposed,display_name:validName,email:validEmail},headers);
+   assert.equal(added.statusCode,201);
+   const sub=added.body.sub;
+   const read=async()=>(await pool.query('SELECT display_name,email::text,profile_revision::text FROM identities WHERE sub=$1',[sub])).rows[0];
+   const before=await read();
+   assert.deepEqual(before,{display_name:validName,email:validEmail,profile_revision:'0'});
+   const adminEdit=(body:Record<string,string>)=>route(orgRouter,path+'/:sub',path+'/'+sub,body,headers,{sub},'PATCH');
+   const self=await memberSession(sub);
+   const edit=(display_name:string)=>route(accountRouter,'/account/profile','/account/profile',{display_name},self.headers,{},'PATCH');
+   assert.equal((await edit('Allowed text')).statusCode,403);
+   await pool.query("INSERT INTO user_permission_overrides VALUES($1,'profile.displayname.change','grant'),($1,'profile.email.change','grant')",[sub]);
+   for(const value of [badName,'A\u0000B','A\u007fB','A\ud800B',validName+'!']){
+    assert.equal((await edit(value)).body.error,'invalid_display_name');
+    assert.ok((await adminEdit({display_name:value})).body.errors.display_name);
+   }
+   for(const email of [badEmail,'a\u0001b@example.invalid','a\u007fb@example.invalid']){
+    assert.ok((await adminEdit({display_name:'Not saved',email})).body.errors.email);
+    for(const action of ['check','start']){
+     const endpoint='/account/email-change/'+action;
+     const response=await route(emailChangeRouter,endpoint,endpoint,{new_email:email},self.headers);
+     assert.deepEqual(response.body.errors,{new_email:'invalid_email'});
+    }
+   }
+   assert.deepEqual(await read(),before);
+   assert.equal((await edit('  新昵称  ')).statusCode,200);
+   assert.equal((await read()).display_name,'新昵称');
+   assert.equal((await adminEdit({display_name:validName,email:''})).statusCode,204);
+   assert.deepEqual(await read(),{display_name:validName,email:null,profile_revision:'2'});
+  });
+  await t.test('organization search treats underscores, percent signs and backslashes literally',async()=>{
+   await pool.query("INSERT INTO role_permissions VALUES('admin','org.users.view','grant')");
+   const match=randomUUID(),decoy=randomUUID(),unnamed=randomUUID();
+   await pool.query(`INSERT INTO identities(sub,username,display_name,email) VALUES
+     ($1,'Wild_Alias','Literal name','wild@example.invalid'),
+     ($2,'WildXAlias','1000 real AB','other@example.invalid'),
+     ($3,NULL,$4,'other%mail@example.invalid')`,[match,decoy,unnamed,'100% real A\\B']);
+   const path='/account/org/users',headers=await adminHeaders();
+   const search=async(query:string)=>{
+    const res=await route(orgRouter,path,path,{},headers,{},'GET',{query});
+    assert.equal(res.statusCode,200);
+    return res.body.users.map((u:{sub:string})=>u.sub);
+   };
+   assert.deepEqual(await search('  wIlD_aLiAs '),[match]);
+   assert.deepEqual(await search('100% real'),[unnamed]);
+   assert.deepEqual(await search('other%mail'),[unnamed]);
+   assert.deepEqual(await search('A\\B'),[unnamed]);
+   assert.deepEqual(await search('\\'),[unnamed]);
+   assert.deepEqual(await search('%'),[unnamed]);
+   assert.deepEqual(await search('   \t  '),await search(''));
+  });
+  await t.test('two verified accounts racing for one case-insensitive alias leave the loser eligible',async()=>{
+   const subjects=[randomUUID(),randomUUID()],names=['SharedAlias','sHAREDaLIAS'];
+   for(const sub of subjects)await pool.query(`INSERT INTO identities(sub,display_name,email,email_verified)
+    VALUES($1,'Same display name',$2,true)`,[sub,mailbox()]);
+   const sessions=await Promise.all(subjects.map(memberSession));
+   await Promise.all(sessions.map(s=>s.stepup()));
+   const inputs=names.map(new_username=>({new_username,expected_username:null}));
+   for(const [i,session] of sessions.entries())assert.equal((await session.check(inputs[i])).statusCode,204);
+   // Hold the existing role-write lock until BOTH real requests passed
+   // availability and step-up. The unique index must settle the collision.
+   const hold=await pool.connect();
+   let waiting=0;
+   const attempt=async()=>{
+    await hold.query('BEGIN');
+    await hold.query('SELECT pg_advisory_xact_lock(1145624915)');
+    const results=Promise.all(sessions.map((s,i)=>s.change(inputs[i])));
+    const deadline=Date.now()+3000;
+    while(Date.now()<deadline){
+     waiting=(await hold.query(`SELECT count(*)::int AS n FROM pg_locks
+      WHERE locktype='advisory' AND objid=1145624915 AND NOT granted
+        AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`)).rows[0].n;
+     if(waiting===2)break;
+     await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    await hold.query('COMMIT');
+    return results;
+   };
+   const results=await attempt().finally(()=>hold.release(true));
+   assert.equal(waiting,2);
+   assert.deepEqual(results.map(r=>r.statusCode).sort(),[200,409]);
+   const winner=results.findIndex(r=>r.statusCode===200),loser=1-winner;
+   assert.equal(results[winner].body.username,names[winner]);
+   assert.equal(results[loser].body.errors.new_username,'username_taken');
+   assert.equal((await findByUsernameOrEmail('sharedalias'))?.sub,subjects[winner]);
+   assert.equal((await pool.query('SELECT username FROM identities WHERE sub=$1',[subjects[loser]])).rows[0].username,null);
+   assert.equal((await sessions[loser].change({new_username:'AnotherName',expected_username:null})).statusCode,200);
+   assert.equal((await findByUsernameOrEmail('anothername'))?.sub,subjects[loser]);
+  });
+ }finally{stopEventPump();await settleEventPump();provider.closeAllConnections();await new Promise<void>(resolve=>provider.close(()=>resolve()));await settleInvitationMail();await pool.end();await redis.quit();await admin.query(`DROP SCHEMA ${schema} CASCADE`);await admin.end();}
 });

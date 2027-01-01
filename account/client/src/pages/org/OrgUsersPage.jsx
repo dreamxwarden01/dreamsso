@@ -126,16 +126,16 @@ export default function OrgUsersPage() {
       {u.avatar ? (
         <img className="av-sm av-list" src={avatarUrl(u.avatar)} alt="" />
       ) : (
-        <span className="av-sm av-list">{initials(u.display_name || u.username)}</span>
+        <span className="av-sm av-list">{initials(u.display_name || u.username || 'User')}</span>
       )}
       <div style={{ flex: 1, minWidth: 0 }}>
         <p className="row-title" style={{ margin: 0 }}>
-          {u.display_name || u.username}
+          {u.display_name || u.username || 'User'}
           {u.me && <span className="pill" style={{ marginLeft: 8 }}>you</span>}
           {u.status !== 'active' && <span className="pill pill-warn" style={{ marginLeft: 8 }}>suspended</span>}
         </p>
         {/* role now lives where the email used to; email + MFA badges dropped */}
-        <p className="k" style={{ margin: 0, fontSize: 12 }}>{u.username} · {u.role ? u.role.label : 'no role'}</p>
+        <p className="k" style={{ margin: 0, fontSize: 12 }}>{u.username && u.display_name ? u.username + ' · ' : ''}{u.role ? u.role.label : 'no role'}</p>
       </div>
       {u.editable && <Icon name="chevron" size={16} className="text-faint" />}
     </div>

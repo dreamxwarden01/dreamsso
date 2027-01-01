@@ -29,7 +29,7 @@ CREATE SEQUENCE sso_login_flow_seq AS bigint
 CREATE TABLE identities (
     sub                 uuid PRIMARY KEY,                 -- app-supplied UUIDv7; also the OIDC `sub`
     apps_welcome_dismissed boolean NOT NULL DEFAULT false,
-    username            citext NOT NULL,
+    username            citext,
     display_name        text   NOT NULL,
     email               citext,
     email_verified      boolean NOT NULL DEFAULT false,
@@ -43,7 +43,9 @@ CREATE TABLE identities (
     disabled_reason     text,
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now(),
-    deleted_at          timestamptz
+    deleted_at          timestamptz,
+    profile_revision    bigint NOT NULL DEFAULT 0 CHECK (profile_revision >= 0),
+    CONSTRAINT identities_login_identifier CHECK (COALESCE(username::text, email::text, '') ~ '[^[:space:]]')
 );
 CREATE UNIQUE INDEX uq_identities_username ON identities (username) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX uq_identities_email    ON identities (email)
@@ -64,6 +66,40 @@ END $$;
 CREATE TRIGGER trg_identity_login_generation BEFORE UPDATE ON identities
     FOR EACH ROW EXECUTE FUNCTION invalidate_login_flows();
 
+-- Clearing a name would reset first-assignment eligibility. A rename (and
+-- soft deletion via deleted_at) keeps that eligibility consumed.
+CREATE OR REPLACE FUNCTION prevent_username_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.username IS NOT NULL AND NEW.username IS NULL THEN
+    RAISE EXCEPTION 'username_removal_forbidden' USING ERRCODE='23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER trg_identity_username BEFORE UPDATE OF username ON identities
+    FOR EACH ROW EXECUTE FUNCTION prevent_username_removal();
+
+-- Issued claims reflect the exact spelling of the two citext identifiers.
+-- Advance once per real change of a profile snapshot, independently of roles.
+CREATE OR REPLACE FUNCTION advance_profile_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.profile_revision IS DISTINCT FROM 0::bigint THEN
+      RAISE EXCEPTION 'profile_revision_is_managed' USING ERRCODE='23514';
+    END IF;
+  ELSIF NEW.profile_revision IS DISTINCT FROM OLD.profile_revision THEN
+    RAISE EXCEPTION 'profile_revision_is_managed' USING ERRCODE='23514';
+  ELSIF NEW.username::text IS DISTINCT FROM OLD.username::text
+     OR NEW.display_name IS DISTINCT FROM OLD.display_name
+     OR NEW.avatar IS DISTINCT FROM OLD.avatar
+     OR NEW.email::text IS DISTINCT FROM OLD.email::text
+     OR NEW.email_verified IS DISTINCT FROM OLD.email_verified THEN
+    NEW.profile_revision := OLD.profile_revision + 1;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER trg_identity_profile_revision BEFORE INSERT OR UPDATE ON identities
+    FOR EACH ROW EXECUTE FUNCTION advance_profile_revision();
+
 CREATE TABLE webauthn_credentials (              -- passkeys
     id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     user_sub        uuid NOT NULL REFERENCES identities(sub) ON DELETE CASCADE,
@@ -76,7 +112,8 @@ CREATE TABLE webauthn_credentials (              -- passkeys
     backup_state    boolean,
     label           text,
     created_at      timestamptz NOT NULL DEFAULT now(),
-    last_used_at    timestamptz
+    last_used_at    timestamptz,
+    label_source    text NOT NULL DEFAULT 'legacy' CHECK (label_source IN ('legacy','email','username'))
 );
 CREATE UNIQUE INDEX uq_webauthn_credential_id ON webauthn_credentials (credential_id);
 CREATE INDEX idx_webauthn_user ON webauthn_credentials (user_sub);
@@ -209,6 +246,17 @@ CREATE TABLE rp_retired_sessions (
     PRIMARY KEY(sid, client_id)
 );
 CREATE INDEX idx_rp_retired_client ON rp_retired_sessions (client_id);
+
+-- Successful code redemptions survive logout. This records only the two
+-- profile scopes, never a session, bearer token or permission to sign in.
+CREATE TABLE IF NOT EXISTS rp_login_history (
+    user_sub uuid NOT NULL REFERENCES identities(sub) ON DELETE CASCADE,
+    client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    granted_scopes text[] NOT NULL DEFAULT '{}'
+      CHECK (granted_scopes IN ('{}'::text[], '{profile}', '{email}', '{profile,email}')),
+    PRIMARY KEY(user_sub, client_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rp_login_history_client ON rp_login_history(client_id, user_sub);
 
 CREATE TABLE refresh_tokens (
     id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -582,7 +630,7 @@ UPDATE invitation_codes ic SET invited_role_slug_snapshot=COALESCE(ic.invited_ro
  invited_role_label=COALESCE((SELECT r.label FROM org_roles r WHERE r.slug=ic.invited_role_slug),'Deleted role')
  WHERE invited_role_slug_snapshot IS NULL;
 UPDATE invitation_codes ic SET used_username_snapshot=u.username,used_display_name_snapshot=u.display_name
- FROM identities u WHERE ic.used_by=u.sub AND ic.used_at IS NOT NULL AND ic.used_username_snapshot IS NULL;
+ FROM identities u WHERE ic.used_by=u.sub AND ic.used_at IS NOT NULL AND ic.used_username_snapshot IS NULL AND ic.used_display_name_snapshot IS NULL;
 UPDATE invitation_codes SET invalidated_at=clock_timestamp(),invalid_reason='role_deleted'
  WHERE used_at IS NULL AND invited_role_slug IS NULL AND invalidated_at IS NULL;
 UPDATE invitation_codes SET clear_at=NULL WHERE clear_at IS NOT NULL;

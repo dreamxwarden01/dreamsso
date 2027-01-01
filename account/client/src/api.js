@@ -41,7 +41,7 @@ async function req(path, opts = {}) {
 // Thin client for the BFF. A 401 means "no server session" -> bounce to the
 // BFF login (which round-trips the SSO and returns here).
 async function send(path, opts, deadline, fallback) {
-  const { timeoutMs, signal, ...requestOptions } = opts;
+  const { timeoutMs, signal, expectedStatus, ...requestOptions } = opts;
   let r;
   try { r = await fetch(path, {
     credentials: 'same-origin',
@@ -85,6 +85,7 @@ async function send(path, opts, deadline, fallback) {
     }
     throw e;
   }
+  if (expectedStatus && r.status !== expectedStatus) throw new Error('unexpected_status');
   return data;
 }
 
@@ -94,7 +95,20 @@ export const dismissAppsWelcome = () => req('/api/apps/welcome', { method: 'PUT'
 export const updateProfile = (patch) => req('/api/profile', { method: 'PATCH', body: JSON.stringify(patch) });
 
 // Security pane
-export const getSecurity = () => req('/api/security');
+// Use only fresh, authenticated SSO details. Neither session claims nor a
+// public email verification link can author a credential-manager update.
+let securityRead = 0;
+export async function getSecurity() {
+  const current = ++securityRead;
+  const data = await req('/api/security');
+  const details = data?.passkey_update;
+  if (current === securityRead && details && typeof globalThis.PublicKeyCredential?.signalCurrentUserDetails === 'function') {
+    try {
+      void globalThis.PublicKeyCredential.signalCurrentUserDetails(details).catch(() => {});
+    } catch { /* Unsupported providers must not affect account management. */ }
+  }
+  return data;
+}
 export const mfaEnable = () => req('/api/security/mfa/enable', { method: 'POST' });
 export const mfaDisable = () => req('/api/security/mfa/disable', { method: 'POST' });
 export const changePassword = (body) => req('/api/security/password', { method: 'POST', body: JSON.stringify(body) });
@@ -195,16 +209,15 @@ export const emailVerifySend = (body) => req('/api/email/verify/send', { method:
 export const usernameChange = (body) => req('/api/username-change', { method: 'POST', body: JSON.stringify(body) });
 export const emailChangeCheck = (newEmail) =>
   req('/api/email-change/check', { method: 'POST', body: JSON.stringify({ new_email: newEmail }) });
-export const usernameChangeCheck = (newUsername) =>
-  req('/api/username-change/check', { method: 'POST', body: JSON.stringify({ new_username: newUsername }) });
+export const usernameChangeCheck = (newUsername, expectedUsername, signal) =>
+  req('/api/username-change/check', { method: 'POST', signal, timeoutMs: 4000, expectedStatus: 204,
+    body: JSON.stringify({ new_username: newUsername, expected_username: expectedUsername }) });
 export const verifyEmail = (token) => reqPublic('/api/verify-email', { token });
 
 // --- registration (public, invitation-gated upstream) ---
 export const registerStart = (email, code, turnstileToken, requestId) =>
   reqPublic('/api/register/start', { email, code: code || undefined, request_id: requestId, turnstile_token: turnstileToken ?? undefined }, { timeoutMs: 20000 });
 export const registerValidate = (email, token) => reqPublic('/api/register/validate', { email, token });
-export const registerCheckUsername = (email, token, username) =>
-  reqPublic('/api/register/check-username', { email, token, username });
 export const registerComplete = (body) => reqPublic('/api/register/complete', body, { timeoutMs: 15000 });
 
 // --- profile picture ---

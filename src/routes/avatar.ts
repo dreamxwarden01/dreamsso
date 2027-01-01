@@ -1,10 +1,10 @@
 import { Router, raw, type Request, type Response } from 'express';
 import { pool } from '../db.js';
-import { config } from '../config.js';
+import { editProfile } from '../profileWrites.js';
 import { requireScope, type AuthedRequest } from '../resourceAuth.js';
 import { requirePerm } from '../rbac/index.js';
 import { assertedClient } from '../oidc/clientAssertion.js';
-import { enqueueEvents } from '../events.js';
+import { kickDrain } from '../events.js';
 import {
   processAndStoreAvatar, readAvatar, deleteAvatarFile, MAX_AVATAR_BYTES,
 } from '../avatars.js';
@@ -21,23 +21,19 @@ import {
 export const avatarRouter = Router();
 const scoped = requireScope('profile');
 
-// Fan the change out to every event-connected app; the portal reads the DB and
-// local files directly (its backchannel ignores this type). Exported for the
-// org-management remove action (org.ts), which must announce the same way.
-export function pushAvatarChange(sub: string, avatar: string | null): void {
-  pool
-    .query(
-      `SELECT client_id FROM oauth_clients
-        WHERE events_uri IS NOT NULL AND disabled_at IS NULL AND client_id <> $1`,
-      [config.accountClientId],
-    )
-    .then(({ rows }) => {
-      for (const r of rows) {
-        enqueueEvents(r.client_id, [{ type: 'account.profile_change', payload: { sub, avatar } }])
-          .catch((e) => console.warn('profile_change enqueue failed:', (e as Error).message));
-      }
-    })
-    .catch((e) => console.warn('profile_change fanout failed:', (e as Error).message));
+// Both removal paths and uploads read the previous file under the identity
+// lock. Never delete the old file until its replacement and outbox commit.
+export async function replaceAvatar(sub: string, file: string | null): Promise<boolean> {
+  const result = await editProfile(sub, async (db, previous) => {
+    if (previous.avatar !== file) await db.query('UPDATE identities SET avatar=$2 WHERE sub=$1', [sub,file]);
+    return previous;
+  });
+  if (!result) return false;
+  if (result.avatar !== file) {
+    kickDrain();
+    await deleteAvatarFile(result.avatar);
+  }
+  return true;
 }
 
 avatarRouter.post(
@@ -53,33 +49,26 @@ avatarRouter.post(
     const r = await processAndStoreAvatar(sub, req.body);
     if ('error' in r) return res.status(422).json({ error: r.error });
 
-    const { rows: [cur] } = await pool.query<{ avatar: string | null }>(
-      'SELECT avatar FROM identities WHERE sub = $1 AND deleted_at IS NULL',
-      [sub],
-    );
-    if (!cur) {
-      await deleteAvatarFile(r.file);
-      return res.status(404).json({ error: 'not_found' });
+    try {
+      if (!await replaceAvatar(sub,r.file)) {
+        await deleteAvatarFile(r.file);
+        return res.status(404).json({ error: 'not_found' });
+      }
+    } catch (error) {
+      // A lost commit acknowledgement is ambiguous. Only discard the new
+      // image once a fresh database read confirms it is not referenced.
+      await pool.query('SELECT avatar FROM identities WHERE sub=$1 FOR UPDATE',[sub])
+        .then(({rows}) => rows[0]?.avatar === r.file ? undefined : deleteAvatarFile(r.file))
+        .catch(() => {});
+      throw error;
     }
-    await pool.query('UPDATE identities SET avatar = $2 WHERE sub = $1', [sub, r.file]);
-    await deleteAvatarFile(cur.avatar);
-    pushAvatarChange(sub, r.file);
     res.json({ avatar: r.file, size: r.size });
   },
 );
 
 avatarRouter.delete('/account/avatar', scoped, requirePerm('profile.picture.set'), async (req: AuthedRequest, res: Response) => {
   const sub = req.auth!.sub;
-  const { rows: [cur] } = await pool.query<{ avatar: string | null }>(
-    'SELECT avatar FROM identities WHERE sub = $1 AND deleted_at IS NULL',
-    [sub],
-  );
-  if (!cur) return res.status(404).json({ error: 'not_found' });
-  if (cur.avatar) {
-    await pool.query('UPDATE identities SET avatar = NULL WHERE sub = $1', [sub]);
-    await deleteAvatarFile(cur.avatar);
-    pushAvatarChange(sub, null);
-  }
+  if (!await replaceAvatar(sub,null)) return res.status(404).json({ error: 'not_found' });
   res.status(204).end();
 });
 

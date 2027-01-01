@@ -102,6 +102,11 @@ function fixture(options: any = {}) {
     },
     '../mfa.js': { countAuthenticators: async () => 1, verifyLoginTotp: async () => { events.push(['totp']); if (options.totpError) throw options.totpError; options.afterTotp?.(control); return options.totpValid !== false; } },
     '../webauthn.js': { countPasskeys: async () => 0,
+      currentPasskeyDetails: async (sub: string) => {
+        assert.equal(sub,SUB);
+        if (options.detailsUnavailable) throw Error('unavailable');
+        return options.passkeyUpdate ?? null;
+      },
       loginAuthOptions: async () => { events.push(['options']); return { challenge: 'synthetic-new-challenge' }; },
       verifyLoginAssertion: async () => { events.push(['passkey']); if (options.passkeyError) throw options.passkeyError; options.afterPasskey?.(control); return { ok: true, sub: SUB }; } },
     '../emailOtp.js': { EmailOtpUnavailableError, EmailOtpRecipientUnavailableError, issueEmailOtp: async (_sub: string, _purpose: string, context: unknown) => {
@@ -429,4 +434,20 @@ test('an ordinary failed verification settles once and remains retryable', async
   const result = await f.request('/login/challenge', { method: 'totp' });
   assert.equal(result.statusCode, 401); assert.match(result.body, /^challenge:/);
   assert.equal(f.events.filter(e => e[0] === 'failProof').length, 1); assert.equal(f.claimState().pending, false);
+});
+
+test('passkey updates stay on fresh authorized sign-in and never enter reusable transaction state',async()=>{
+  const passkeyUpdate = { rpId:'example.test', userId:Buffer.from(SUB).toString('base64url'), name:'updated@example.test', displayName:'Demo' };
+  const fresh=fixture({passkeyUpdate});
+  const res=await fresh.request('/login/passkey',{credential:'{}'});
+  assert.equal(res.statusCode,200);
+  assert.match(res.body,/updated@example[.]test/);
+  assert.equal(res.headers['Cache-Control'],'no-store');
+  assert.doesNotMatch(JSON.stringify(fresh.txn),/updated@example[.]test/);
+  assert.doesNotMatch((await fresh.request('/login',{},'GET')).body,/updated@example[.]test/);
+  const rejected=fixture({passwordValid:false,passkeyUpdate});
+  assert.doesNotMatch((await rejected.request()).body,/updated@example[.]test/);
+  const unavailable=await fixture({detailsUnavailable:true}).request();
+  assert.match(unavailable.body,/^kmsi:/);
+  assert.equal(unavailable.cookies.length,1);
 });

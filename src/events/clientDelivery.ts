@@ -1,7 +1,8 @@
 import type pg from 'pg';
 import {backchannelProtocol} from '../backchannel/protocolPolicy.js';
-import { insertEvents, lockEventDestinations, MAX_ATTEMPTS, type EventQuery } from './outboxStore.js';
+import { insertEvents, lockEventDestinations, MAX_ATTEMPTS, type EventQuery, type OutboundEvent } from './outboxStore.js';
 import { publishRoleChanges } from '../rbac/roleChanges.js';
+import { clientProfiles } from '../rbac/profileChanges.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUPERSEDED = 'superseded_by_reconcile';
@@ -64,6 +65,30 @@ export async function readClientDelivery(db: EventQuery, clientId: string) {
   };
 }
 
+// A paused destination has no pending event for edits made during the
+// outage. Include eligible past sign-ins even when no current role exists.
+// Never derive a recipient from a legacy avatar broadcast.
+async function rebuildProfiles(db:pg.PoolClient, clientId:string, grantsIncluded=false) {
+  await db.query(`UPDATE event_outbox SET status='dead',last_error_code=$2
+    WHERE target_client_id=$1 AND kind IN ('account.identity_change','account.profile_change')
+      AND status IN ('pending','dead') AND last_error_code IS DISTINCT FROM $2
+      AND jsonb_typeof(payload->'sub')='string' AND payload->>'sub' ~* $3`,
+    [clientId,SUPERSEDED,UUID.source]);
+  const fresh = await clientProfiles(db,clientId,null,grantsIncluded);
+  return [...fresh.values()].map(payload=>({type:'account.identity_change',payload,version:payload.profile_revision}));
+}
+
+/** A scope edit does not reissue roles, restart sessions or replay logouts. */
+export async function reconcileProfileScopes(db:pg.PoolClient,clientId:string) {
+  const client = await clientForUpdate(db,clientId);
+  await lockEventDestinations(db,[clientId]);
+  await db.query('UPDATE event_destinations SET lease_token=NULL,lease_until=NULL,next_attempt_at=now() WHERE client_id=$1',[clientId]);
+  if (!client.disabled_at && endpointReady(client)) {
+    const events = await rebuildProfiles(db,clientId);
+    if (events.length) await insertEvents(db,clientId,events);
+  }
+}
+
 /** Caller owns the role-write transaction. Reconcile truth, not historical grants. */
 async function reconcileClientDelivery(db: pg.PoolClient, client: Client, retryPeerRejected=false): Promise<RecoveryResult> {
   await lockEventDestinations(db, [client.client_id]);
@@ -93,23 +118,7 @@ async function reconcileClientDelivery(db: pg.PoolClient, client: Client, retryP
       AND status IN ('pending','dead') AND ${validLogout('$2')}
       AND ($4::boolean OR NOT (${MANUAL_LOGOUT}))`,
     [client.client_id, UUID.source, MAX_ATTEMPTS - 3, retryPeerRejected]);
-  // Refresh known display metadata from current storage, not from old payloads.
-  // Restrict profile reconciliation to subjects already in this client's queue.
-  const profiles = (await db.query<{ sub: string }>(`SELECT DISTINCT lower(payload->>'sub') AS sub
-    FROM event_outbox WHERE target_client_id=$1 AND kind='account.profile_change'
-      AND status IN ('pending','dead') AND last_error_code IS DISTINCT FROM $3
-      AND jsonb_typeof(payload->'sub')='string' AND payload->>'sub' ~* $2`, [client.client_id, UUID.source, SUPERSEDED])).rows;
-  const metadata = [];
-  if (profiles.length) {
-    const subjects = profiles.map(row => row.sub);
-    const current = (await db.query<{ sub: string; avatar: string | null }>(
-      'SELECT sub::text,avatar FROM identities WHERE sub=ANY($1::uuid[]) AND deleted_at IS NULL', [subjects])).rows;
-    const avatars = new Map(current.map(row => [row.sub, row.avatar]));
-    await db.query(`UPDATE event_outbox SET status='dead',last_error_code=$3 WHERE target_client_id=$1
-      AND kind='account.profile_change' AND status IN ('pending','dead')
-      AND lower(payload->>'sub')=ANY($2::text[])`, [client.client_id, subjects, SUPERSEDED]);
-    metadata.push(...subjects.map(sub => ({ type: 'account.profile_change', payload: { sub, avatar: avatars.get(sub) ?? null } })));
-  }
+  const metadata: OutboundEvent[] = await rebuildProfiles(db,client.client_id,!!catalog);
   const settings = await db.query(`UPDATE event_outbox SET status='dead',last_error_code=$2
     WHERE target_client_id=$1 AND kind='org.settings' AND status IN ('pending','dead')
       AND last_error_code IS DISTINCT FROM $2 RETURNING id`, [client.client_id, SUPERSEDED]);

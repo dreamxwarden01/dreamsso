@@ -67,6 +67,30 @@ test('Redis GETDEL and PostgreSQL row locks serialize code redemption with revoc
       const results = await Promise.all(Array.from({ length: 32 }, () => store.consumeCode(code)));
       assert.equal(results.filter(Boolean).length, 1);assert.equal(await store.consumeCode(code), null);
     });
+    await t.test('only committed codes contribute scoped login history, even after master logout', async () => {
+      const history = async () => (await database.query(
+        "SELECT granted_scopes FROM rp_login_history WHERE user_sub=$1 AND client_id='fixture-rp'", [sub])).rows;
+      const scoped = async (scope: string) => redeemAuthorizationCode({ clientId: codeData.clientId,
+        redirectUri: codeData.redirectUri, verifier, code: await store.createCode({ ...codeData, scope }) }, deps);
+      await reset();
+      pauseSigning = async () => { throw Error('synthetic signing failure'); };
+      await assert.rejects(scoped('openid email'), /synthetic signing failure/);
+      assert.deepEqual(await history(), []);
+      assert.deepEqual((await database.query('SELECT clients FROM sessions WHERE sid=$1', [sid])).rows[0].clients, []);
+      await reset();
+      await scoped('openid');
+      assert.deepEqual(await history(), [{ granted_scopes: [] }]);
+      await scoped('openid email');
+      assert.deepEqual(await history(), [{ granted_scopes: ['email'] }]);
+      await database.query("UPDATE identities SET display_name='Changed name' WHERE sub=$1", [sub]);
+      await scoped('openid profile');
+      assert.equal(mintedClaims?.extra.profile_revision, '1');
+      assert.equal(mintedClaims?.extra.name, 'Changed name');
+      assert.equal(mintedClaims?.extra.picture, null);
+      await scoped('openid profile');
+      await database.query('DELETE FROM sessions WHERE sid=$1', [sid]);
+      assert.deepEqual(await history(), [{ granted_scopes: ['profile','email'] }]);
+    });
     await t.test('normal RP redemption reads state on its sole pool connection', async () => {
       await reset();const result = await redeemAuthorizationCode(await input(), deps);
       assert.equal(result.access_token, 'synthetic-access');assert.equal(signed, 2);

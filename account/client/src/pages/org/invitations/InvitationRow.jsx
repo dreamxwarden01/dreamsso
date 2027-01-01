@@ -23,7 +23,11 @@ export function mailDetail(invite) {
 }
 function outcome(invite) {
   switch (invite.status) {
-    case 'used': return `Account ${invite.usedBy?.username ? '@' + invite.usedBy.username : ''}${invite.usedBy?.displayName ? ' (' + invite.usedBy.displayName + ')' : ''} created${invite.endedAt ? ' ' + formatInvitationTime(invite.endedAt) : ''}. The invitation can’t be used again.`;
+    case 'used': {
+      const { username, displayName } = invite.usedBy || {};
+      const member = [displayName, username && '@' + username].filter(Boolean).join(' ');
+      return `Account created${member ? ' for ' + member : ''}${invite.endedAt ? ' on ' + formatInvitationTime(invite.endedAt) : ''}. The invitation can’t be used again.`;
+    }
     case 'expired': return `Reached its deadline unused on ${formatInvitationTime(invite.expiresAt)}. There’s no grace period.`;
     case 'revoked': return `Revoked${invite.revokedBy ? ' by ' + invite.revokedBy : ''}${invite.endedAt ? ' on ' + formatInvitationTime(invite.endedAt) : ''}.`;
     case 'invalid': return (invite.invalidReason || 'The invited role or its creator’s authorization is no longer available.') + ' Accounts that already exist aren’t affected.';
@@ -37,6 +41,7 @@ export default function InvitationRow({ invite, onResend, onRevoke }) {
   useEffect(() => { if (!retryUntil) return undefined; const timer = setTimeout(() => { setRetryUntil(0); setError(null); }, Math.max(0, retryUntil - Date.now())); return () => clearTimeout(timer); }, [retryUntil]);
   const active = invite.status === 'active', title = invite.note || invite.email || 'Shareable link', spec = STATUS[invite.status];
   const endedPrefix = { used: 'Accepted ', expired: 'Expired ', revoked: 'Revoked ', invalid: 'Invalidated ' }[invite.status];
+  const acceptedBy = invite.usedBy?.username ? '@' + invite.usedBy.username : invite.usedBy?.displayName;
   const resend = async () => {
     if (!invite.canResend || !active || retryUntil > Date.now() || !feedback.begin()) return;
     time.close(); setError(null);
@@ -55,7 +60,7 @@ export default function InvitationRow({ invite, onResend, onRevoke }) {
           <span>{invite.role.label}</span><span className="iv-dot" aria-hidden="true">·</span><span className="iv-code-chip"><span className="iv-sr-only">Code </span>{invite.code}</span>
         </div>
         <div className="iv-inv-meta">{active ? <><span>Expires <strong><InvitationRelativeTime timestamp={invite.expiresAt}/></strong></span><InvitationMailChip invite={invite}/></>
-          : <span>{endedPrefix}<InvitationRelativeTime timestamp={invite.endedAt || invite.expiresAt}/>{invite.status === 'used' && invite.usedBy?.username ? ' · @' + invite.usedBy.username : invite.status === 'revoked' && invite.revokedBy ? ' by ' + invite.revokedBy : invite.status === 'expired' && !invite.email ? ' · never claimed' : ''}</span>}</div>
+          : <span>{endedPrefix}<InvitationRelativeTime timestamp={invite.endedAt || invite.expiresAt}/>{invite.status === 'used' && acceptedBy ? ' · ' + acceptedBy : invite.status === 'revoked' && invite.revokedBy ? ' by ' + invite.revokedBy : invite.status === 'expired' && !invite.email ? ' · never claimed' : ''}</span>}</div>
       </div>
       <div className="iv-inv-acts">{active && <CopyInvitationButton label="Copy link" icon="link" text={invitationLink(invite.code)}/>}
         <button ref={toggle} type="button" className="iv-btn iv-inv-toggle" aria-expanded={open} aria-controls={'iv-detail-' + invite.id} onClick={() => {

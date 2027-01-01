@@ -13,10 +13,12 @@ import { renderEmailVerifyEmail, renderEmailChangedEmail } from '../emailTemplat
 import { releaseRegistrationSend } from '../registration.js';
 import { identityConflict } from '../identityConflicts.js';
 import {
-  getEmailChangeState, issueEmailChange, resendEmailChange, completeEmailChange, cancelEmailChange, emailChangeInput, EmailChangeError,
+  changeUsername, getEmailChangeState, issueEmailChange, resendEmailChange, completeEmailChange, cancelEmailChange, emailChangeInput, EmailChangeError,
 } from '../emailChange.js';
 import { isPortalAssertion } from './reset.js';
 import { audit, actorLabel } from '../audit.js';
+import { validIdentityEmail } from '../rbac/provisioningProfile.js';
+import { kickDrain } from '../events.js';
 
 // Email verification (change + confirm-current) — VERIFY-THEN-COMMIT: the
 // account's email swaps only when the emailed link is clicked; until then the
@@ -29,12 +31,11 @@ export const emailChangeRouter = Router();
 const scoped = requireScope('profile');
 
 const qstr = (v: unknown): string => (typeof v === 'string' ? v : '');
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const siteName = async () => (await getSetting('site_name', 'DreamSSO'))!;
 const portalUrl = async () => (await getSetting('account_portal_url', config.accountPortalUrl))!;
 
 interface IdentityRow {
-  sub: string; username: string; display_name: string;
+  sub: string; username: string | null; display_name: string;
   email: string | null; email_verified: boolean; password_hash: string | null;
 }
 async function loadIdentity(sub: string): Promise<IdentityRow | null> {
@@ -129,7 +130,7 @@ emailChangeRouter.post('/account/email-change/check', scoped, async (req: Authed
   const id = await loadIdentity(req.auth!.sub);
   if (!id) return res.status(404).json({ error: 'not_found' });
   const newEmail = qstr((req.body ?? {}).new_email).trim();
-  if (!EMAIL_RE.test(newEmail) || newEmail.length > 254) {
+  if (!validIdentityEmail(newEmail.toLowerCase())) {
     return res.status(422).json({ errors: { new_email: 'invalid_email' } });
   }
   if ((id.email ?? '').toLowerCase() === newEmail.toLowerCase()) {
@@ -145,26 +146,45 @@ emailChangeRouter.post('/account/email-change/check', scoped, async (req: Authed
   res.status(204).end();
 });
 
-// POST /account/username-change/check {new_username} — same early probe.
-emailChangeRouter.post('/account/username-change/check', scoped, async (req: AuthedRequest, res: Response) => {
+// The availability check and final submission both use the live identity.
+// Clients may pin the value they displayed (including null for first setup).
+async function checkUsername(req: AuthedRequest, res: Response) {
   const id = await loadIdentity(req.auth!.sub);
-  if (!id) return res.status(404).json({ error: 'not_found' });
-  if (!(await hasPerm(id.sub, 'profile.username.change'))) {
-    return permissionDenied(res, 'profile.username.change');
+  if (!id) {
+    res.status(404).json({ error: 'not_found' });
+    return null;
   }
-  const newUsername = qstr((req.body ?? {}).new_username).trim();
+  const body = req.body ?? {};
+  if (body.expected_username !== undefined && body.expected_username !== id.username) {
+    res.status(409).json({ errors: { new_username: 'username_changed' } });
+    return null;
+  }
+  if (id.username !== null && !(await hasPerm(id.sub, 'profile.username.change'))) {
+    permissionDenied(res, 'profile.username.change');
+    return null;
+  }
+  const newUsername = qstr(body.new_username).trim();
   if (!/^[A-Za-z0-9_-]{3,20}$/.test(newUsername)) {
-    return res.status(422).json({ errors: { new_username: 'invalid_username' } });
+    res.status(422).json({ errors: { new_username: 'invalid_username' } });
+    return null;
   }
-  if (id.username.toLowerCase() === newUsername.toLowerCase()) {
-    return res.status(422).json({ errors: { new_username: 'same_username' } });
+  if (id.username?.toLowerCase() === newUsername.toLowerCase()) {
+    res.status(422).json({ errors: { new_username: 'same_username' } });
+    return null;
   }
   const { rows: [taken] } = await pool.query(
     'SELECT 1 FROM identities WHERE username = $1 AND sub <> $2 AND deleted_at IS NULL',
     [newUsername, id.sub],
   );
-  if (taken) return res.status(409).json({ errors: { new_username: 'username_taken' } });
-  res.status(204).end();
+  if (taken) {
+    res.status(409).json({ errors: { new_username: 'username_taken' } });
+    return null;
+  }
+  return { id, newUsername };
+}
+
+emailChangeRouter.post('/account/username-change/check', scoped, async (req: AuthedRequest, res: Response) => {
+  if (await checkUsername(req, res)) res.status(204).end();
 });
 
 // POST /account/email-change/start {new_email}
@@ -177,7 +197,7 @@ emailChangeRouter.post('/account/email-change/start', scoped, async (req: Authed
 
   const body = (req.body ?? {}) as Record<string, unknown>;
   const newEmail = qstr(body.new_email).trim();
-  if (!EMAIL_RE.test(newEmail) || newEmail.length > 254) {
+  if (!validIdentityEmail(newEmail.toLowerCase())) {
     return res.status(422).json({ errors: { new_email: 'invalid_email' } });
   }
   if ((id.email ?? '').toLowerCase() === newEmail.toLowerCase()) {
@@ -227,44 +247,25 @@ emailChangeRouter.post('/account/email/verify/send', scoped, async(req:AuthedReq
   catch(error){return changeFailure(res,error);}
 });
 
-// POST /account/username-change {new_username, otp_code?, password?} — the
-// SAME one-time verification as the email change (user rule), but committing
-// immediately: usernames have no inbox to prove. Permission-gated by
-// profile.username.change (superadmin-only by default).
+// First assignment and authorized renames both require fresh step-up.
 emailChangeRouter.post('/account/username-change', scoped, async (req: AuthedRequest, res: Response) => {
-  const id = await loadIdentity(req.auth!.sub);
-  if (!id) return res.status(404).json({ error: 'not_found' });
-  if (!(await hasPerm(id.sub, 'profile.username.change'))) {
-    return permissionDenied(res, 'profile.username.change');
-  }
-
-  const body = (req.body ?? {}) as Record<string, unknown>;
-  const newUsername = qstr(body.new_username).trim();
-  if (!/^[A-Za-z0-9_-]{3,20}$/.test(newUsername)) {
-    return res.status(422).json({ errors: { new_username: 'invalid_username' } });
-  }
-  if (id.username.toLowerCase() === newUsername.toLowerCase()) {
-    return res.status(422).json({ errors: { new_username: 'same_username' } });
-  }
-  // Uniqueness BEFORE the gate (single-use OTP proof, same rule as email).
-  const { rows: [taken] } = await pool.query(
-    'SELECT 1 FROM identities WHERE username = $1 AND sub <> $2 AND deleted_at IS NULL',
-    [newUsername, id.sub],
-  );
-  if (taken) return res.status(409).json({ errors: { new_username: 'username_taken' } });
-
-  const gated = await requireFreshStepup(id, req, res);
-  if (!gated) return;
-
+  const input = await checkUsername(req, res);
+  if (!input || !(await requireFreshStepup(input.id, req, res))) return;
+  const { id, newUsername } = input;
   try {
-    const changed=await pool.query("UPDATE identities SET username = $2 WHERE sub = $1 AND deleted_at IS NULL AND status='active'", [id.sub, newUsername]);
-    if(!changed.rowCount)return res.status(404).json({error:'not_found'});
+    await changeUsername(id.sub, id.username, newUsername);
   } catch (e) {
     if (identityConflict(e) === 'username') {
       return res.status(409).json({ errors: { new_username: 'username_taken' } });
     }
+    if (e instanceof EmailChangeError) {
+      if (e.code === 'permission_denied') return permissionDenied(res, 'profile.username.change');
+      if (e.code === 'username_changed') return res.status(409).json({ errors: { new_username: e.code } });
+      return res.status(e.status).json({ error: e.code });
+    }
     throw e;
   }
+  kickDrain();
   audit({
     actorSub: id.sub, actorLabel: await actorLabel(id.sub),
     action: 'username.change', detail: { from: id.username, to: newUsername },
@@ -283,6 +284,7 @@ emailChangeRouter.post('/internal/email-change/verify', async (req, res: Respons
   try{result=await completeEmailChange(qstr(body.token));}
   catch(error){return changeFailure(res,error);}
   if(result.replayed)return res.json({ok:true,kind:result.kind,replayed:true});
+  kickDrain();
   const {oldEmail,identity:id,newEmail}=result;
   if (oldEmail) {
     // Fire-and-forget: the notice must never block the verify response.
